@@ -278,11 +278,15 @@ describe('Photon with a port per shard', (): void => {
     const home = await far.home('doomed')
     if (home === null) throw new Error('Room is missing')
 
-    let entry = listed(
-      await watcher.next<GameListUpdateEvent>(GameListUpdateEvent),
-      'doomed',
-    )
-    const appeared = entry?.[GameProperty.PLAYER_COUNT]
+    let entry: ReturnType<typeof listed> = null
+    while (entry === null) {
+      entry = listed(
+        await watcher.next<GameListUpdateEvent>(GameListUpdateEvent),
+        'doomed',
+      )
+    }
+
+    const appeared = entry[GameProperty.PLAYER_COUNT]
 
     const killed = performance.now()
     machines[home.shard]?.kill('SIGKILL')
