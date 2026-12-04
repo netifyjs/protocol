@@ -20,5 +20,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["src", "tests", "example", "eslint.config.ts"]
+  "include": ["src", "tests", "eslint.config.ts"]
 }
