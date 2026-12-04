@@ -1,0 +1,67 @@
+name: Publish
+
+on:
+  push:
+    branches: [main]
+    paths: [package.json]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      new: ${{ steps.version.outputs.new }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .tool-versions
+
+      - name: Read the version
+        id: version
+        run: |
+          version="$(bun -e 'console.log((await Bun.file("package.json").json()).version)')"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          if [ "${version}" = "0.0.0" ]; then
+            echo "Version ${version} is not a release"
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          elif curl -sf "https://registry.npmjs.org/@netifyjs/protocol/${version}" > /dev/null; then
+            echo "Version ${version} is already on npm"
+            echo "new=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  test:
+    needs: version
+    if: needs.version.outputs.new == 'true'
+    uses: ./.github/workflows/test.yml
+
+  publish:
+    needs: [version, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .tool-versions
+
+      - run: bun publish --tag latest
+        env:
+          NPM_CONFIG_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - run: >-
+          gh release create "v${{ needs.version.outputs.version }}"
+          --target "${GITHUB_SHA}"
+          --title "v${{ needs.version.outputs.version }}"
+          --generate-notes
+          ${{ contains(needs.version.outputs.version, '-') && '--prerelease' || '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}

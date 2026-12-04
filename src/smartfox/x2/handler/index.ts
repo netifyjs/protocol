@@ -1,0 +1,6 @@
+export { BuddyHandler } from './buddy/index.ts'
+export { ExtensionHandler } from './extension/index.ts'
+export { ChatHandler } from './chat/index.ts'
+export { GameHandler } from './game/index.ts'
+export { RoomHandler } from './room/index.ts'
+export { SessionHandler } from './session/index.ts'
