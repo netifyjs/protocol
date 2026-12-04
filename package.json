@@ -1,7 +1,7 @@
 {
   "name": "@netifyjs/protocol",
   "description": "Ready-made game server protocols for Netify, starting with SmartFoxServer Pro and 2X",
-  "version": "0.0.0",
+  "version": "1.0.0-alpha.1",
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
@@ -37,7 +37,7 @@
     "url": "https://github.com/netifyjs/protocol/issues"
   },
   "peerDependencies": {
-    "@netifyjs/netify": "*"
+    "@netifyjs/netify": ">=1.0.0-alpha.10"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
