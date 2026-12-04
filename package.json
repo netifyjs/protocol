@@ -1,0 +1,58 @@
+{
+  "name": "@netifyjs/protocol",
+  "description": "Ready-made game server protocols for Netify, starting with SmartFoxServer Pro and 2X",
+  "version": "0.0.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./scale": "./src/scale/index.ts",
+    "./photon": "./src/photon/index.ts",
+    "./smartfox/pro": "./src/smartfox/pro/index.ts",
+    "./smartfox/x2": "./src/smartfox/x2/index.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "bun --bun tsc --noEmit",
+    "lint": "bun --bun eslint .",
+    "format": "bun --bun prettier --write .",
+    "check": "bun run typecheck && bun run lint && bun --bun prettier --check . && bun test"
+  },
+  "engines": {
+    "bun": ">=1.2.0"
+  },
+  "author": "Sxip",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "homepage": "https://netifyjs.dev",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/netifyjs/protocol.git"
+  },
+  "bugs": {
+    "url": "https://github.com/netifyjs/protocol/issues"
+  },
+  "peerDependencies": {
+    "@netifyjs/netify": "*"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@netifyjs/netify": "link:@netifyjs/netify",
+    "@types/bun": "^1.4.5",
+    "eslint": "^10.15.0",
+    "eslint-config-prettier": "^10.1.8",
+    "eslint-plugin-import-x": "^4.18.1",
+    "jiti": "^2.7.0",
+    "prettier": "^3.10.1",
+    "sfs2x-api": "1.8.6",
+    "typescript": "^6",
+    "typescript-eslint": "^8.74.0"
+  },
+  "dependencies": {
+    "txml": "^6.0.3"
+  }
+}
