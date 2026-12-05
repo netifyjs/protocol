@@ -7,6 +7,7 @@ import {
   type HandlerContext,
 } from '@netifyjs/netify'
 
+import { PacketCodec } from '../../../codec/index.ts'
 import { Frame } from '../../frame/index.ts'
 import { ServerClock } from '../clock/index.ts'
 import { TcpFraming } from '../framing/index.ts'
@@ -141,16 +142,14 @@ export abstract class TcpCodec<O = unknown> extends ByteToMessageDecoder<O> {
    */
   private staged(context: HandlerContext, frame: Frame): boolean {
     const size = TcpFraming.HEADER + frame.payload.length
-    if (!context.writesToSocket || this.framing.refusal(size) !== null) {
-      return false
-    }
+    if (this.framing.refusal(size) !== null) return false
 
-    const channel = context.channel
-    const offset = channel.reserve(size)
-    if (offset < 0) return false
+    const staging = PacketCodec.staging(context)
+    const offset = staging === null ? -1 : staging.reserve(size)
+    if (staging === null || offset < 0) return false
 
-    this.framing.write(frame, channel.stagingBuffer, offset)
-    channel.commitStaged()
+    this.framing.write(frame, staging.stagingBuffer, offset)
+    staging.commitStaged()
 
     return true
   }

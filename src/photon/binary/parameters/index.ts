@@ -64,7 +64,9 @@ export class ParameterTable {
    * @param code parameter code
    */
   public get(code: number): PhotonValue | null {
-    return this.held[this.codes.indexOf(code)] ?? null
+    const at = this.codes.indexOf(code)
+
+    return at < 0 ? null : (this.held[at] ?? null)
   }
 
   /**

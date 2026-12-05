@@ -4,6 +4,7 @@ import {
   type HandlerContext,
 } from '@netifyjs/netify'
 
+import { PacketCodec } from '../../../codec/index.ts'
 import { Envelope } from '../../envelope/index.ts'
 import type { MessageFormat } from '../format/index.ts'
 import type { PhotonPeer } from '../peer/index.ts'
@@ -33,6 +34,20 @@ export abstract class MessageHandlerAdapter extends DuplexHandlerAdapter {
 
     this.peer = peer
     this.format = format
+  }
+
+  /**
+   * Hangs up on a client too slow to take its frames
+   * @param context the connection
+   * @param error what went wrong
+   */
+  public override exceptionCaught(
+    context: HandlerContext,
+    error: unknown,
+  ): Promise<void> {
+    if (PacketCodec.overflowed(error)) void context.close()
+
+    return context.fireExceptionCaught(error)
   }
 
   /**

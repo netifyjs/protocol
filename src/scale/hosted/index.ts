@@ -37,9 +37,15 @@ export class HostedChannel extends Channel {
    * @param bytes ready for the wire
    */
   public override writeEncodedSync(bytes: Uint8Array | ByteBuf): void {
-    this.sink(
-      bytes instanceof ByteBuf ? bytes.toUint8Array().slice() : bytes.slice(),
-    )
+    if (bytes instanceof ByteBuf) {
+      this.sink(
+        bytes.array,
+        bytes.arrayOffset + bytes.readerIndex,
+        bytes.readableBytes,
+      )
+    } else {
+      this.sink(bytes, 0, bytes.length)
+    }
   }
 
   /**

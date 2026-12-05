@@ -38,6 +38,24 @@ export class PhotonValue {
   )
 
   /**
+   * Lowest whole number with a kept label
+   */
+  private static readonly lowest: number = -128
+
+  /**
+   * Highest whole number with a kept label
+   */
+  private static readonly highest: number = 255
+
+  /**
+   * Labels of small whole numbers, by kind and then value
+   */
+  private static readonly labels: Map<KindId, (string | undefined)[]> = new Map<
+    KindId,
+    (string | undefined)[]
+  >()
+
+  /**
    * Its exact type
    */
   public readonly shape: Shape
@@ -271,12 +289,46 @@ export class PhotonValue {
     if (this.labelled) return this.label
 
     this.labelled = true
-    this.label =
-      typeof data === 'object'
-        ? null
-        : `\0${String(this.shape.kind)}:${String(data)}`
+    if (typeof data === 'number') {
+      this.label = PhotonValue.numbered(this.shape.kind, data)
+    } else {
+      this.label =
+        typeof data === 'object'
+          ? null
+          : `\0${String(this.shape.kind)}:${String(data)}`
+    }
 
     return this.label
+  }
+
+  /**
+   * The label of a number, kept for small whole ones
+   * @param kind its type
+   * @param data the number
+   */
+  private static numbered(kind: KindId, data: number): string {
+    const small =
+      Number.isInteger(data) &&
+      data >= PhotonValue.lowest &&
+      data <= PhotonValue.highest
+    if (!small) return `\0${String(kind)}:${String(data)}`
+
+    let labels = PhotonValue.labels.get(kind)
+    if (labels === undefined) {
+      labels = new Array<string | undefined>(
+        PhotonValue.highest - PhotonValue.lowest + 1,
+      ).fill(undefined)
+      PhotonValue.labels.set(kind, labels)
+    }
+
+    const at = data - PhotonValue.lowest
+    const known = labels[at]
+    if (known !== undefined) return known
+
+    const label = `\0${String(kind)}:${String(data)}`
+    labels[at] = label
+
+    return label
   }
 
   /**

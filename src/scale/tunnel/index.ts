@@ -7,9 +7,11 @@ import {
   type Logger,
 } from '@netifyjs/netify'
 
+import { Batch, type BatchVisitor } from '../batch/index.ts'
 import { Courier } from '../courier/index.ts'
 import { HostedChannel } from '../hosted/index.ts'
 import { type OutletSink, TunnelOutlet } from '../outlet/index.ts'
+import { Pending } from '../pending/index.ts'
 import type { Portable, Reach } from '../portable/index.ts'
 import { TunnelRelay } from '../relay/index.ts'
 import { TunnelTransport } from '../transport/index.ts'
@@ -211,6 +213,26 @@ export class Tunnel<S = unknown> {
   private readonly flusher: () => void
 
   /**
+   * Replies waiting to go back to the clients' shards
+   */
+  private readonly downs: Pending
+
+  /**
+   * Client bytes waiting to go to the sessions' shards
+   */
+  private readonly ups: Pending
+
+  /**
+   * Hands one entry of an arriving batch to its client
+   */
+  private readonly delivering: BatchVisitor
+
+  /**
+   * Hands one entry of an arriving batch to its session
+   */
+  private readonly arriving: BatchVisitor
+
+  /**
    * Last session id used
    */
   private last: number
@@ -236,16 +258,33 @@ export class Tunnel<S = unknown> {
 
       this.touched.clear()
     }
+    this.downs = Pending.of(
+      this.courier,
+      'down',
+      (front: number, ids: readonly number[]): void => {
+        this.lose(front, ids)
+      },
+    )
+    this.ups = Pending.of(
+      this.courier,
+      'up',
+      (_shard: number, ids: readonly number[]): void => {
+        this.strand(ids)
+      },
+    )
+    this.delivering = (id: number, bytes: Uint8Array): void => {
+      this.fronted.get(id)?.relay.deliver(bytes)
+    }
+    this.arriving = (id: number, bytes: Uint8Array, from: number): void => {
+      void this.guests.get(from)?.get(id)?.channel.handleData(bytes)
+    }
 
     this.courier
       .on('open', (data: unknown, from: number): void => {
         this.host(data as Opening<S>, from)
       })
       .onBytes('up', (bytes: Uint8Array, from: number): void => {
-        void this.guests
-          .get(from)
-          ?.get(Tunnel.idAt(bytes, 0))
-          ?.channel.handleData(bytes.subarray(Tunnel.ID))
+        Batch.read(bytes, from, this.arriving)
       })
       .on('stop', (data: unknown, from: number): void => {
         const [id, deadline] = data as Stopping
@@ -255,10 +294,8 @@ export class Tunnel<S = unknown> {
         const guest = this.guests.get(from)?.get(data as number)
         if (guest !== undefined) this.evict(guest, false)
       })
-      .onBytes('down', (bytes: Uint8Array): void => {
-        this.fronted
-          .get(Tunnel.idAt(bytes, 0))
-          ?.relay.deliver(bytes.subarray(Tunnel.ID))
+      .onBytes('down', (bytes: Uint8Array, from: number): void => {
+        Batch.read(bytes, from, this.delivering)
       })
       .onBytes('share', (bytes: Uint8Array): void => {
         this.hand(bytes)
@@ -301,8 +338,8 @@ export class Tunnel<S = unknown> {
        * Passes the client's bytes on
        * @param read what arrived
        */
-      read: (read: Uint8Array): void => {
-        this.up(id, read)
+      read: (source: Uint8Array, start: number, size: number): void => {
+        this.up(id, source, start, size)
       },
       /**
        * Passes on word of a server stop
@@ -377,17 +414,23 @@ export class Tunnel<S = unknown> {
     ids: number | readonly number[],
     bytes: Uint8Array,
   ): void {
-    const sent =
-      typeof ids === 'number'
-        ? this.courier.sendBytes(front, 'down', Tunnel.addressed(ids, bytes))
-        : this.courier.sendBytes(front, 'share', Tunnel.shared(ids, bytes))
-    if (sent) return
-
-    const guests = this.guests.get(front)
-    for (const id of typeof ids === 'number' ? [ids] : ids) {
-      const guest = guests?.get(id)
-      if (guest !== undefined) this.evict(guest, true)
+    if (typeof ids === 'number') {
+      this.downs.hold(front, ids, bytes, 0, bytes.length)
+      return
     }
+
+    if (this.courier.sendBytes(front, 'share', Tunnel.shared(ids, bytes))) {
+      return
+    }
+
+    this.lose(front, ids)
+  }
+
+  /**
+   * Sends every waiting reply now
+   */
+  public settle(): void {
+    this.downs.settle()
   }
 
   /**
@@ -454,7 +497,7 @@ export class Tunnel<S = unknown> {
        * @param bytes what the session wrote
        */
       wrote: (bytes: Uint8Array): void => {
-        this.down(from, opening.id, bytes)
+        this.downs.hold(from, opening.id, bytes, 0, bytes.length)
       },
       /**
        * Ends the session with its connection
@@ -464,8 +507,14 @@ export class Tunnel<S = unknown> {
         this.courier.tell(from, 'end', opening.id)
       },
     })
-    const sink: OutletSink = (bytes: Uint8Array): void => {
-      if (!transport.ended) this.down(from, opening.id, bytes)
+    const sink: OutletSink = (
+      source: Uint8Array,
+      start: number,
+      size: number,
+    ): void => {
+      if (!transport.ended) {
+        this.downs.hold(from, opening.id, source, start, size)
+      }
     }
     const channel = new HostedChannel(transport, sink)
     const guest: Hosted = {
@@ -500,33 +549,47 @@ export class Tunnel<S = unknown> {
   }
 
   /**
-   * Passes a client's bytes to its session
-   * @param id the session's id on this shard
-   * @param bytes what arrived
+   * Ends sessions whose bytes couldn't reach their client's shard
+   * @param front the client's shard
+   * @param ids the sessions there
    */
-  private up(id: number, bytes: Uint8Array): void {
-    const session = this.fronted.get(id)
-    if (session === undefined) return
+  private lose(front: number, ids: readonly number[]): void {
+    const guests = this.guests.get(front)
 
-    const sent = this.courier.sendBytes(
-      session.shard,
-      'up',
-      Tunnel.addressed(id, bytes),
-    )
-    if (!sent) this.cut(session, true)
+    for (const id of ids) {
+      const guest = guests?.get(id)
+      if (guest !== undefined) this.evict(guest, true)
+    }
   }
 
   /**
-   * Bytes with the id of their session in front
-   * @param id the session's id on the client's shard
-   * @param bytes whole frames
+   * Passes a client's bytes to its session
+   * @param id the session's id on this shard
+   * @param source holds what arrived
+   * @param start where it begins
+   * @param size how many bytes arrived
    */
-  private static addressed(id: number, bytes: Uint8Array): Uint8Array {
-    const packed = new Uint8Array(Tunnel.ID + bytes.length)
-    Tunnel.put(packed, 0, id)
-    packed.set(bytes, Tunnel.ID)
+  private up(
+    id: number,
+    source: Uint8Array,
+    start: number,
+    size: number,
+  ): void {
+    const session = this.fronted.get(id)
+    if (session !== undefined) {
+      this.ups.hold(session.shard, id, source, start, size)
+    }
+  }
 
-    return packed
+  /**
+   * Hangs up on clients whose bytes couldn't reach their sessions
+   * @param ids the clients here
+   */
+  private strand(ids: readonly number[]): void {
+    for (const id of ids) {
+      const session = this.fronted.get(id)
+      if (session !== undefined) this.cut(session, true)
+    }
   }
 
   /**
@@ -666,6 +729,9 @@ export class Tunnel<S = unknown> {
    * @param shard the one that dropped
    */
   private abandon(shard: number): void {
+    this.downs.drop(shard)
+    this.ups.drop(shard)
+
     for (const session of [...this.fronted.values()]) {
       if (session.shard === shard) this.cut(session, false)
     }

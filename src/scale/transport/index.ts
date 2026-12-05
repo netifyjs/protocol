@@ -6,7 +6,7 @@ import type { Transport } from '@netifyjs/netify'
 export type TransportEvents = {
   /**
    * The session wrote bytes
-   * @param bytes a copy of what was written
+   * @param bytes a borrowed view of what was written
    */
   wrote(bytes: Uint8Array): void
 
@@ -75,7 +75,7 @@ export class TunnelTransport implements Transport {
   public write(bytes: Uint8Array): number {
     if (this.ended) return -1
 
-    this.events.wrote(bytes.slice())
+    this.events.wrote(bytes)
     return bytes.length
   }
 

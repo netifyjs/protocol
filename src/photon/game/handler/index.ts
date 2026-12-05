@@ -424,6 +424,8 @@ export class GameHandler {
    * @param session the connection
    */
   private peer(session: Session<GamePeer>): GamePeer {
+    if (session.user !== null) return session.user
+
     const peer = GamePeer.of(session.channel, this.services.clock.now())
     session.user = peer
 
