@@ -138,6 +138,12 @@ type Outbox = {
 export type CourierWatcher = (shard: number) => void
 
 /**
+ * Sends anything held back for a shard before a message goes to it
+ * @param shard where the message is going
+ */
+export type CourierFlusher = (shard: number) => void
+
+/**
  * Sends messages and questions between shards under one topic prefix
  * @class
  */
@@ -203,6 +209,11 @@ export class Courier {
   private readonly watchers: Set<CourierWatcher>
 
   /**
+   * Run ahead of every message
+   */
+  private readonly flushers: Set<CourierFlusher>
+
+  /**
    * Shards that answered and haven't dropped since
    */
   private readonly reached: Set<number>
@@ -241,6 +252,7 @@ export class Courier {
     this.outboxes = new Map<number, Outbox>()
     this.piped = new Set<string>()
     this.watchers = new Set<CourierWatcher>()
+    this.flushers = new Set<CourierFlusher>()
     this.reached = new Set<number>()
     this.epochs = new Map<number, number>()
     this.timer = null
@@ -343,6 +355,15 @@ export class Courier {
    */
   public unwatch(watcher: CourierWatcher): this {
     this.watchers.delete(watcher)
+    return this
+  }
+
+  /**
+   * Lets held back bytes go out ahead of every later message to their shard
+   * @param flusher sends what's held for one shard
+   */
+  public before(flusher: CourierFlusher): this {
+    this.flushers.add(flusher)
     return this
   }
 
@@ -547,6 +568,8 @@ export class Courier {
     raw: boolean,
   ): boolean {
     if (!this.link.isOpen) return false
+
+    for (const flusher of this.flushers) flusher(shard)
 
     const outbox = this.outboxes.get(shard)
     if (outbox !== undefined) {

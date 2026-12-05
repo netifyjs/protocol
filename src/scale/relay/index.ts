@@ -11,9 +11,11 @@ import {
 export type RelayEvents = {
   /**
    * The client sent bytes
-   * @param bytes a copy of what arrived
+   * @param source holds what arrived, borrowed for the call
+   * @param start where it begins
+   * @param size how many bytes arrived
    */
-  read(bytes: Uint8Array): void
+  read(source: Uint8Array, start: number, size: number): void
 
   /**
    * The server is stopping
@@ -38,11 +40,6 @@ export class TunnelRelay extends InboundHandlerAdapter {
   private readonly events: RelayEvents
 
   /**
-   * Bound once for failed writes
-   */
-  private readonly refused: (error: unknown) => void
-
-  /**
    * Where this handler sits, or null
    */
   private context: HandlerContext | null
@@ -55,13 +52,6 @@ export class TunnelRelay extends InboundHandlerAdapter {
 
     this.events = events
     this.context = null
-    this.refused = (error: unknown): void => {
-      const context = this.context
-      if (context === null) return
-
-      void context.fireExceptionCaught(error)
-      void context.close()
-    }
   }
 
   /**
@@ -80,8 +70,7 @@ export class TunnelRelay extends InboundHandlerAdapter {
     const context = this.context
     if (context === null) return
 
-    context.write(ByteBuf.wrap(bytes)).catch(this.refused)
-    void context.flush()
+    context.writeAndFlushSync(ByteBuf.wrap(bytes))
   }
 
   /**
@@ -95,7 +84,14 @@ export class TunnelRelay extends InboundHandlerAdapter {
   ): void | Promise<void> {
     if (!(message instanceof ByteBuf)) return context.fireChannelRead(message)
 
-    this.events.read(message.readBytes(message.readableBytes))
+    const size = message.readableBytes
+
+    this.events.read(
+      message.array,
+      message.arrayOffset + message.readerIndex,
+      size,
+    )
+    message.skipBytes(size)
   }
 
   /**
@@ -110,6 +106,21 @@ export class TunnelRelay extends InboundHandlerAdapter {
     if (event instanceof ShutdownEvent) this.events.stopping(event.deadline)
 
     return context.fireUserEventTriggered(event)
+  }
+
+  /**
+   * Hangs up once frames may have gone missing
+   * @param context the connection
+   * @param error what went wrong
+   */
+  public override exceptionCaught(
+    context: HandlerContext,
+    error: unknown,
+  ): Promise<void> {
+    const fired = context.fireExceptionCaught(error)
+
+    void context.close()
+    return fired
   }
 
   /**

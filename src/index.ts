@@ -1,4 +1,5 @@
 export { PacketCodec } from './codec/index.ts'
+export type { Staging } from './codec/index.ts'
 export {
   Closed,
   Opened,
@@ -22,12 +23,14 @@ export { NameTable } from './names/index.ts'
 export { type DirectWriter, Protocol } from './protocol/index.ts'
 export type { Role } from './protocol/index.ts'
 export {
+  Batch,
   Courier,
   DatagramSwitch,
   Fanout,
   Handoff,
   Layout,
   Mesh,
+  Pending,
   Placement,
   SinkTransport,
   Switchboard,
@@ -37,7 +40,10 @@ export {
   TunnelTransport,
 } from './scale/index.ts'
 export type {
+  BatchTaken,
+  BatchVisitor,
   CourierBytesListener,
+  CourierFlusher,
   CourierListener,
   CourierResponder,
   DatagramReceiver,
@@ -49,6 +55,7 @@ export type {
   Hosted,
   MeshOptions,
   OutletSink,
+  PendingLoss,
   PlacementRule,
   Portable,
   Reach,

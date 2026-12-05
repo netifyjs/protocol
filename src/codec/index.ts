@@ -2,17 +2,46 @@ import {
   ByteBuf,
   ByteToMessageDecoder,
   EncoderError,
+  QueueFullError,
   type DecoderOptions,
   type HandlerContext,
 } from '@netifyjs/netify'
 
 import type { DirectWriter, Protocol } from '../protocol/index.ts'
+import { TunnelOutlet } from '../scale/outlet/index.ts'
+
+/**
+ * Takes encoded bytes written straight into its room
+ */
+export type Staging = {
+  /**
+   * Where reserved bytes get written
+   */
+  readonly stagingBuffer: Uint8Array
+
+  /**
+   * Makes room and gives where it starts, or -1
+   * @param size bytes to make room for
+   */
+  reserve(size: number): number
+
+  /**
+   * Sends what was written into the reserved room
+   * @param unused bytes of the room left over
+   */
+  commitStaged(unused?: number): void
+}
 
 /**
  * Base for a protocol's pipeline handler, with the outbound half done
  * @class
  */
 export abstract class PacketCodec<O = unknown> extends ByteToMessageDecoder<O> {
+  /**
+   * Causes looked through before giving up
+   */
+  private static readonly causes: number = 8
+
   /**
    * The protocol that knows the wire format
    */
@@ -74,6 +103,20 @@ export abstract class PacketCodec<O = unknown> extends ByteToMessageDecoder<O> {
   }
 
   /**
+   * Hangs up on a client too slow to take its frames
+   * @param context the connection
+   * @param error what went wrong
+   */
+  public override exceptionCaught(
+    context: HandlerContext,
+    error: unknown,
+  ): Promise<void> {
+    if (PacketCodec.overflowed(error)) void context.close()
+
+    return context.fireExceptionCaught(error)
+  }
+
+  /**
    * Encodes packets and lets everything else through
    * @param context where the bytes go
    * @param message anything heading out
@@ -119,20 +162,48 @@ export abstract class PacketCodec<O = unknown> extends ByteToMessageDecoder<O> {
   private direct(context: HandlerContext, message: unknown): boolean {
     const writer = this.straight
     const room = writer === null ? -1 : writer.measure(message)
-    if (writer === null || room < 0 || !context.writesToSocket) return false
+    const staging = room < 0 ? null : PacketCodec.staging(context)
+    if (writer === null || staging === null) return false
 
-    const channel = context.channel
-    const offset = channel.reserve(room)
+    const offset = staging.reserve(room)
     if (offset < 0) return false
 
     let taken = -1
     try {
-      taken = writer.write(message, channel.stagingBuffer, offset)
+      taken = writer.write(message, staging.stagingBuffer, offset)
     } finally {
-      channel.commitStaged(taken < 0 ? room : room - taken)
+      staging.commitStaged(taken < 0 ? room : room - taken)
     }
 
     return taken >= 0
+  }
+
+  /**
+   * Whether an error comes from a full outbox
+   * @param error what the pipeline caught
+   */
+  public static overflowed(error: unknown): boolean {
+    let current: unknown = error
+
+    for (let step = 0; step < PacketCodec.causes; step++) {
+      if (current instanceof QueueFullError) return true
+      if (!(current instanceof Error)) return false
+
+      current = current.cause
+    }
+
+    return false
+  }
+
+  /**
+   * Where the next write can be staged directly, or null
+   * @param context the codec's place in the pipeline
+   */
+  public static staging(context: HandlerContext): Staging | null {
+    if (context.writesToSocket) return context.channel
+
+    const outlet = context.previous?.handler
+    return outlet instanceof TunnelOutlet ? outlet : null
   }
 
   /**
@@ -141,12 +212,7 @@ export abstract class PacketCodec<O = unknown> extends ByteToMessageDecoder<O> {
    * @param bytes one or more whole frames
    */
   protected static put(context: HandlerContext, bytes: Uint8Array): void {
-    if (
-      context.writesToSocket &&
-      PacketCodec.stage(context, bytes, 0, bytes.length)
-    ) {
-      return
-    }
+    if (PacketCodec.stage(context, bytes, 0, bytes.length)) return
 
     context.writeSync(ByteBuf.wrap(bytes))
   }
@@ -157,19 +223,16 @@ export abstract class PacketCodec<O = unknown> extends ByteToMessageDecoder<O> {
    * @param frame one or more whole frames
    */
   protected static pass(context: HandlerContext, frame: ByteBuf): boolean {
-    return (
-      context.writesToSocket &&
-      PacketCodec.stage(
-        context,
-        frame.array,
-        frame.arrayOffset + frame.readerIndex,
-        frame.readableBytes,
-      )
+    return PacketCodec.stage(
+      context,
+      frame.array,
+      frame.arrayOffset + frame.readerIndex,
+      frame.readableBytes,
     )
   }
 
   /**
-   * Copies bytes into the connection's outbound buffer, false if they don't fit
+   * Copies bytes into the outbound room, false if there's none
    * @param context where the bytes go
    * @param source array the bytes live in
    * @param start where they begin
@@ -181,12 +244,12 @@ export abstract class PacketCodec<O = unknown> extends ByteToMessageDecoder<O> {
     start: number,
     size: number,
   ): boolean {
-    const channel = context.channel
-    const offset = channel.reserve(size)
-    if (offset < 0) return false
+    const staging = PacketCodec.staging(context)
+    const offset = staging === null ? -1 : staging.reserve(size)
+    if (staging === null || offset < 0) return false
 
-    ByteBuf.copyBytes(source, start, channel.stagingBuffer, offset, size)
-    channel.commitStaged()
+    ByteBuf.copyBytes(source, start, staging.stagingBuffer, offset, size)
+    staging.commitStaged()
 
     return true
   }

@@ -1,6 +1,11 @@
+export { Batch } from './batch/index.ts'
+export type { BatchTaken, BatchVisitor } from './batch/index.ts'
 export { Courier } from './courier/index.ts'
+export { Pending } from './pending/index.ts'
+export type { PendingLoss } from './pending/index.ts'
 export type {
   CourierBytesListener,
+  CourierFlusher,
   CourierListener,
   CourierResponder,
   CourierWatcher,

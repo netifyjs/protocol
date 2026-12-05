@@ -292,6 +292,7 @@ export class Fanout<S = unknown> {
       return
     }
 
+    this.tunnel.settle()
     this.gateway?.publish(this.courier.topic(topic), bytes)
     this.hand(
       shared.filter(
