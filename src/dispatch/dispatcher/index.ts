@@ -2,9 +2,9 @@ import {
   InboundHandlerAdapter,
   type Channel,
   type HandlerContext,
+  type Outcome,
 } from '@netifyjs/netify'
 
-import { Tunnel } from '../../scale/tunnel/index.ts'
 import { Closed, Opened } from '../event/index.ts'
 import { Routes, type Keyed, type Route } from '../route/index.ts'
 import { Session } from '../session/index.ts'
@@ -12,7 +12,7 @@ import { Session } from '../session/index.ts'
 /**
  * A handler method tied to its instance
  */
-type Bound = (session: Session, packet: unknown) => void | Promise<void>
+type Bound = (session: Session, packet: unknown) => Outcome
 
 /**
  * Hands each packet to the method decorated for it
@@ -78,20 +78,26 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   }
 
   /**
-   * Registers every decorated method of a handler, up its prototype chain
+   * Registers every decorated method of a handler, calling its most derived version
    * @param handler an instance with decorated methods
    */
   public add<T extends object>(handler: T): this {
+    const seen = new Set<string>()
     let prototype: unknown = Object.getPrototypeOf(handler)
 
     while (typeof prototype === 'object' && prototype !== null) {
       for (const name of Object.getOwnPropertyNames(prototype)) {
+        if (seen.has(name)) continue
+
         const method: unknown = Object.getOwnPropertyDescriptor(
           prototype,
           name,
         )?.value
         const route = Routes.shared.find(method)
-        if (route !== null) this.register(handler, route)
+        if (route === null) continue
+
+        seen.add(name)
+        this.register(handler, name, route)
       }
 
       prototype = Object.getPrototypeOf(prototype)
@@ -105,12 +111,10 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
    * @param context the connection
    * @param message a decoded packet
    */
-  public override channelRead(
-    context: HandlerContext,
-    message: unknown,
-  ): void | Promise<void> {
+  public override channelRead(context: HandlerContext, message: unknown): void {
     if (typeof message !== 'object' || message === null) {
-      return context.fireChannelRead(message)
+      context.fireChannelRead(message)
+      return
     }
 
     const type: unknown = message.constructor
@@ -121,50 +125,34 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     }
 
     const bound = this.lastKeys?.get((message as Keyed).route) ?? this.lastTyped
-    if (bound === null) return context.fireChannelRead(message)
-
-    const session = this.session(context.channel)
-    session.reading = true
-    return bound(session, message)
-  }
-
-  /**
-   * Sends everything the read's handlers wrote in one flush
-   * @param context the connection
-   */
-  public override channelReadComplete(context: HandlerContext): Promise<void> {
-    const session = this.session(context.channel)
-    if (session.reading) {
-      session.reading = false
-      void context.channel.flush()
+    if (bound === null) {
+      context.fireChannelRead(message)
+      return
     }
 
-    return context.fireChannelReadComplete()
+    const outcome = bound(this.session(context.channel), message)
+    if (outcome instanceof Promise) PacketDispatcher.hold(context, outcome)
   }
 
   /**
    * Tells listeners a connection came up, once across shards
    * @param context the connection
    */
-  public override async channelActive(context: HandlerContext): Promise<void> {
-    if (!Tunnel.carries(context.channel)) {
-      await this.emit(context, Opened.now())
-    }
+  public override channelActive(context: HandlerContext): void {
+    if (!this.session(context.channel).moved) this.emit(context, Opened.now())
 
-    await context.fireChannelActive()
+    context.fireChannelActive()
   }
 
   /**
    * Tells listeners a connection went away
    * @param context the connection
    */
-  public override async channelInactive(
-    context: HandlerContext,
-  ): Promise<void> {
+  public override channelInactive(context: HandlerContext): void {
+    this.emit(context, Closed.now())
     if (this.lastSession?.channel === context.channel) this.lastSession = null
 
-    await this.emit(context, Closed.now())
-    await context.fireChannelInactive()
+    context.fireChannelInactive()
   }
 
   /**
@@ -172,12 +160,33 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
    * @param context the connection
    * @param event whatever an earlier handler raised
    */
-  public override async userEventTriggered(
+  public override userEventTriggered(
     context: HandlerContext,
     event: unknown,
-  ): Promise<void> {
-    await this.emit(context, event)
-    await context.fireUserEventTriggered(event)
+  ): void {
+    this.emit(context, event)
+    context.fireUserEventTriggered(event)
+  }
+
+  /**
+   * Holds later reads back while an async handler runs
+   * @param context the connection
+   * @param outcome what the handler is still doing
+   */
+  private static hold(context: HandlerContext, outcome: Promise<void>): void {
+    const channel = context.channel
+    const paused = channel.isActive
+
+    if (paused) channel.pauseReads()
+    outcome.then(
+      (): void => {
+        if (paused) channel.resumeReads()
+      },
+      (error: unknown): void => {
+        if (paused) channel.resumeReads()
+        context.fireExceptionCaught(error)
+      },
+    )
   }
 
   /**
@@ -185,16 +194,42 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
    * @param context the connection
    * @param event what happened
    */
-  private async emit(context: HandlerContext, event: unknown): Promise<void> {
+  private emit(context: HandlerContext, event: unknown): void {
     if (typeof event !== 'object' || event === null) return
 
     const listeners = this.events.get(event.constructor)
     if (listeners === undefined) return
 
-    const session = Session.of<U>(context.channel)
-    for (const listener of listeners) {
-      await listener(session, event)
+    const session = this.session(context.channel)
+    const rest = PacketDispatcher.run(listeners, 0, session, event)
+    if (rest !== null) PacketDispatcher.hold(context, rest)
+  }
+
+  /**
+   * Calls listeners from one on, waiting for any that return a promise
+   * @param listeners every listener of the event
+   * @param from the first one to call
+   * @param session the connection's session
+   * @param event what happened
+   */
+  private static run(
+    listeners: readonly Bound[],
+    from: number,
+    session: Session,
+    event: unknown,
+  ): Promise<void> | null {
+    for (let index = from; index < listeners.length; index++) {
+      const outcome = listeners[index]?.(session, event)
+      if (!(outcome instanceof Promise)) continue
+
+      return outcome.then(
+        (): Promise<void> | undefined =>
+          PacketDispatcher.run(listeners, index + 1, session, event) ??
+          undefined,
+      )
     }
+
+    return null
   }
 
   /**
@@ -213,10 +248,15 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   /**
    * Files one method under its packet class and key
    * @param handler the instance it runs on
+   * @param name the method's name, looked up on the instance
    * @param route what the method answers to
    */
-  private register(handler: object, route: Route): void {
-    const bound: Bound = route.method.bind(handler)
+  private register(handler: object, name: string, route: Route): void {
+    const method: unknown = Reflect.get(handler, name)
+    const bound: Bound =
+      typeof method === 'function'
+        ? (method as Route['method']).bind(handler)
+        : route.method.bind(handler)
     this.lastType = null
 
     if (route.event) {
@@ -227,8 +267,10 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     }
 
     if (route.key === null) {
-      if (this.typed.has(route.type))
+      if (this.typed.has(route.type)) {
         throw new Error('Packet is already handled')
+      }
+
       this.typed.set(route.type, bound)
       return
     }

@@ -1,20 +1,6 @@
 import type { Transport } from '@netifyjs/netify'
 
-/**
- * What a moved session's transport tells the tunnel
- */
-export type TransportEvents = {
-  /**
-   * The session wrote bytes
-   * @param bytes a borrowed view of what was written
-   */
-  wrote(bytes: Uint8Array): void
-
-  /**
-   * The session hung up
-   */
-  ended(): void
-}
+import type { TunnelSink } from '../outbound/index.ts'
 
 /**
  * Stands in for the socket of a session whose client is on another shard
@@ -22,91 +8,88 @@ export type TransportEvents = {
  */
 export class TunnelTransport implements Transport {
   /**
-   * Never a datagram socket
-   */
-  public readonly datagram: boolean = false
-
-  /**
-   * Where the client connected from
+   * The client's address on its own shard
    */
   public readonly remoteAddress: string
 
   /**
-   * Port the client connected from
+   * The client's port on its own shard
    */
   public readonly remotePort: number
 
   /**
-   * Whether either end hung up
+   * Whether the session is over
    */
   public ended: boolean
 
   /**
-   * Whether the session asked for reads to stop
+   * Where frames go
    */
-  public paused: boolean
+  private readonly sink: TunnelSink
 
   /**
-   * Hears what the session does
+   * Hears that the session ended here
    */
-  private readonly events: TransportEvents
+  private readonly over: () => void
 
   /**
-   * @param remoteAddress where the client connected from
-   * @param remotePort port the client connected from
-   * @param events hears what the session does
+   * @param remoteAddress the client's address on its own shard
+   * @param remotePort the client's port on its own shard
+   * @param sink where frames go
+   * @param over hears that the session ended here
    */
   public constructor(
     remoteAddress: string,
     remotePort: number,
-    events: TransportEvents,
+    sink: TunnelSink,
+    over: () => void,
   ) {
     this.remoteAddress = remoteAddress
     this.remotePort = remotePort
-    this.events = events
+    this.sink = sink
+    this.over = over
     this.ended = false
-    this.paused = false
   }
 
   /**
-   * Sends bytes towards the client
-   * @param bytes what the session wrote
+   * Hands bytes to the client's shard
+   * @param bytes one or more whole frames
    */
   public write(bytes: Uint8Array): number {
     if (this.ended) return -1
 
-    this.events.wrote(bytes)
+    this.sink(bytes, 0, bytes.length)
     return bytes.length
   }
 
   /**
-   * Tells the client's shard to hang up
+   * Ends the session and tells the client's shard
    */
   public end(): void {
     if (this.ended) return
 
     this.ended = true
-    this.events.ended()
+    this.over()
   }
 
   /**
-   * Stops writes after the client went away
+   * Ends the session without telling anyone
    */
   public cut(): void {
     this.ended = true
   }
 
   /**
-   * Notes that the session asked for reads to stop
+   * Can't stop the other shard, so the channel holds reads back itself
    */
-  public pause(): void {
-    this.paused = true
+  public pause(): boolean {
+    return false
   }
 
   /**
-   * Notes that the session takes reads again
+   * Nothing to resume
    */
   public resume(): void {
-    this.paused = false
+    return
   }
 }

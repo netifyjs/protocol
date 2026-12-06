@@ -177,14 +177,17 @@ class Halls extends InboundHandlerAdapter implements Portable<string> {
     context: HandlerContext,
     message: unknown,
   ): void | Promise<void> {
-    if (typeof message !== 'string') return context.fireChannelRead(message)
+    if (typeof message !== 'string') {
+      context.fireChannelRead(message)
+      return
+    }
 
     const channel = context.channel
     const [command = '', first = '', second = ''] = message.split(' ')
     const guest = this.guests.get(channel)
 
     if (command === 'front') {
-      channel.writeAndFlushSync(`front ${String(this.mesh.link.id)}`)
+      channel.writeAndFlush(`front ${String(this.mesh.link.id)}`)
     } else if (command === 'hello') {
       channel.attributes.set<string>(Halls.greeting, first)
     } else if (command === 'enter') {
@@ -193,7 +196,7 @@ class Halls extends InboundHandlerAdapter implements Portable<string> {
       return this.find(channel, first)
     } else if (command === 'stall') {
       Bun.sleepSync(Number(first))
-      channel.writeAndFlushSync('stalled')
+      channel.writeAndFlush('stalled')
     } else if (guest !== undefined) {
       this.serve(channel, guest, command, first)
     }
@@ -203,10 +206,10 @@ class Halls extends InboundHandlerAdapter implements Portable<string> {
    * Takes a guest out of their hall
    * @param context the connection
    */
-  public override channelInactive(context: HandlerContext): Promise<void> {
+  public override channelInactive(context: HandlerContext): void {
     this.guests.delete(context.channel)
 
-    return context.fireChannelInactive()
+    context.fireChannelInactive()
   }
 
   /**
@@ -227,7 +230,7 @@ class Halls extends InboundHandlerAdapter implements Portable<string> {
 
     this.guests.set(channel, { name, hall })
     this.mesh.fanout.join(channel, hall)
-    channel.writeAndFlushSync(
+    channel.writeAndFlush(
       `entered ${hall} ${String(this.mesh.link.id)} ${this.carry(channel)}`,
     )
   }
@@ -254,13 +257,13 @@ class Halls extends InboundHandlerAdapter implements Portable<string> {
       this.burst(hall, Number(word))
     } else if (command === 'alone') {
       fanout.separate(channel)
-      channel.writeAndFlushSync('alone')
+      channel.writeAndFlush('alone')
     } else if (command === 'shared') {
-      channel.writeAndFlushSync(`shared ${String(fanout.sharing(guest.hall))}`)
+      channel.writeAndFlush(`shared ${String(fanout.sharing(guest.hall))}`)
     } else if (command === 'pid') {
-      channel.writeAndFlushSync(`pid ${String(process.pid)}`)
+      channel.writeAndFlush(`pid ${String(process.pid)}`)
     } else if (command === 'count') {
-      channel.writeAndFlushSync(`count ${String(hall.length)}`)
+      channel.writeAndFlush(`count ${String(hall.length)}`)
     } else if (command === 'flood') {
       void this.flood(channel, Number(word))
     } else if (command === 'bye') {
@@ -275,11 +278,11 @@ class Halls extends InboundHandlerAdapter implements Portable<string> {
    */
   private async flood(channel: Channel, lines: number): Promise<void> {
     for (let line = 0; line < lines; line++) {
-      channel.writeAndFlushSync(`drop ${String(line)} ${'x'.repeat(1000)}`)
+      channel.writeAndFlush(`drop ${String(line)} ${'x'.repeat(1000)}`)
       if (line % 500 === 499) await Bun.sleep(1)
     }
 
-    channel.writeAndFlushSync('flooded')
+    channel.writeAndFlush('flooded')
   }
 
   /**
@@ -294,8 +297,7 @@ class Halls extends InboundHandlerAdapter implements Portable<string> {
         continue
       }
 
-      for (const channel of hall)
-        channel.writeAndFlushSync(`line ${String(line)}`)
+      for (const channel of hall) channel.writeAndFlush(`line ${String(line)}`)
     }
   }
 
@@ -311,7 +313,7 @@ class Halls extends InboundHandlerAdapter implements Portable<string> {
         ? await this.mesh.courier.seek<string>('who', name)
         : { shard: this.mesh.link.id, value: here.hall }
 
-    channel.writeAndFlushSync(
+    channel.writeAndFlush(
       found === null
         ? 'found nobody'
         : `found ${found.value} ${String(found.shard)}`,

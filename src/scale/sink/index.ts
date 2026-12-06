@@ -1,15 +1,10 @@
 import type { Transport } from '@netifyjs/netify'
 
 /**
- * A socket that throws away everything written to it
+ * A socket with nobody on the other end, for channels that only hold subscriptions
  * @class
  */
 export class SinkTransport implements Transport {
-  /**
-   * Never a datagram socket
-   */
-  public readonly datagram: boolean = false
-
   /**
    * No peer
    */
@@ -21,7 +16,7 @@ export class SinkTransport implements Transport {
   public readonly remotePort: number = 0
 
   /**
-   * Takes the bytes and drops them
+   * Takes everything and drops it
    * @param bytes what was written
    */
   public write(bytes: Uint8Array): number {
@@ -29,17 +24,17 @@ export class SinkTransport implements Transport {
   }
 
   /**
-   * Nothing to shut down
+   * Nothing to end
    */
   public end(): void {
     return
   }
 
   /**
-   * Nothing to pause
+   * Nothing ever arrives
    */
-  public pause(): void {
-    return
+  public pause(): boolean {
+    return true
   }
 
   /**

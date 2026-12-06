@@ -1,17 +1,15 @@
 import {
-  AttributeKey,
   ByteBuf,
+  Channel,
   ShutdownEvent,
-  type Channel,
-  type ChannelHandler,
   type ChannelSetup,
   type Logger,
 } from '@netifyjs/netify'
 
+import { Session } from '../../dispatch/session/index.ts'
 import { Batch, type BatchVisitor } from '../batch/index.ts'
 import { Courier } from '../courier/index.ts'
-import { HostedChannel } from '../hosted/index.ts'
-import { type OutletSink, TunnelOutlet } from '../outlet/index.ts'
+import { TunnelOutbound, type TunnelSink } from '../outbound/index.ts'
 import { Pending } from '../pending/index.ts'
 import type { Portable, Reach } from '../portable/index.ts'
 import { TunnelRelay } from '../relay/index.ts'
@@ -37,7 +35,7 @@ export type TunnelOptions<S> = {
   readonly setup: ChannelSetup | null
 
   /**
-   * Hears about sessions that failed to start
+   * Where moved sessions log
    */
   readonly logger: Logger
 }
@@ -153,12 +151,6 @@ type Stopping = readonly [id: number, deadline: number]
  */
 export class Tunnel<S = unknown> {
   /**
-   * Marks a connection whose client is on another shard
-   */
-  private static readonly hosted: AttributeKey<boolean> =
-    new AttributeKey<boolean>('netify:protocol:scale:hosted')
-
-  /**
    * Bytes a session id takes in front of a payload
    */
   private static readonly ID: number = 4
@@ -179,7 +171,7 @@ export class Tunnel<S = unknown> {
   private readonly setup: ChannelSetup | null
 
   /**
-   * Hears about sessions that failed to start
+   * Where moved sessions log
    */
   private readonly logger: Logger
 
@@ -202,16 +194,6 @@ export class Tunnel<S = unknown> {
    * Bound for the link's watcher list
    */
   private readonly lost: (shard: number) => void
-
-  /**
-   * Clients with broadcast bytes waiting to leave
-   */
-  private readonly touched: Set<Channel>
-
-  /**
-   * Sends the broadcast bytes that wait
-   */
-  private readonly flusher: () => void
 
   /**
    * Replies waiting to go back to the clients' shards
@@ -253,12 +235,6 @@ export class Tunnel<S = unknown> {
     this.lost = (shard: number): void => {
       this.abandon(shard)
     }
-    this.touched = new Set<Channel>()
-    this.flusher = (): void => {
-      for (const channel of this.touched) channel.flushEncoded()
-
-      this.touched.clear()
-    }
     this.downs = Pending.of(
       this.courier,
       'down',
@@ -291,16 +267,7 @@ export class Tunnel<S = unknown> {
       const guest = this.guests.get(from)?.get(id)
       if (guest === undefined) return
 
-      void guest.channel.handleMessage(
-        new ByteBuf(
-          bytes,
-          size,
-          ByteBuf.defaultMaxCapacity,
-          start,
-          start + size,
-        ),
-        size,
-      )
+      guest.channel.receiveBytes(bytes.slice(start, start + size))
     }
 
     this.courier
@@ -339,14 +306,6 @@ export class Tunnel<S = unknown> {
    */
   public static of<S>(options: TunnelOptions<S>): Tunnel<S> {
     return new Tunnel<S>(options)
-  }
-
-  /**
-   * Whether a connection's client is on another shard
-   * @param channel the connection handlers see
-   */
-  public static carries(channel: Channel): boolean {
-    return channel.attributes.get<boolean>(Tunnel.hosted) === true
   }
 
   /**
@@ -402,9 +361,9 @@ export class Tunnel<S = unknown> {
     pipeline.addLast<TunnelRelay>(this.courier.topic('relay'), relay)
 
     for (const name of pipeline.names().reverse()) {
-      const handler = pipeline.get<ChannelHandler>(name)
+      const handler = pipeline.get(name)
       if (handler === null || handler === relay) continue
-      if (this.portable.retires(handler)) pipeline.remove<ChannelHandler>(name)
+      if (this.portable.retires(handler)) pipeline.remove(name)
     }
   }
 
@@ -515,23 +474,7 @@ export class Tunnel<S = unknown> {
       return
     }
 
-    const transport = new TunnelTransport(opening.address, opening.port, {
-      /**
-       * Sends what bypassed the pipeline
-       * @param bytes what the session wrote
-       */
-      wrote: (bytes: Uint8Array): void => {
-        this.downs.hold(from, opening.id, bytes, 0, bytes.length)
-      },
-      /**
-       * Ends the session with its connection
-       */
-      ended: (): void => {
-        this.forget(guest)
-        this.courier.tell(from, 'end', opening.id)
-      },
-    })
-    const sink: OutletSink = (
+    const sink: TunnelSink = (
       source: Uint8Array,
       start: number,
       size: number,
@@ -540,7 +483,25 @@ export class Tunnel<S = unknown> {
         this.downs.hold(from, opening.id, source, start, size)
       }
     }
-    const channel = new HostedChannel(transport, sink)
+    const transport = new TunnelTransport(
+      opening.address,
+      opening.port,
+      sink,
+      (): void => {
+        this.forget(guest)
+        this.courier.tell(from, 'end', opening.id)
+      },
+    )
+    const channel = new Channel(transport, {
+      /**
+       * Where the session logs
+       */
+      logger: this.logger,
+      /**
+       * Hands frames to the client's shard without a socket buffer
+       */
+      outbound: TunnelOutbound.factory(sink),
+    })
     const guest: Hosted = {
       front: from,
       id: opening.id,
@@ -553,23 +514,14 @@ export class Tunnel<S = unknown> {
     guests.set(opening.id, guest)
     this.guests.set(from, guests)
     this.hosts.set(channel, guest)
-    channel.attributes.set<boolean>(Tunnel.hosted, true)
+    Session.of(channel).moved = true
     this.courier.tell(from, 'opened', opening.id)
 
-    channel
-      .activate(async (fresh: Channel): Promise<void> => {
-        await setup(fresh)
-        fresh.pipeline.addFirst<TunnelOutlet>(
-          this.courier.topic('outlet'),
-          new TunnelOutlet(sink),
-        )
-        this.portable.adopt(fresh, opening.state)
-      })
-      .catch((err: unknown): void => {
-        this.logger.warn({ err }, 'Session failed to start')
-        this.evict(guest, true)
-      })
-    void channel.handleData(opening.bytes)
+    channel.activate((fresh: Channel): void => {
+      setup(fresh)
+      this.portable.adopt(fresh, opening.state)
+    })
+    channel.receiveBytes(opening.bytes)
   }
 
   /**
@@ -685,10 +637,7 @@ export class Tunnel<S = unknown> {
    * @param bytes whole frames
    */
   private share(channel: Channel, bytes: Uint8Array): void {
-    if (this.touched.size === 0) queueMicrotask(this.flusher)
-
-    channel.writeEncodedSync(bytes)
-    this.touched.add(channel)
+    channel.send(ByteBuf.wrap(bytes))
   }
 
   /**
@@ -699,10 +648,7 @@ export class Tunnel<S = unknown> {
   private warn(guest: Hosted | undefined, deadline: number): void {
     if (guest === undefined) return
 
-    const channel = guest.channel
-    void channel.execute((): Promise<void> =>
-      channel.pipeline.fireUserEventTriggered(new ShutdownEvent(deadline)),
-    )
+    guest.channel.pipeline.fireUserEventTriggered(new ShutdownEvent(deadline))
   }
 
   /**
@@ -731,7 +677,7 @@ export class Tunnel<S = unknown> {
     guest.transport.cut()
     if (notify) this.courier.tell(guest.front, 'end', guest.id)
 
-    void guest.channel.handleClose()
+    guest.channel.ended()
   }
 
   /**

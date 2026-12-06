@@ -280,7 +280,7 @@ export class Fanout<S = unknown> {
     const shared: Channel[] = []
 
     for (const channel of channels) {
-      if (bytes === null || this.own(channel)) channel.writeAndFlushSync(packet)
+      if (bytes === null || this.own(channel)) channel.writeAndFlush(packet)
       else shared.push(channel)
     }
 
@@ -320,13 +320,13 @@ export class Fanout<S = unknown> {
       const guest = this.tunnel.hostOf(channel)
       const reach = this.portable.reach(channel)
       if (reach === 'packet' || guest?.reach === 'packet') {
-        channel.writeAndFlushSync(packet)
+        channel.writeAndFlush(packet)
         continue
       }
 
       if (guest === null) {
-        if (reach === 'socket') channel.writeAndFlushEncodedSync(bytes)
-        else channel.writeAndFlushSync(ByteBuf.wrap(bytes))
+        if (reach === 'socket') channel.send(bytes)
+        else channel.writeAndFlush(ByteBuf.wrap(bytes))
 
         continue
       }
@@ -437,9 +437,9 @@ export class Fanout<S = unknown> {
       const guest = this.tunnel.hostOf(channel)
       if (guest === null) {
         if (this.portable.reach(channel) === 'socket') {
-          channel.writeAndFlushEncodedSync(bytes)
+          channel.send(bytes)
         } else {
-          channel.writeAndFlushSync(ByteBuf.wrap(bytes))
+          channel.writeAndFlush(ByteBuf.wrap(bytes))
         }
 
         continue

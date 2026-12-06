@@ -1,6 +1,14 @@
 import { describe, expect, test } from 'bun:test'
 
+import {
+  Channel,
+  InboundHandlerAdapter,
+  type HandlerContext,
+  type Transport,
+} from '@netifyjs/netify'
+
 import { PacketDispatcher, on, type Session } from '../../../src/index.ts'
+import { Notes } from '../../fixtures/tally/index.ts'
 
 /**
  * A packet with nothing in it
@@ -40,6 +48,159 @@ class First {
  */
 class Second extends First {}
 
+/**
+ * Overrides the ping handler without decorating it again
+ * @class
+ */
+class Louder extends First {
+  /**
+   * Counts the ping twice
+   * @param session the connection
+   * @param packet the ping
+   */
+  public override ping(session: Session, packet: Ping): void {
+    super.ping(session, packet)
+    this.last += 1
+  }
+}
+
+/**
+ * A packet carrying a number
+ * @class
+ */
+class Step {
+  /**
+   * Its place in the run
+   */
+  public readonly value: number
+
+  /**
+   * @param value its place in the run
+   */
+  public constructor(value: number) {
+    this.value = value
+  }
+}
+
+/**
+ * Takes its time over some steps
+ * @class
+ */
+class Slow {
+  /**
+   * Steps in the order they finished
+   */
+  public readonly done: number[]
+
+  /**
+   * Starts with nothing done
+   */
+  public constructor() {
+    this.done = []
+  }
+
+  /**
+   * Waits on odd steps and fails on step 9
+   * @param session the connection
+   * @param packet the step
+   */
+  @on<Step>(Step)
+  public async step(session: Session, packet: Step): Promise<void> {
+    if (packet.value % 2 === 1) await Bun.sleep(2)
+    if (packet.value === 9) throw new Error('Step failed')
+
+    this.done.push(packet.value)
+  }
+}
+
+/**
+ * Keeps the errors that reach it
+ * @class
+ */
+class Catcher extends InboundHandlerAdapter {
+  /**
+   * Error messages so far
+   */
+  public readonly errors: string[]
+
+  /**
+   * Starts with none
+   */
+  public constructor() {
+    super()
+
+    this.errors = []
+  }
+
+  /**
+   * Notes the error
+   * @param context not used
+   * @param error what went wrong
+   */
+  public override exceptionCaught(
+    context: HandlerContext,
+    error: unknown,
+  ): void {
+    this.errors.push(error instanceof Error ? error.message : String(error))
+  }
+}
+
+/**
+ * A socket that takes everything and can pause
+ * @class
+ */
+class QuietTransport implements Transport {
+  /**
+   * Made up peer address
+   */
+  public readonly remoteAddress: string = '127.0.0.1'
+
+  /**
+   * Made up peer port
+   */
+  public readonly remotePort: number = 1
+
+  /**
+   * Takes it all
+   * @param bytes what was written
+   */
+  public write(bytes: Uint8Array): number {
+    return bytes.length
+  }
+
+  /**
+   * Nothing to end
+   */
+  public end(): void {
+    return
+  }
+
+  /**
+   * Can stop reads
+   */
+  public pause(): boolean {
+    return true
+  }
+
+  /**
+   * Nothing to resume
+   */
+  public resume(): void {
+    return
+  }
+}
+
+/**
+ * Channel on a quiet socket with logs kept out of the output
+ */
+const quietChannel = (): Channel =>
+  new Channel(new QuietTransport(), {
+    /**
+     * Keeps logs out of the test output
+     */
+    logger: new Notes(),
+  })
+
 describe('PacketDispatcher', (): void => {
   test('takes inherited handlers and refuses two for one packet', (): void => {
     const dispatcher = PacketDispatcher.of<unknown>().add<Second>(new Second())
@@ -47,5 +208,39 @@ describe('PacketDispatcher', (): void => {
     expect<() => PacketDispatcher>((): PacketDispatcher =>
       dispatcher.add<First>(new First()),
     ).toThrow('Packet is already handled')
+  })
+
+  test('calls an override of a decorated method', (): void => {
+    const handler = new Louder()
+    const channel = quietChannel()
+    channel.pipeline.addLast<PacketDispatcher>(
+      'dispatcher',
+      PacketDispatcher.of<unknown>().add<Louder>(handler),
+    )
+    channel.activate()
+
+    const ping = new Ping()
+    channel.pipeline.fireChannelRead(ping)
+
+    expect<number>(handler.last).toBe(ping.at + 1)
+  })
+
+  test('holds later packets behind an async handler and reports its failure', async (): Promise<void> => {
+    const slow = new Slow()
+    const catcher = new Catcher()
+    const channel = quietChannel()
+    channel.pipeline
+      .addLast<PacketDispatcher>(
+        'dispatcher',
+        PacketDispatcher.of<unknown>().add<Slow>(slow),
+      )
+      .addLast<Catcher>('catcher', catcher)
+    channel.activate()
+
+    for (const value of [1, 2, 3, 9, 4]) channel.receive(new Step(value), 1)
+    while (slow.done.length < 4) await Bun.sleep(1)
+
+    expect<number[]>(slow.done).toEqual([1, 2, 3, 4])
+    expect<string[]>(catcher.errors).toEqual(['Step failed'])
   })
 })

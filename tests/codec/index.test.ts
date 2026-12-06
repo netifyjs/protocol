@@ -1,8 +1,7 @@
 import { expect, test } from 'bun:test'
 
-import { Channel, QueueFullError, type Transport } from '@netifyjs/netify'
+import { Channel, type Transport } from '@netifyjs/netify'
 
-import { PacketCodec } from '../../src/index.ts'
 import {
   RawReply,
   SmartFoxPro,
@@ -15,11 +14,6 @@ import { Notes } from '../fixtures/tally/index.ts'
  * @class
  */
 class StuckTransport implements Transport {
-  /**
-   * Streams, not packets
-   */
-  public readonly datagram: boolean
-
   /**
    * Made up peer address
    */
@@ -44,7 +38,6 @@ class StuckTransport implements Transport {
    * Starts open and reading
    */
   public constructor() {
-    this.datagram = false
     this.remoteAddress = '127.0.0.1'
     this.remotePort = 1
     this.ended = false
@@ -68,8 +61,9 @@ class StuckTransport implements Transport {
   /**
    * Notes the pause
    */
-  public pause(): void {
+  public pause(): boolean {
     this.paused = true
+    return true
   }
 
   /**
@@ -96,19 +90,13 @@ test('hangs up on a client whose outbox is full', async (): Promise<void> => {
     'smartfox',
     SmartFoxPro.server().codec(),
   )
-  await channel.activate()
+  channel.activate()
 
   for (let reply = 0; reply < 10; reply++) {
-    channel.writeAndFlushSync(RawReply.of(['move', String(reply)]))
+    channel.writeAndFlush(RawReply.of(['move', String(reply)]))
   }
 
   await channel.closed
 
   expect<boolean>(transport.ended).toBe(true)
-  expect<boolean[]>([
-    PacketCodec.overflowed(
-      new Error('Write was refused', { cause: new QueueFullError() }),
-    ),
-    PacketCodec.overflowed(new Error('Something else')),
-  ]).toEqual([true, false])
 })

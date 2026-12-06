@@ -115,10 +115,10 @@ export class Caller extends InboundHandlerAdapter {
    * Notes that the connection is gone
    * @param context the connection
    */
-  public override channelInactive(context: HandlerContext): Promise<void> {
+  public override channelInactive(context: HandlerContext): void {
     this.left()
 
-    return context.fireChannelInactive()
+    context.fireChannelInactive()
   }
 
   /**
@@ -126,9 +126,7 @@ export class Caller extends InboundHandlerAdapter {
    * @param text one line or several, newlines included
    */
   public raw(text: string): void {
-    this.channel?.writeAndFlushSync(
-      ByteBuf.wrap(new TextEncoder().encode(text)),
-    )
+    this.channel?.writeAndFlush(ByteBuf.wrap(new TextEncoder().encode(text)))
   }
 
   /**
@@ -137,7 +135,7 @@ export class Caller extends InboundHandlerAdapter {
    * @param reply first word of the answer
    */
   public ask(line: string, reply: string): Promise<string[]> {
-    this.channel?.writeAndFlushSync(line)
+    this.channel?.writeAndFlush(line)
 
     return this.next(reply)
   }

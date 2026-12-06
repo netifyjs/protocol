@@ -1,5 +1,4 @@
 export { PacketCodec } from './codec/index.ts'
-export type { Staging } from './codec/index.ts'
 export {
   Closed,
   Opened,
@@ -35,7 +34,7 @@ export {
   SinkTransport,
   Switchboard,
   Tunnel,
-  TunnelOutlet,
+  TunnelOutbound,
   TunnelRelay,
   TunnelTransport,
 } from './scale/index.ts'
@@ -54,13 +53,12 @@ export type {
   HandoffReturn,
   Hosted,
   MeshOptions,
-  OutletSink,
   PendingLoss,
   PlacementRule,
   Portable,
   Reach,
   RelayEvents,
   SwitchboardLocal,
-  TransportEvents,
   TunnelOptions,
+  TunnelSink,
 } from './scale/index.ts'

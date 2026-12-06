@@ -72,24 +72,15 @@ export class TunnelRelay extends InboundHandlerAdapter {
     const context = this.context
     if (context === null) return
 
-    const channel = context.channel
-    const offset = context.writesToSocket ? channel.reserve(size) : -1
-    if (offset < 0) {
-      context.writeAndFlushSync(
-        new ByteBuf(
-          source,
-          size,
-          ByteBuf.defaultMaxCapacity,
-          start,
-          start + size,
-        ),
-      )
-      return
-    }
-
-    ByteBuf.copyBytes(source, start, channel.stagingBuffer, offset, size)
-    channel.commitStaged()
-    channel.flushEncoded()
+    const frame = new ByteBuf(
+      source,
+      size,
+      ByteBuf.defaultMaxCapacity,
+      start,
+      start + size,
+    )
+    if (context.writesToSocket) context.channel.send(frame)
+    else context.writeAndFlush(frame)
   }
 
   /**
@@ -97,11 +88,11 @@ export class TunnelRelay extends InboundHandlerAdapter {
    * @param context the connection
    * @param message bytes, or anything else
    */
-  public override channelRead(
-    context: HandlerContext,
-    message: unknown,
-  ): void | Promise<void> {
-    if (!(message instanceof ByteBuf)) return context.fireChannelRead(message)
+  public override channelRead(context: HandlerContext, message: unknown): void {
+    if (!(message instanceof ByteBuf)) {
+      context.fireChannelRead(message)
+      return
+    }
 
     const size = message.readableBytes
 
@@ -121,10 +112,10 @@ export class TunnelRelay extends InboundHandlerAdapter {
   public override userEventTriggered(
     context: HandlerContext,
     event: unknown,
-  ): Promise<void> {
+  ): void {
     if (event instanceof ShutdownEvent) this.events.stopping(event.deadline)
 
-    return context.fireUserEventTriggered(event)
+    context.fireUserEventTriggered(event)
   }
 
   /**
@@ -135,21 +126,19 @@ export class TunnelRelay extends InboundHandlerAdapter {
   public override exceptionCaught(
     context: HandlerContext,
     error: unknown,
-  ): Promise<void> {
-    const fired = context.fireExceptionCaught(error)
-
+  ): void {
+    context.fireExceptionCaught(error)
     void context.close()
-    return fired
   }
 
   /**
    * Tells the session's shard the client went away
    * @param context the connection
    */
-  public override channelInactive(context: HandlerContext): Promise<void> {
+  public override channelInactive(context: HandlerContext): void {
     this.context = null
     this.events.closed()
 
-    return context.fireChannelInactive()
+    context.fireChannelInactive()
   }
 }

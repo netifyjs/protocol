@@ -1,7 +1,5 @@
 import { AttributeKey, type Channel } from '@netifyjs/netify'
 
-import { PacketCodec } from '../../codec/index.ts'
-
 /**
  * One connection and whoever is logged in on it
  * @class
@@ -24,14 +22,9 @@ export class Session<U = unknown> {
   public user: U | null
 
   /**
-   * Whether a read is under way, and its sends wait for one flush at the end
+   * Whether it came over from another shard with its state
    */
-  public reading: boolean
-
-  /**
-   * Codec sends go straight to, or null
-   */
-  private codec: PacketCodec | null
+  public moved: boolean
 
   /**
    * Starts with nobody logged in
@@ -40,8 +33,7 @@ export class Session<U = unknown> {
   private constructor(channel: Channel) {
     this.channel = channel
     this.user = null
-    this.reading = false
-    this.codec = null
+    this.moved = false
   }
 
   /**
@@ -58,25 +50,15 @@ export class Session<U = unknown> {
   }
 
   /**
-   * Sends a packet through the pipeline
+   * Sends a packet through the pipeline, going out at the end of the read or turn
    * @param packet anything the codec knows how to encode
    */
   public send(packet: unknown): void {
-    if (this.codec?.attached !== true) {
-      this.codec = PacketCodec.on(this.channel)
-    }
-
-    if (this.codec?.send(packet) === true) {
-      if (!this.reading) void this.channel.flush()
-      return
-    }
-
-    if (this.reading) this.channel.writeSync(packet)
-    else this.channel.writeAndFlushSync(packet)
+    this.channel.writeAndFlush(packet)
   }
 
   /**
-   * Hangs up
+   * Hangs up once what's queued has gone out
    */
   public close(): Promise<void> {
     return this.channel.close()
