@@ -3,10 +3,18 @@ import { ByteBuf } from '@netifyjs/netify'
 /**
  * Hears one session's share of a batch
  * @param id the session on the client's shard
- * @param bytes its frames, a view into the batch
+ * @param bytes the whole batch, borrowed for the call
+ * @param start where the session's frames begin
+ * @param size how many bytes they take
  * @param from the shard that sent the batch
  */
-export type BatchVisitor = (id: number, bytes: Uint8Array, from: number) => void
+export type BatchVisitor = (
+  id: number,
+  bytes: Uint8Array,
+  start: number,
+  size: number,
+  from: number,
+) => void
 
 /**
  * Everything a batch held as it was taken
@@ -185,11 +193,11 @@ export class Batch {
     while (at + Batch.HEAD <= bytes.length) {
       const id = Batch.word(bytes, at)
       const start = at + Batch.HEAD
-      const end = start + Batch.word(bytes, at + 4)
-      if (end > bytes.length) throw new Error('Batch is cut short')
+      const size = Batch.word(bytes, at + 4)
+      if (start + size > bytes.length) throw new Error('Batch is cut short')
 
-      visit(id, bytes.subarray(start, end), from)
-      at = end
+      visit(id, bytes, start, size, from)
+      at = start + size
     }
   }
 

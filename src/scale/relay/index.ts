@@ -64,13 +64,32 @@ export class TunnelRelay extends InboundHandlerAdapter {
 
   /**
    * Writes bytes from the session's shard to the client
-   * @param bytes whole frames
+   * @param source holds whole frames and is never written again
+   * @param start where they begin
+   * @param size how many bytes they take
    */
-  public deliver(bytes: Uint8Array): void {
+  public deliver(source: Uint8Array, start: number, size: number): void {
     const context = this.context
     if (context === null) return
 
-    context.writeAndFlushSync(ByteBuf.wrap(bytes))
+    const channel = context.channel
+    const offset = context.writesToSocket ? channel.reserve(size) : -1
+    if (offset < 0) {
+      context.writeAndFlushSync(
+        new ByteBuf(
+          source,
+          size,
+          ByteBuf.defaultMaxCapacity,
+          start,
+          start + size,
+        ),
+      )
+      return
+    }
+
+    ByteBuf.copyBytes(source, start, channel.stagingBuffer, offset, size)
+    channel.commitStaged()
+    channel.flushEncoded()
   }
 
   /**

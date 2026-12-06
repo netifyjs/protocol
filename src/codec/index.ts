@@ -1,8 +1,10 @@
 import {
+  AttributeKey,
   ByteBuf,
   ByteToMessageDecoder,
   EncoderError,
   QueueFullError,
+  type Channel,
   type DecoderOptions,
   type HandlerContext,
 } from '@netifyjs/netify'
@@ -43,6 +45,27 @@ export abstract class PacketCodec<O = unknown> extends ByteToMessageDecoder<O> {
   private static readonly causes: number = 8
 
   /**
+   * Where a channel keeps its codec
+   */
+  private static readonly key: AttributeKey<PacketCodec> =
+    new AttributeKey<PacketCodec>('netify:protocol:codec')
+
+  /**
+   * Its place in the pipeline, or null
+   */
+  private context: HandlerContext | null
+
+  /**
+   * Pipeline version the last check of what follows belongs to
+   */
+  private checked: number
+
+  /**
+   * Whether no outbound handler follows it
+   */
+  private last: boolean
+
+  /**
    * The protocol that knows the wire format
    */
   private readonly speaks: Protocol
@@ -73,6 +96,78 @@ export abstract class PacketCodec<O = unknown> extends ByteToMessageDecoder<O> {
     this.straight = protocol.straight()
     this.starts = []
     this.produced = []
+    this.context = null
+    this.checked = -1
+    this.last = false
+  }
+
+  /**
+   * The codec a channel was set up with, or null
+   * @param channel the connection
+   */
+  public static on(channel: Channel): PacketCodec | null {
+    return channel.attributes.get<PacketCodec>(PacketCodec.key)
+  }
+
+  /**
+   * Whether it still sits in a pipeline
+   */
+  public get attached(): boolean {
+    return this.context !== null
+  }
+
+  /**
+   * Remembers where it sits and puts itself on the channel
+   * @param context its place in the pipeline
+   */
+  public handlerAdded(context: HandlerContext): void {
+    this.context = context
+    this.checked = -1
+    context.channel.attributes.set<PacketCodec>(PacketCodec.key, this)
+  }
+
+  /**
+   * Takes itself off the channel and hands on leftover bytes
+   * @param context its place in the pipeline
+   */
+  public override handlerRemoved(context: HandlerContext): Promise<void> {
+    this.context = null
+
+    const attributes = context.channel.attributes
+    if (attributes.get<PacketCodec>(PacketCodec.key) === this) {
+      attributes.delete<PacketCodec>(PacketCodec.key)
+    }
+
+    return super.handlerRemoved(context)
+  }
+
+  /**
+   * Encodes a packet without walking the pipeline, false if something else has to see it
+   * @param packet anything heading out
+   */
+  public send(packet: unknown): boolean {
+    const context = this.context
+    if (context === null) return false
+
+    const version = context.pipeline.version
+    if (this.checked !== version) {
+      this.checked = version
+      this.last = PacketCodec.alone(context)
+    }
+
+    return this.last && this.writeSync(context, packet)
+  }
+
+  /**
+   * Whether no outbound handler sits between it and the tail
+   * @param context its place in the pipeline
+   */
+  private static alone(context: HandlerContext): boolean {
+    for (let next = context.next; next !== null; next = next.next) {
+      if ('write' in next.handler) return false
+    }
+
+    return true
   }
 
   /**

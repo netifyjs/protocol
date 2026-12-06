@@ -8,9 +8,16 @@ import { Batch } from '../../../src/scale/batch/index.ts'
  */
 const entries = (bytes: Uint8Array): [number, string][] => {
   const found: [number, string][] = []
-  Batch.read(bytes, 0, (id: number, part: Uint8Array): void => {
-    found.push([id, new TextDecoder().decode(part)])
-  })
+  Batch.read(
+    bytes,
+    0,
+    (id: number, part: Uint8Array, start: number, size: number): void => {
+      found.push([
+        id,
+        new TextDecoder().decode(part.subarray(start, start + size)),
+      ])
+    },
+  )
 
   return found
 }

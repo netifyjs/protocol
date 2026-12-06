@@ -1,4 +1,8 @@
-import { InboundHandlerAdapter, type HandlerContext } from '@netifyjs/netify'
+import {
+  InboundHandlerAdapter,
+  type Channel,
+  type HandlerContext,
+} from '@netifyjs/netify'
 
 import { Tunnel } from '../../scale/tunnel/index.ts'
 import { Closed, Opened } from '../event/index.ts'
@@ -46,6 +50,11 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   private lastTyped: Bound | null
 
   /**
+   * Session of the last connection read, or null
+   */
+  private lastSession: Session<U> | null
+
+  /**
    * Starts with no handlers
    */
   private constructor() {
@@ -54,6 +63,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     this.lastType = null
     this.lastKeys = null
     this.lastTyped = null
+    this.lastSession = null
 
     this.events = new Map<unknown, Bound[]>()
     this.typed = new Map<unknown, Bound>()
@@ -113,7 +123,23 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     const bound = this.lastKeys?.get((message as Keyed).route) ?? this.lastTyped
     if (bound === null) return context.fireChannelRead(message)
 
-    return bound(Session.of<U>(context.channel), message)
+    const session = this.session(context.channel)
+    session.reading = true
+    return bound(session, message)
+  }
+
+  /**
+   * Sends everything the read's handlers wrote in one flush
+   * @param context the connection
+   */
+  public override channelReadComplete(context: HandlerContext): Promise<void> {
+    const session = this.session(context.channel)
+    if (session.reading) {
+      session.reading = false
+      void context.channel.flush()
+    }
+
+    return context.fireChannelReadComplete()
   }
 
   /**
@@ -135,6 +161,8 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   public override async channelInactive(
     context: HandlerContext,
   ): Promise<void> {
+    if (this.lastSession?.channel === context.channel) this.lastSession = null
+
     await this.emit(context, Closed.now())
     await context.fireChannelInactive()
   }
@@ -167,6 +195,19 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     for (const listener of listeners) {
       await listener(session, event)
     }
+  }
+
+  /**
+   * A connection's session, looked up once for a run of reads
+   * @param channel the connection
+   */
+  private session(channel: Channel): Session<U> {
+    const last = this.lastSession
+    if (last !== null && last.channel === channel) return last
+
+    const session = Session.of<U>(channel)
+    this.lastSession = session
+    return session
   }
 
   /**

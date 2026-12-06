@@ -1,5 +1,6 @@
 import {
   AttributeKey,
+  ByteBuf,
   ShutdownEvent,
   type Channel,
   type ChannelHandler,
@@ -272,11 +273,34 @@ export class Tunnel<S = unknown> {
         this.strand(ids)
       },
     )
-    this.delivering = (id: number, bytes: Uint8Array): void => {
-      this.fronted.get(id)?.relay.deliver(bytes)
+    this.delivering = (
+      id: number,
+      bytes: Uint8Array,
+      start: number,
+      size: number,
+    ): void => {
+      this.fronted.get(id)?.relay.deliver(bytes, start, size)
     }
-    this.arriving = (id: number, bytes: Uint8Array, from: number): void => {
-      void this.guests.get(from)?.get(id)?.channel.handleData(bytes)
+    this.arriving = (
+      id: number,
+      bytes: Uint8Array,
+      start: number,
+      size: number,
+      from: number,
+    ): void => {
+      const guest = this.guests.get(from)?.get(id)
+      if (guest === undefined) return
+
+      void guest.channel.handleMessage(
+        new ByteBuf(
+          bytes,
+          size,
+          ByteBuf.defaultMaxCapacity,
+          start,
+          start + size,
+        ),
+        size,
+      )
     }
 
     this.courier
@@ -651,7 +675,7 @@ export class Tunnel<S = unknown> {
       if (session === undefined) continue
 
       if (session.reach === 'socket') this.share(session.channel, bytes)
-      else session.relay.deliver(bytes)
+      else session.relay.deliver(bytes, 0, bytes.length)
     }
   }
 
