@@ -16,6 +16,14 @@ export class NameTable {
   private static readonly slots: number = 256
 
   /**
+   * Every one byte ASCII string, by its code
+   */
+  private static readonly letters: readonly string[] = Array.from(
+    { length: 128 },
+    (_: unknown, code: number): string => String.fromCharCode(code),
+  )
+
+  /**
    * Bytes of each kept string
    */
   private readonly spelt: (Uint8Array | undefined)[]
@@ -45,6 +53,12 @@ export class NameTable {
 
     const bytes = buffer.array
     const start = buffer.arrayOffset + buffer.readerIndex
+    const letter =
+      size === 1 ? NameTable.letters[bytes[start] ?? 128] : undefined
+    if (letter !== undefined) {
+      buffer.skipBytes(1)
+      return letter
+    }
 
     let hash = size
     for (let at = start; at < start + size; at++) {
