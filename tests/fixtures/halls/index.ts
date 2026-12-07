@@ -99,7 +99,8 @@ class Halls extends InboundHandlerAdapter implements Portable<string> {
        * By the hall's number
        * @param hall a name like h2
        */
-      placement: (hall: string): number => Number(hall.slice(1)) % link.count,
+      placement: (hall: string): number =>
+        Number(hall.slice(1)) % link.members.length,
       /**
        * Shares broadcasts if asked to
        */
@@ -191,7 +192,7 @@ class Halls extends InboundHandlerAdapter implements Portable<string> {
     } else if (command === 'hello') {
       channel.attributes.set<string>(Halls.greeting, first)
     } else if (command === 'enter') {
-      this.enter(channel, first, second, message)
+      return this.entering(channel, first, second, message)
     } else if (command === 'find') {
       return this.find(channel, first)
     } else if (command === 'stall') {
@@ -213,20 +214,41 @@ class Halls extends InboundHandlerAdapter implements Portable<string> {
   }
 
   /**
+   * Holds the connection's later lines back while it enters a hall
+   * @param channel the connection
+   * @param hall which hall
+   * @param name who to be there
+   * @param line what the client sent
+   */
+  private async entering(
+    channel: Channel,
+    hall: string,
+    name: string,
+    line: string,
+  ): Promise<void> {
+    channel.pauseReads()
+    try {
+      await this.enter(channel, hall, name, line)
+    } finally {
+      channel.resumeReads()
+    }
+  }
+
+  /**
    * Puts a connection in a hall, on the shard the hall lives on
    * @param channel the connection
    * @param hall which hall
    * @param name who to be there
    * @param line what the client sent
    */
-  private enter(
+  private async enter(
     channel: Channel,
     hall: string,
     name: string,
     line: string,
-  ): void {
+  ): Promise<void> {
     const bytes = this.protocol.encode(line)
-    if (bytes !== null && this.mesh.move(channel, hall, bytes)) return
+    if (bytes !== null && (await this.mesh.move(channel, hall, bytes))) return
 
     this.guests.set(channel, { name, hall })
     this.mesh.fanout.join(channel, hall)

@@ -177,17 +177,15 @@ export class Fanout<S = unknown> {
       })
       .on('join', (data: unknown, from: number): void => {
         const [id, topic] = data as Marker
-        const channel = this.tunnel.clientOf(id, from)
-        if (channel === null) return
-
-        this.gateway?.subscribe(channel, this.courier.topic(topic))
+        this.tunnel.withClient(id, from, (channel: Channel): void => {
+          this.gateway?.subscribe(channel, this.courier.topic(topic))
+        })
       })
       .on('leave', (data: unknown, from: number): void => {
         const [id, topic] = data as Marker
-        const channel = this.tunnel.clientOf(id, from)
-        if (channel === null) return
-
-        this.gateway?.unsubscribe(channel, this.courier.topic(topic))
+        this.tunnel.withClient(id, from, (channel: Channel): void => {
+          this.gateway?.unsubscribe(channel, this.courier.topic(topic))
+        })
       })
     this.courier.watch(this.lost)
   }

@@ -4,13 +4,18 @@ import {
   type ChannelSetup,
   type Gateway,
   type Logger,
+  ShardSlots,
   type ShardLink,
   type ShardMap,
+  type ShardSlotsOptions,
 } from '@netifyjs/netify'
+
+import { ScopeCarrier } from '../carrier/index.ts'
 
 import { Courier } from '../courier/index.ts'
 import { Fanout } from '../fanout/index.ts'
 import { Placement, type PlacementRule } from '../placement/index.ts'
+import type { ScopeKeeper } from '../keeper/index.ts'
 import type { Portable } from '../portable/index.ts'
 import { Tunnel } from '../tunnel/index.ts'
 
@@ -39,9 +44,19 @@ export type MeshOptions<S> = {
   readonly setup?: ChannelSetup | null
 
   /**
-   * Picks the shard for a scope, a hash of its name by default
+   * Picks a fixed shard for each scope, a hash of its name by default
    */
   readonly placement?: ShardMap | PlacementRule | null
+
+  /**
+   * Packs and rebuilds scopes so they can move between shards
+   */
+  readonly keeper?: ScopeKeeper | null
+
+  /**
+   * How scopes balance and move, with a keeper
+   */
+  readonly slots?: MeshSlots
 
   /**
    * Publishes shared broadcasts to every shard
@@ -55,10 +70,28 @@ export type MeshOptions<S> = {
 }
 
 /**
+ * Tuning for scopes that move
+ */
+export type MeshSlots = Omit<
+  ShardSlotsOptions,
+  'link' | 'name' | 'mover' | 'logger'
+>
+
+/**
  * Everything a protocol needs to keep one state across shards
  * @class
  */
 export class Mesh<S = unknown> {
+  /**
+   * Milliseconds a login waits for its scope to finish moving
+   */
+  private static readonly patience: number = 5000
+
+  /**
+   * Milliseconds between looks at a moving scope
+   */
+  private static readonly retryEvery: number = 50
+
   /**
    * Connects the shards
    */
@@ -92,7 +125,6 @@ export class Mesh<S = unknown> {
     const portable = options.portable
 
     this.link = options.link
-    this.placement = Placement.of(options.link, options.placement ?? null)
     this.courier = Courier.of(options.link, options.topic, logger)
     this.tunnel = Tunnel.of<S>({
       /**
@@ -111,6 +143,10 @@ export class Mesh<S = unknown> {
        * Hears about sessions that failed to start
        */
       logger,
+      /**
+       * Sessions move only with a keeper
+       */
+      moving: (options.keeper ?? null) !== null,
     })
     this.fanout = Fanout.of<S>({
       /**
@@ -130,6 +166,45 @@ export class Mesh<S = unknown> {
        */
       gateway: options.gateway ?? null,
     })
+    this.placement = Mesh.placed(options, this.tunnel, logger)
+  }
+
+  /**
+   * Fixed placement, or slots that move with a keeper
+   * @param options what the protocol handed over
+   * @param tunnel carries sessions along with their scope
+   * @param logger hears about moves that failed
+   */
+  private static placed<S>(
+    options: MeshOptions<S>,
+    tunnel: Tunnel<S>,
+    logger: Logger,
+  ): Placement {
+    const keeper = options.keeper ?? null
+    if (keeper === null) {
+      return Placement.of(options.link, options.placement ?? null)
+    }
+
+    const slots = ShardSlots.of({
+      ...options.slots,
+      /**
+       * Connects the shards
+       */
+      link: options.link,
+      /**
+       * Keeps these slots apart from other protocols
+       */
+      name: options.topic,
+      /**
+       * Packs and rebuilds the scopes
+       */
+      mover: new ScopeCarrier<S>(keeper, tunnel),
+      /**
+       * Hears about moves that failed
+       */
+      logger,
+    })
+    return Placement.moving(options.link, slots)
   }
 
   /**
@@ -150,23 +225,59 @@ export class Mesh<S = unknown> {
   private static refusal<S>(options: MeshOptions<S>): string | null {
     if (!options.link.isOpen) return 'Link is closed'
     if (options.topic === '') return 'Topic is empty'
-    if (options.link.count > 1 && (options.setup ?? null) === null) {
+    if (
+      (options.link.isDynamic || options.link.count > 1) &&
+      (options.setup ?? null) === null
+    ) {
       return 'Setup is missing'
+    }
+
+    const keeper = options.keeper ?? null
+    const placement = options.placement ?? null
+    if (keeper !== null && placement !== null) {
+      return 'Placement and keeper are both set'
+    }
+
+    if (options.slots !== undefined && placement !== null) {
+      return 'Placement and slots are both set'
+    }
+
+    if (keeper !== null && (options.setup ?? null) === null) {
+      return 'Setup is missing'
+    }
+
+    if (options.link.isDynamic && keeper === null && placement === null) {
+      return 'Keeper is missing'
     }
 
     return null
   }
 
   /**
-   * The shard a scope lives on
+   * The shard a scope lives on, or null while it's moving
    * @param scope a zone, an application or a room
    */
-  public ownerOf(scope: string): number {
+  public ownerOf(scope: string): number | null {
     return this.placement.ownerOf(scope)
   }
 
   /**
-   * Whether a scope lives on this shard
+   * The shard a scope lives on, waiting out a move, or null if it took too long
+   * @param scope a zone, an application or a room
+   */
+  public async settled(scope: string): Promise<number | null> {
+    const deadline = performance.now() + Mesh.patience
+    let owner = this.placement.ownerOf(scope)
+    while (owner === null && performance.now() < deadline) {
+      await Bun.sleep(Mesh.retryEvery)
+      owner = this.placement.ownerOf(scope)
+    }
+
+    return owner
+  }
+
+  /**
+   * Whether a scope lives on this shard and isn't frozen for a move
    * @param scope a zone, an application or a room
    */
   public owns(scope: string): boolean {
@@ -187,18 +298,49 @@ export class Mesh<S = unknown> {
    * @param scope what the session is entering
    * @param bytes the packet that asked for it, as the client would send it
    */
-  public move(channel: Channel, scope: string, bytes: Uint8Array): boolean {
-    const owner = this.placement.ownerOf(scope)
-    if (owner === this.link.id) return false
+  public async move(
+    channel: Channel,
+    scope: string,
+    bytes: Uint8Array,
+  ): Promise<boolean> {
+    const known = this.placement.ownerOf(scope)
+    if (known === this.link.id) return false
+    if (known !== null) {
+      this.tunnel.move(channel, known, bytes)
+      return true
+    }
 
-    this.tunnel.move(channel, owner, bytes)
-    return true
+    channel.pauseReads()
+    try {
+      const owner = await this.settled(scope)
+      if (!channel.isActive) return true
+      if (owner === null) {
+        void channel.close()
+        return true
+      }
+
+      if (owner === this.link.id) return false
+
+      this.tunnel.move(channel, owner, bytes)
+      return true
+    } finally {
+      channel.resumeReads()
+    }
+  }
+
+  /**
+   * Sends every scope to other shards, waiting up to a timeout
+   * @param timeout most milliseconds to wait, 30000 by default
+   */
+  public drain(timeout?: number): Promise<void> {
+    return this.placement.drain(timeout)
   }
 
   /**
    * Ends every moved session and waits for handed off players to leave
    */
   public async shutdown(): Promise<void> {
+    this.placement.close()
     this.tunnel.shutdown()
     this.fanout.shutdown()
     await this.link.drain()

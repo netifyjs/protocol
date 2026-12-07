@@ -304,7 +304,7 @@ export class Courier {
    */
   public get others(): number[] {
     const others: number[] = []
-    for (let shard = 0; shard < this.link.count; shard++) {
+    for (const shard of this.link.members) {
       if (shard !== this.link.id) others.push(shard)
     }
 

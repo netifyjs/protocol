@@ -34,7 +34,9 @@ export class Switchboard<Q, A> {
     local: SwitchboardLocal<Q, A>,
   ) {
     this.courier =
-      link === null || link.count < 2 ? null : Courier.of(link, topic)
+      link === null || (!link.isDynamic && link.count < 2)
+        ? null
+        : Courier.of(link, topic)
     this.courier?.answer('request', (request: unknown): A | Promise<A> =>
       local(request as Q),
     )
@@ -76,7 +78,7 @@ export class Switchboard<Q, A> {
     if (courier === null) return null
 
     const shard = Number.parseInt(id.slice(0, Switchboard.digits), 16)
-    if (!Number.isInteger(shard) || shard >= courier.link.count) return null
+    if (!Number.isInteger(shard) || !courier.link.has(shard)) return null
     if (shard === courier.shard) return null
 
     return courier.ask<A>(shard, 'request', request)

@@ -38,6 +38,11 @@ export type TunnelOptions<S> = {
    * Where moved sessions log
    */
   readonly logger: Logger
+
+  /**
+   * Whether sessions here can move with their scope, off by default
+   */
+  readonly moving?: boolean
 }
 
 /**
@@ -82,7 +87,7 @@ type Fronted = {
   /**
    * Shard the session lives on
    */
-  readonly shard: number
+  shard: number
 
   /**
    * The client's connection
@@ -146,6 +151,61 @@ type Opening<S> = {
 type Stopping = readonly [id: number, deadline: number]
 
 /**
+ * A session packed to move with its scope
+ */
+export type Traveller<S> = {
+  /**
+   * Shard the client is connected to
+   */
+  readonly front: number
+
+  /**
+   * The session's id on that shard
+   */
+  readonly id: number
+
+  /**
+   * How the client's own connection takes a broadcast
+   */
+  readonly reach: Reach
+
+  /**
+   * Where the client connected from
+   */
+  readonly address: string
+
+  /**
+   * Port the client connected from
+   */
+  readonly port: number
+
+  /**
+   * What the session knew
+   */
+  readonly state: S
+}
+
+/**
+ * Client bytes held for a session that's moving, null for a closed client
+ */
+type Held = Uint8Array | null
+
+/**
+ * Work for a client that arrived from a shard it hasn't been pointed at yet
+ */
+type Stray = {
+  /**
+   * The shard it came from
+   */
+  readonly from: number
+
+  /**
+   * What to run once the client is pointed there
+   */
+  readonly replays: (() => void)[]
+}
+
+/**
  * Moves sessions to the shard that owns their state and keeps their sockets where they are
  * @class
  */
@@ -154,6 +214,11 @@ export class Tunnel<S = unknown> {
    * Bytes a session id takes in front of a payload
    */
   private static readonly ID: number = 4
+
+  /**
+   * Most items kept for a client from a shard it isn't pointed at yet
+   */
+  private static readonly strayLimit: number = 4096
 
   /**
    * Carries the sessions' bytes between shards
@@ -216,6 +281,31 @@ export class Tunnel<S = unknown> {
   private readonly arriving: BatchVisitor
 
   /**
+   * Client bytes held for frozen sessions
+   */
+  private readonly frozen: Map<Hosted, Held[]>
+
+  /**
+   * Local clients packed to move, by the id they'll have
+   */
+  private readonly homing: Map<Channel, number>
+
+  /**
+   * Sessions that moved on, by client shard and id, with where they went
+   */
+  private readonly forwards: Map<number, Map<number, number>>
+
+  /**
+   * Client bytes held for arriving sessions while the old shard finishes
+   */
+  private readonly settling: Map<Hosted, Held[]>
+
+  /**
+   * Work for clients from a shard they aren't pointed at yet, by id
+   */
+  private readonly strays: Map<number, Stray>
+
+  /**
    * Last session id used
    */
   private last: number
@@ -231,6 +321,11 @@ export class Tunnel<S = unknown> {
     this.fronted = new Map<number, Fronted>()
     this.guests = new Map<number, Map<number, Hosted>>()
     this.hosts = new Map<Channel, Hosted>()
+    this.frozen = new Map<Hosted, Held[]>()
+    this.homing = new Map<Channel, number>()
+    this.forwards = new Map<number, Map<number, number>>()
+    this.settling = new Map<Hosted, Held[]>()
+    this.strays = new Map<number, Stray>()
     this.last = 0
     this.lost = (shard: number): void => {
       this.abandon(shard)
@@ -249,26 +344,61 @@ export class Tunnel<S = unknown> {
         this.strand(ids)
       },
     )
-    this.delivering = (
-      id: number,
-      bytes: Uint8Array,
-      start: number,
-      size: number,
-    ): void => {
-      this.fronted.get(id)?.relay.deliver(bytes, start, size)
-    }
-    this.arriving = (
-      id: number,
-      bytes: Uint8Array,
-      start: number,
-      size: number,
-      from: number,
-    ): void => {
-      const guest = this.guests.get(from)?.get(id)
-      if (guest === undefined) return
+    const moving = options.moving === true
+    this.delivering = moving
+      ? (
+          id: number,
+          bytes: Uint8Array,
+          start: number,
+          size: number,
+          from: number,
+        ): void => {
+          const session = this.fronted.get(id)
+          if (session === undefined) return
+          if (session.shard === from) {
+            session.relay.deliver(bytes, start, size)
+            return
+          }
 
-      guest.channel.receiveBytes(bytes.slice(start, start + size))
-    }
+          this.strayDelivery(session, from, bytes.slice(start, start + size))
+        }
+      : (id: number, bytes: Uint8Array, start: number, size: number): void => {
+          this.fronted.get(id)?.relay.deliver(bytes, start, size)
+        }
+    this.arriving = moving
+      ? (
+          id: number,
+          bytes: Uint8Array,
+          start: number,
+          size: number,
+          from: number,
+        ): void => {
+          const guest = this.guests.get(from)?.get(id)
+          if (guest === undefined) {
+            if (this.forwards.size > 0) {
+              this.pass(from, id, bytes.slice(start, start + size))
+            }
+
+            return
+          }
+
+          const copy = bytes.slice(start, start + size)
+          if (this.hold(guest, copy)) return
+
+          guest.channel.receiveBytes(copy)
+        }
+      : (
+          id: number,
+          bytes: Uint8Array,
+          start: number,
+          size: number,
+          from: number,
+        ): void => {
+          const guest = this.guests.get(from)?.get(id)
+          if (guest === undefined) return
+
+          guest.channel.receiveBytes(bytes.slice(start, start + size))
+        }
 
     this.courier
       .on('open', (data: unknown, from: number): void => {
@@ -282,18 +412,49 @@ export class Tunnel<S = unknown> {
         this.warn(this.guests.get(from)?.get(id), deadline)
       })
       .on('close', (data: unknown, from: number): void => {
-        const guest = this.guests.get(from)?.get(data as number)
-        if (guest !== undefined) this.evict(guest, false)
+        const id = data as number
+        const guest = this.guests.get(from)?.get(id)
+        if (guest === undefined) this.pass(from, id, null)
+        else if (!this.hold(guest, null)) this.evict(guest, false)
       })
       .onBytes('down', (bytes: Uint8Array, from: number): void => {
         Batch.read(bytes, from, this.delivering)
       })
-      .onBytes('share', (bytes: Uint8Array): void => {
-        this.hand(bytes)
-      })
-      .on('end', (data: unknown): void => {
+      .onBytes(
+        'share',
+        moving
+          ? (bytes: Uint8Array, from: number): void => {
+              this.handMoving(bytes, from)
+            }
+          : (bytes: Uint8Array): void => {
+              this.hand(bytes)
+            },
+      )
+      .on('end', (data: unknown, from: number): void => {
         const session = this.fronted.get(data as number)
-        if (session !== undefined) this.cut(session, false)
+        if (session === undefined) return
+        if (session.shard === from) {
+          this.cut(session, false)
+          return
+        }
+
+        this.stray(session, from, (): void => {
+          this.cut(session, false)
+        })
+      })
+      .on('repoint', (data: unknown, from: number): void => {
+        const [id, to] = data as readonly [number, number]
+        this.repoint(id, to, from)
+      })
+      .on('repointed', (data: unknown, from: number): void => {
+        this.repointed(from, data as number)
+      })
+      .onBytes('carry', (bytes: Uint8Array): void => {
+        this.carried(bytes)
+      })
+      .on('settled', (data: unknown): void => {
+        const [front, id] = data as readonly [number, number]
+        this.settled(front, id)
       })
     this.courier
       .answer('alive', (id: unknown): boolean => this.fronted.has(id as number))
@@ -316,6 +477,30 @@ export class Tunnel<S = unknown> {
    */
   public move(channel: Channel, shard: number, bytes: Uint8Array): void {
     const id = ++this.last
+    const opening: Opening<S> = {
+      id,
+      address: channel.remoteAddress,
+      port: channel.remotePort,
+      reach: this.portable.reach(channel),
+      state: this.portable.carry(channel),
+      bytes,
+    }
+
+    if (!this.courier.send(shard, 'open', opening)) {
+      void channel.close()
+      return
+    }
+
+    this.relay(channel, id, shard)
+  }
+
+  /**
+   * Puts a relay on a client's pipeline in place of the protocol's handlers
+   * @param channel the client's connection
+   * @param id the session's id on this shard
+   * @param shard where the session lives
+   */
+  private relay(channel: Channel, id: number, shard: number): void {
     const relay = new TunnelRelay({
       /**
        * Passes the client's bytes on
@@ -330,7 +515,8 @@ export class Tunnel<S = unknown> {
        */
       stopping: (deadline: number): void => {
         const stopping: Stopping = [id, deadline]
-        this.courier.tell(shard, 'stop', stopping)
+        const target = this.fronted.get(id)?.shard ?? shard
+        this.courier.tell(target, 'stop', stopping)
       },
       /**
        * Ends the session with its client
@@ -341,25 +527,10 @@ export class Tunnel<S = unknown> {
       },
     })
     const reach = this.portable.reach(channel)
-    const session: Fronted = { id, shard, channel, relay, reach, ended: false }
-    const opening: Opening<S> = {
-      id,
-      address: channel.remoteAddress,
-      port: channel.remotePort,
-      reach,
-      state: this.portable.carry(channel),
-      bytes,
-    }
-
-    this.fronted.set(id, session)
-    if (!this.courier.send(shard, 'open', opening)) {
-      this.cut(session, false)
-      return
-    }
+    this.fronted.set(id, { id, shard, channel, relay, reach, ended: false })
 
     const pipeline = channel.pipeline
     pipeline.addLast<TunnelRelay>(this.courier.topic('relay'), relay)
-
     for (const name of pipeline.names().reverse()) {
       const handler = pipeline.get(name)
       if (handler === null || handler === relay) continue
@@ -384,6 +555,156 @@ export class Tunnel<S = unknown> {
     const session = this.fronted.get(id)
 
     return session?.shard === shard ? session.channel : null
+  }
+
+  /**
+   * Runs work for a client whose session lives elsewhere, later if it's on its way there
+   * @param id the session's id on this shard
+   * @param shard where the work came from
+   * @param use what to run with the client's connection
+   */
+  public withClient(
+    id: number,
+    shard: number,
+    use: (channel: Channel) => void,
+  ): void {
+    const session = this.fronted.get(id)
+    if (session === undefined) return
+    if (session.shard === shard) {
+      use(session.channel)
+      return
+    }
+
+    this.stray(session, shard, (): void => {
+      use(session.channel)
+    })
+  }
+
+  /**
+   * Freezes a session for a move and packs it, or null if it can't go
+   * @param channel the connection handlers see
+   */
+  public freeze(channel: Channel): Traveller<S> | null {
+    if (!channel.isActive) return null
+
+    const guest = this.hosts.get(channel)
+    const known = this.homing.get(channel)
+    const front = guest?.front ?? this.courier.shard
+    const id = guest?.id ?? known ?? ++this.last
+    if (guest !== undefined && !this.frozen.has(guest)) {
+      this.frozen.set(guest, [])
+    }
+
+    if (guest === undefined && known === undefined) {
+      this.homing.set(channel, id)
+      channel.pauseReads()
+    }
+
+    return {
+      front,
+      id,
+      reach: guest?.reach ?? this.portable.reach(channel),
+      address: channel.remoteAddress,
+      port: channel.remotePort,
+      state: this.portable.carry(channel),
+    }
+  }
+
+  /**
+   * Lets a frozen session carry on here
+   * @param channel the connection handlers see
+   */
+  public thaw(channel: Channel): void {
+    const guest = this.hosts.get(channel)
+    if (guest === undefined) {
+      if (this.homing.delete(channel)) channel.resumeReads()
+      return
+    }
+
+    const held = this.frozen.get(guest) ?? []
+    this.frozen.delete(guest)
+    for (const item of held) {
+      if (item === null) {
+        this.evict(guest, false)
+        return
+      }
+
+      channel.receiveBytes(item)
+    }
+  }
+
+  /**
+   * Starts sessions that moved here with their scope, in order
+   * @param travellers the packed sessions
+   */
+  public admit(travellers: readonly Traveller<S>[]): Channel[] {
+    if (this.setup === null) throw new Error('Setup is missing')
+
+    return travellers.map((traveller: Traveller<S>): Channel => {
+      const guest = this.shelter(traveller)
+      this.settling.set(guest, [])
+      return guest.channel
+    })
+  }
+
+  /**
+   * Takes back sessions admitted for a move that fell through
+   * @param channels what admit gave
+   */
+  public dismiss(channels: readonly Channel[]): void {
+    for (const channel of channels) {
+      const guest = this.hosts.get(channel)
+      if (guest === undefined || !this.forget(guest)) continue
+
+      guest.transport.cut()
+      guest.channel.ended()
+    }
+  }
+
+  /**
+   * Ends a session whose scope was thrown away
+   * @param channel the connection handlers see
+   */
+  public expel(channel: Channel): void {
+    const guest = this.hosts.get(channel)
+    if (guest !== undefined) {
+      this.evict(guest, true)
+      return
+    }
+
+    this.homing.delete(channel)
+    void channel.close()
+  }
+
+  /**
+   * Sends a frozen session on to the shard that took its scope
+   * @param channel the connection handlers see
+   * @param to where it went
+   */
+  public handOver(channel: Channel, to: number): void {
+    const guest = this.hosts.get(channel)
+    if (guest === undefined) {
+      this.rehome(channel, to)
+      return
+    }
+
+    const held = this.frozen.get(guest) ?? []
+    this.frozen.delete(guest)
+    if (!this.forget(guest)) return
+
+    guest.transport.cut()
+    const forwards = this.forwards.get(guest.front) ?? new Map<number, number>()
+    forwards.set(guest.id, to)
+    this.forwards.set(guest.front, forwards)
+    for (const item of held) this.pass(guest.front, guest.id, item)
+
+    if (guest.front === this.courier.shard) {
+      this.repoint(guest.id, to, this.courier.shard)
+    } else {
+      this.courier.tell(guest.front, 'repoint', [guest.id, to])
+    }
+
+    guest.channel.ended()
   }
 
   /**
@@ -465,31 +786,48 @@ export class Tunnel<S = unknown> {
    * @param from the client's shard
    */
   private host(opening: Opening<S>, from: number): void {
-    const setup = this.setup
     const known = this.guests.get(from)?.get(opening.id)
     if (known !== undefined) this.evict(known, false)
 
-    if (setup === null) {
+    if (this.setup === null) {
       this.courier.tell(from, 'end', opening.id)
       return
     }
+
+    const guest = this.shelter({
+      front: from,
+      id: opening.id,
+      reach: opening.reach,
+      address: opening.address,
+      port: opening.port,
+      state: opening.state,
+    })
+    this.courier.tell(from, 'opened', opening.id)
+    guest.channel.receiveBytes(opening.bytes)
+  }
+
+  /**
+   * Builds the connection for a session living here
+   * @param traveller where its client is and what it knew
+   */
+  private shelter(traveller: Traveller<S>): Hosted {
+    const { front, id } = traveller
+    const known = this.guests.get(front)?.get(id)
+    if (known !== undefined) this.evict(known, false)
 
     const sink: TunnelSink = (
       source: Uint8Array,
       start: number,
       size: number,
     ): void => {
-      if (!transport.ended) {
-        this.downs.hold(from, opening.id, source, start, size)
-      }
+      if (!transport.ended) this.downs.hold(front, id, source, start, size)
     }
     const transport = new TunnelTransport(
-      opening.address,
-      opening.port,
+      traveller.address,
+      traveller.port,
       sink,
       (): void => {
-        this.forget(guest)
-        this.courier.tell(from, 'end', opening.id)
+        if (this.forget(guest)) this.courier.tell(front, 'end', id)
       },
     )
     const channel = new Channel(transport, {
@@ -503,25 +841,211 @@ export class Tunnel<S = unknown> {
       outbound: TunnelOutbound.factory(sink),
     })
     const guest: Hosted = {
-      front: from,
-      id: opening.id,
-      reach: opening.reach,
+      front,
+      id,
+      reach: traveller.reach,
       channel,
       transport,
     }
 
-    const guests = this.guests.get(from) ?? new Map<number, Hosted>()
-    guests.set(opening.id, guest)
-    this.guests.set(from, guests)
+    const guests = this.guests.get(front) ?? new Map<number, Hosted>()
+    guests.set(id, guest)
+    this.guests.set(front, guests)
     this.hosts.set(channel, guest)
     Session.of(channel).moved = true
-    this.courier.tell(from, 'opened', opening.id)
 
+    const setup = this.setup
     channel.activate((fresh: Channel): void => {
-      setup(fresh)
-      this.portable.adopt(fresh, opening.state)
+      setup?.(fresh)
+      this.portable.adopt(fresh, traveller.state)
     })
-    channel.receiveBytes(opening.bytes)
+    return guest
+  }
+
+  /**
+   * Keeps client bytes for a session that's moving, true if kept
+   * @param guest the session
+   * @param item the bytes, or null for a closed client
+   */
+  private hold(guest: Hosted, item: Held): boolean {
+    if (this.frozen.size === 0 && this.settling.size === 0) return false
+
+    const held = this.frozen.get(guest) ?? this.settling.get(guest)
+    if (held === undefined) return false
+
+    held.push(item)
+    return true
+  }
+
+  /**
+   * Passes client bytes on for a session that moved, or drops them
+   * @param front the client's shard
+   * @param id the session's id there
+   * @param item the bytes, or null for a closed client
+   */
+  private pass(front: number, id: number, item: Held): void {
+    const to = this.forwards.get(front)?.get(id)
+    if (to === undefined) return
+
+    const body = item ?? new Uint8Array(0)
+    const packed = new Uint8Array(7 + body.length)
+    const view = new DataView(packed.buffer)
+    view.setUint16(0, front)
+    view.setUint32(2, id)
+    packed[6] = item === null ? 1 : 0
+    packed.set(body, 7)
+    if (!this.courier.sendBytes(to, 'carry', packed)) {
+      this.logger.warn({ front, id, to }, 'Moved session lost bytes')
+    }
+  }
+
+  /**
+   * Takes client bytes the old shard passed on
+   * @param packed client shard, id, flag and bytes
+   */
+  private carried(packed: Uint8Array): void {
+    if (packed.length < 7) return
+
+    const view = new DataView(packed.buffer, packed.byteOffset, packed.length)
+    const guest = this.guests.get(view.getUint16(0))?.get(view.getUint32(2))
+    if (guest === undefined) return
+    if (packed[6] === 1) {
+      this.evict(guest, false)
+      return
+    }
+
+    guest.channel.receiveBytes(packed.slice(7))
+  }
+
+  /**
+   * Starts reading a moved session's own client bytes once the old shard is done
+   * @param front the client's shard
+   * @param id the session's id there
+   */
+  private settled(front: number, id: number): void {
+    const guest = this.guests.get(front)?.get(id)
+    if (guest === undefined) return
+
+    const held = this.settling.get(guest) ?? []
+    this.settling.delete(guest)
+    for (const item of held) {
+      if (item === null) {
+        this.evict(guest, false)
+        return
+      }
+
+      guest.channel.receiveBytes(item)
+    }
+  }
+
+  /**
+   * Points a client here at the shard its session moved to
+   * @param id the session's id on this shard
+   * @param to where the session went
+   * @param from the shard it left
+   */
+  private repoint(id: number, to: number, from: number): void {
+    const session = this.fronted.get(id)
+    if (session?.shard === from) {
+      session.shard = to
+      this.ups.settle()
+    }
+
+    if (from === this.courier.shard) this.repointed(from, id)
+    else this.courier.tell(from, 'repointed', id)
+
+    const stray = this.strays.get(id)
+    this.strays.delete(id)
+    if (session === undefined || stray?.from !== to) return
+
+    for (const replay of stray.replays) replay()
+  }
+
+  /**
+   * Stops passing bytes on for a session whose client now talks to its new shard
+   * @param front the client's shard
+   * @param id the session's id there
+   */
+  private repointed(front: number, id: number): void {
+    const forwards = this.forwards.get(front)
+    const to = forwards?.get(id)
+    if (forwards === undefined || to === undefined) return
+
+    forwards.delete(id)
+    if (forwards.size === 0) this.forwards.delete(front)
+    if (to === this.courier.shard) this.settled(front, id)
+    else this.courier.tell(to, 'settled', [front, id])
+  }
+
+  /**
+   * Keeps work for a client from a shard it isn't pointed at yet
+   * @param session the client
+   * @param from the shard the work came from
+   * @param replay the work
+   */
+  private stray(session: Fronted, from: number, replay: () => void): void {
+    const known = this.strays.get(session.id)
+    if (known?.from !== from) {
+      this.strays.set(session.id, { from, replays: [replay] })
+      return
+    }
+
+    if (known.replays.length >= Tunnel.strayLimit) {
+      this.cut(session, true)
+      return
+    }
+
+    known.replays.push(replay)
+  }
+
+  /**
+   * Keeps bytes for a client from a shard it isn't pointed at yet
+   * @param session the client
+   * @param from the shard they came from
+   * @param bytes a copy of them
+   */
+  private strayDelivery(
+    session: Fronted,
+    from: number,
+    bytes: Uint8Array,
+  ): void {
+    this.stray(session, from, (): void => {
+      session.relay.deliver(bytes, 0, bytes.length)
+    })
+  }
+
+  /**
+   * Keeps a broadcast for a client from a shard it isn't pointed at yet
+   * @param session the client
+   * @param from the shard it came from
+   * @param bytes a copy of the frames
+   */
+  private strayShare(session: Fronted, from: number, bytes: Uint8Array): void {
+    this.stray(session, from, (): void => {
+      this.give(session, bytes)
+    })
+  }
+
+  /**
+   * Turns a local client of a moving scope into one whose session lives elsewhere
+   * @param channel the client's connection
+   * @param to where the session went
+   */
+  private rehome(channel: Channel, to: number): void {
+    const id = this.homing.get(channel)
+    if (id === undefined) return
+
+    this.homing.delete(channel)
+    if (!channel.isActive) {
+      this.courier.tell(to, 'close', id)
+      this.courier.tell(to, 'settled', [this.courier.shard, id])
+      return
+    }
+
+    this.relay(channel, id, to)
+    if (to === this.courier.shard) this.settled(this.courier.shard, id)
+    else this.courier.tell(to, 'settled', [this.courier.shard, id])
+    channel.resumeReads()
   }
 
   /**
@@ -632,6 +1156,38 @@ export class Tunnel<S = unknown> {
   }
 
   /**
+   * Writes a shared broadcast to its clients here, keeping any from a shard they left
+   * @param packed the ids of the sessions, then whole frames
+   * @param from the shard that sent it
+   */
+  private handMoving(packed: Uint8Array, from: number): void {
+    const count = Tunnel.idAt(packed, 0)
+    const bytes = packed.subarray(Tunnel.ID * (count + 1))
+
+    for (let index = 1; index <= count; index++) {
+      const session = this.fronted.get(Tunnel.idAt(packed, Tunnel.ID * index))
+      if (session === undefined) continue
+      if (session.shard !== from) {
+        this.strayShare(session, from, bytes.slice())
+        continue
+      }
+
+      if (session.reach === 'socket') this.share(session.channel, bytes)
+      else session.relay.deliver(bytes, 0, bytes.length)
+    }
+  }
+
+  /**
+   * Hands a broadcast to one client
+   * @param session the client
+   * @param bytes whole frames
+   */
+  private give(session: Fronted, bytes: Uint8Array): void {
+    if (session.reach === 'socket') this.share(session.channel, bytes)
+    else session.relay.deliver(bytes, 0, bytes.length)
+  }
+
+  /**
    * Queues a broadcast on a client's socket as it is
    * @param channel the client's connection
    * @param bytes whole frames
@@ -661,6 +1217,7 @@ export class Tunnel<S = unknown> {
 
     session.ended = true
     this.fronted.delete(session.id)
+    this.strays.delete(session.id)
     if (notify) this.courier.tell(session.shard, 'close', session.id)
 
     void session.channel.close()
@@ -687,6 +1244,8 @@ export class Tunnel<S = unknown> {
   private forget(guest: Hosted): boolean {
     if (!this.hosts.delete(guest.channel)) return false
 
+    this.frozen.delete(guest)
+    this.settling.delete(guest)
     const guests = this.guests.get(guest.front)
     guests?.delete(guest.id)
     if (guests?.size === 0) this.guests.delete(guest.front)
@@ -701,6 +1260,18 @@ export class Tunnel<S = unknown> {
   private abandon(shard: number): void {
     this.downs.drop(shard)
     this.ups.drop(shard)
+    this.forwards.delete(shard)
+    for (const [front, forwards] of [...this.forwards]) {
+      for (const [id, to] of [...forwards]) {
+        if (to === shard) forwards.delete(id)
+      }
+
+      if (forwards.size === 0) this.forwards.delete(front)
+    }
+
+    for (const [id, stray] of [...this.strays]) {
+      if (stray.from === shard) this.strays.delete(id)
+    }
 
     for (const session of [...this.fronted.values()]) {
       if (session.shard === shard) this.cut(session, false)
