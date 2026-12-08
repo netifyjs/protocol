@@ -2,11 +2,7 @@ import { expect, test } from 'bun:test'
 
 import { Channel, type Transport } from '@netifyjs/netify'
 
-import {
-  RawReply,
-  SmartFoxPro,
-  type SmartFoxProCodec,
-} from '../../src/smartfox/pro/index.ts'
+import { type LineCodec, LineProtocol } from '../fixtures/lines/index.ts'
 import { Notes } from '../fixtures/tally/index.ts'
 
 /**
@@ -86,14 +82,11 @@ test('hangs up on a client whose outbox is full', async (): Promise<void> => {
      */
     maxPendingBytes: 64,
   })
-  channel.pipeline.addLast<SmartFoxProCodec>(
-    'smartfox',
-    SmartFoxPro.server().codec(),
-  )
+  channel.pipeline.addLast<LineCodec>('lines', new LineProtocol().codec())
   channel.activate()
 
   for (let reply = 0; reply < 10; reply++) {
-    channel.writeAndFlush(RawReply.of(['move', String(reply)]))
+    channel.writeAndFlush(`move ${String(reply)}`)
   }
 
   await channel.closed

@@ -1,14 +1,10 @@
 {
   "name": "@netifyjs/protocol",
-  "description": "Ready-made game server protocols for Netify, starting with SmartFoxServer Pro and 2X",
+  "description": "Packets, codecs and dispatch for writing your own game protocol on Netify",
   "version": "1.0.0-beta.3",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./scale": "./src/scale/index.ts",
-    "./photon": "./src/photon/index.ts",
-    "./smartfox/pro": "./src/smartfox/pro/index.ts",
-    "./smartfox/x2": "./src/smartfox/x2/index.ts"
+    ".": "./src/index.ts"
   },
   "files": [
     "src"
@@ -51,8 +47,5 @@
     "sfs2x-api": "1.8.6",
     "typescript": "^6",
     "typescript-eslint": "^8.74.0"
-  },
-  "dependencies": {
-    "txml": "^6.0.3"
   }
 }
