@@ -1,5 +1,6 @@
 import { DecoderError, EncoderError } from '@netifyjs/netify'
 
+import { Compiled } from '../../compiled/index.ts'
 import type { FieldType } from '../../field/base/index.ts'
 import { BigIntField } from '../../field/bigint/index.ts'
 import { BooleanField } from '../../field/boolean/index.ts'
@@ -38,6 +39,21 @@ type Write = (value: unknown, writer: PacketWriter) => void
 type Size = (value: unknown) => number
 
 /**
+ * Most bytes a whole packet's fields take
+ */
+type Bound = (packet: object) => number
+
+/**
+ * Reads a whole packet
+ */
+type Decode<P> = (reader: PacketReader) => P
+
+/**
+ * Writes a whole packet
+ */
+type Encode = (packet: object, writer: PacketWriter) => void
+
+/**
  * A packet's schema turned into binary read and write steps
  * @class
  */
@@ -56,6 +72,13 @@ export class BinaryShape<P> {
     float64: 8,
     varint: 8,
     varuint: 8,
+  }
+
+  /**
+   * Stands in for the compiled steps while a packet that holds itself is built
+   */
+  private static readonly unready = (): never => {
+    throw new Error('Shape is still being built')
   }
 
   /**
@@ -105,6 +128,21 @@ export class BinaryShape<P> {
   private readonly sizes: Size[]
 
   /**
+   * Reads a whole packet, compiled once every field is in
+   */
+  private decoder: Decode<P>
+
+  /**
+   * Writes a whole packet, compiled once every field is in
+   */
+  private encoder: Encode
+
+  /**
+   * Bounds a whole packet, compiled once every field is in
+   */
+  private measurer: Bound
+
+  /**
    * @param type the packet class it builds
    */
   private constructor(type: SchemaType<P>) {
@@ -115,6 +153,9 @@ export class BinaryShape<P> {
     this.fixed = 0
     this.varied = []
     this.sizes = []
+    this.decoder = BinaryShape.unready
+    this.encoder = BinaryShape.unready
+    this.measurer = BinaryShape.unready
   }
 
   /**
@@ -136,6 +177,7 @@ export class BinaryShape<P> {
     known.set(type, shape)
 
     for (const entry of type.schema.entries) shape.compile(entry, known)
+    shape.seal()
     return shape
   }
 
@@ -144,18 +186,7 @@ export class BinaryShape<P> {
    * @param packet what's being sent
    */
   public bound(packet: object): number {
-    const varied = this.varied
-    const sizes = this.sizes
-    let total = this.fixed
-
-    for (let index = 0; index < sizes.length; index++) {
-      const size = sizes[index]
-      if (size !== undefined) {
-        total += size(Reflect.get(packet, varied[index] ?? ''))
-      }
-    }
-
-    return total
+    return this.measurer(packet)
   }
 
   /**
@@ -185,23 +216,7 @@ export class BinaryShape<P> {
    * @param reader positioned at the packet's first field
    */
   public read(reader: PacketReader): P {
-    const names = this.names
-    const reads = this.reads
-    const values: Record<string, unknown> = {}
-
-    for (let index = 0; index < reads.length; index++) {
-      const read = reads[index]
-      const name = names[index]
-      if (read === undefined || name === undefined) continue
-
-      values[name] = read(reader)
-    }
-
-    const packet = this.type.from(values)
-    const reason = this.type.schema.breach(packet as object)
-    if (reason !== null) throw new DecoderError(reason)
-
-    return packet
+    return this.decoder(reader)
   }
 
   /**
@@ -210,19 +225,78 @@ export class BinaryShape<P> {
    * @param writer where it goes
    */
   public write(packet: object, writer: PacketWriter): void {
-    const reason = this.type.schema.breach(packet)
-    if (reason !== null) throw new EncoderError(reason)
+    this.encoder(packet, writer)
+  }
 
-    const names = this.names
-    const writes = this.writes
+  /**
+   * Compiles the read, write and size steps into one function each
+   */
+  private seal(): void {
+    const keys = this.names.map((name: string): string => Compiled.key(name))
+    const ruled = this.type.schema.rules.length > 0
+    const check = ruled
+      ? 'const reason = schema.breach(packet)\nif (reason !== null) throw new Failure(reason)\n'
+      : ''
 
-    for (let index = 0; index < writes.length; index++) {
-      const write = writes[index]
-      const name = names[index]
-      if (write === undefined || name === undefined) continue
+    const fields = keys.map(
+      (key: string, index: number): string => `${key}: v${String(index)}`,
+    )
+    this.decoder = Compiled.build<Decode<P>>(
+      [
+        'type',
+        'schema',
+        'Failure',
+        ...BinaryShape.labels('r', this.reads.length),
+      ],
+      [this.type, this.type.schema, DecoderError, ...this.reads],
+      [
+        'return function read(reader) {',
+        ...keys.map(
+          (key: string, index: number): string =>
+            `const v${String(index)} = r${String(index)}(reader)`,
+        ),
+        `const packet = type.from({ ${fields.join(', ')} })`,
+        check,
+        'return packet',
+        '}',
+      ].join('\n'),
+    )
 
-      write(Reflect.get(packet, name), writer)
-    }
+    this.encoder = Compiled.build<Encode>(
+      ['schema', 'Failure', ...BinaryShape.labels('w', this.writes.length)],
+      [this.type.schema, EncoderError, ...this.writes],
+      [
+        'return function write(packet, writer) {',
+        check,
+        ...keys.map(
+          (key: string, index: number): string =>
+            `w${String(index)}(packet[${key}], writer)`,
+        ),
+        '}',
+      ].join('\n'),
+    )
+
+    const sized = this.varied.map(
+      (name: string, index: number): string =>
+        `s${String(index)}(packet[${Compiled.key(name)}])`,
+    )
+    this.measurer = Compiled.build<Bound>(
+      ['fixed', ...BinaryShape.labels('s', this.sizes.length)],
+      [this.fixed, ...this.sizes],
+      `return function bound(packet) {\nreturn ${['fixed', ...sized].join(' + ')}\n}`,
+    )
+  }
+
+  /**
+   * Parameter names for a run of steps
+   * @param prefix letter each name starts with
+   * @param count how many there are
+   */
+  private static labels(prefix: string, count: number): string[] {
+    return Array.from(
+      { length: count },
+      (unused: unknown, index: number): string => `${prefix}${String(index)}`,
+    )
   }
 
   /**

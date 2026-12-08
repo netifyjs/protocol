@@ -71,6 +71,7 @@ export class Packet {
     const check = options.check ?? []
     const rules = Array.isArray(check) ? check : [check]
     const schema = Schema.of(fields, rules as readonly Rule<never>[])
+    const fill = schema.fill
 
     return class Defined {
       /**
@@ -82,7 +83,7 @@ export class Packet {
        * @param values each field's value by name
        */
       public constructor(values: Readonly<Record<string, unknown>>) {
-        schema.fill(this, values)
+        fill(this, values)
       }
 
       /**

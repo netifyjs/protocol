@@ -1,6 +1,12 @@
+import { Compiled } from '../compiled/index.ts'
 import type { FieldType } from '../field/base/index.ts'
 import { FallbackField } from '../field/fallback/index.ts'
 import { Rules, type Rule } from '../field/rule/index.ts'
+
+/**
+ * Copies field values onto a packet being built
+ */
+type Fill = (target: object, values: Readonly<Record<string, unknown>>) => void
 
 /**
  * A packet's fields by name, in the order they go on the wire
@@ -98,7 +104,13 @@ export class Schema {
   public readonly rules: readonly Rule<never>[]
 
   /**
+   * Copies each field's value onto a packet in wire order, compiled for these fields
+   */
+  public readonly fill: Fill
+
+  /**
    * @param entries every field in wire order
+   * @param rules rules across fields
    */
   private constructor(
     entries: readonly SchemaEntry[],
@@ -106,6 +118,7 @@ export class Schema {
   ) {
     this.entries = entries
     this.rules = rules
+    this.fill = Schema.filler(entries)
     this.ruled =
       rules.length > 0 ||
       entries.some((entry: SchemaEntry): boolean => entry.field.ruled)
@@ -159,18 +172,23 @@ export class Schema {
   }
 
   /**
-   * Copies each field's value onto a packet in wire order
-   * @param target the packet being built
-   * @param values each field's value by name
+   * A fill made for these fields, defaults copied in for missing values
+   * @param entries every field in wire order
    */
-  public fill(target: object, values: Readonly<Record<string, unknown>>): void {
-    const record = target as Record<string, unknown>
-    for (const entry of this.entries) {
-      const value = values[entry.name]
-      record[entry.name] =
-        value === undefined && FallbackField.is(entry.field)
-          ? entry.field.fresh()
-          : value
-    }
+  private static filler(entries: readonly SchemaEntry[]): Fill {
+    const steps = entries.map((entry: SchemaEntry, index: number): string => {
+      const key = Compiled.key(entry.name)
+      return FallbackField.is(entry.field)
+        ? `t[${key}] = v[${key}] === undefined ? f${String(index)}.fresh() : v[${key}]`
+        : `t[${key}] = v[${key}]`
+    })
+
+    return Compiled.build<Fill>(
+      entries.map(
+        (entry: SchemaEntry, index: number): string => `f${String(index)}`,
+      ),
+      entries.map((entry: SchemaEntry): unknown => entry.field),
+      `return function fill(t, v) {\n${steps.join('\n')}\n}`,
+    )
   }
 }

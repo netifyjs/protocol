@@ -96,5 +96,20 @@ export default defineConfig(
       ],
     },
   },
+  {
+    /**
+     * The one module that turns schema-made source into functions
+     */
+    files: ['src/compiled/index.ts'],
+    /**
+     * Generated code is its whole job
+     */
+    rules: {
+      /**
+       * Function constructor allowed here
+       */
+      '@typescript-eslint/no-implied-eval': 'off',
+    },
+  },
   prettier,
 )

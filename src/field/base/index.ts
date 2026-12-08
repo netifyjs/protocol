@@ -73,7 +73,7 @@ export abstract class FieldType<T> {
    * @param value what a packet holds or a peer sent
    */
   public refusal(value: unknown): string | null {
-    return this.fault(value) ?? Rules.breach(this.rules, value)
+    return this.fault(value) ?? this.breach(value)
   }
 
   /**

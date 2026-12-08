@@ -1,5 +1,6 @@
 import { DecoderError, EncoderError } from '@netifyjs/netify'
 
+import { Compiled } from '../compiled/index.ts'
 import type { FieldType } from '../field/base/index.ts'
 import { BigIntField } from '../field/bigint/index.ts'
 import { BooleanField } from '../field/boolean/index.ts'
@@ -72,6 +73,16 @@ type Write = (value: unknown) => unknown
 type Probe = (raw: unknown) => unknown
 
 /**
+ * Reads a whole packet off a plain object
+ */
+type Decode<P> = (raw: unknown, skip: string | null) => P
+
+/**
+ * Writes a whole packet onto a plain object
+ */
+type Encode = (packet: object, target: Record<string, unknown>) => void
+
+/**
  * A packet's schema turned into steps between plain values and packets
  * @class
  */
@@ -91,6 +102,13 @@ export class TreeShape<P> {
    * What a probe gives for a value its member doesn't read
    */
   private static readonly miss: unique symbol = Symbol('miss')
+
+  /**
+   * Stands in for the compiled steps while a packet that holds itself is built
+   */
+  private static readonly unready = (): never => {
+    throw new Error('Shape is still being built')
+  }
 
   /**
    * Hands a value on untouched for the field's rules to judge
@@ -211,6 +229,16 @@ export class TreeShape<P> {
   private readonly writes: Write[]
 
   /**
+   * Reads a whole packet, compiled once every field is in
+   */
+  private decoder: Decode<P>
+
+  /**
+   * Writes a whole packet, compiled once every field is in
+   */
+  private encoder: Encode
+
+  /**
    * @param type the packet class it builds
    */
   private constructor(type: SchemaType<P>) {
@@ -220,6 +248,8 @@ export class TreeShape<P> {
     this.inherited = []
     this.reads = []
     this.writes = []
+    this.decoder = TreeShape.unready
+    this.encoder = TreeShape.unready
   }
 
   /**
@@ -246,6 +276,7 @@ export class TreeShape<P> {
       shape.compile(entry, style, known)
     }
 
+    shape.seal()
     return shape
   }
 
@@ -266,39 +297,7 @@ export class TreeShape<P> {
    * @param skip a key the format uses itself, or null
    */
   public read(raw: unknown, skip: string | null = null): P {
-    if (!TreeShape.plain(raw)) throw new DecoderError('Packet is invalid')
-
-    const names = this.names
-    const reads = this.reads
-    const values: Record<string, unknown> = {}
-    let found = skip !== null && raw[skip] !== undefined ? 1 : 0
-
-    for (let index = 0; index < reads.length; index++) {
-      const name = names[index] ?? ''
-      const read = reads[index]
-      if (read === undefined) continue
-
-      const value =
-        this.inherited[index] === true && !Object.hasOwn(raw, name)
-          ? undefined
-          : raw[name]
-      if (value !== undefined) found += 1
-      else if (this.optional[index] !== true) {
-        throw new DecoderError('Field is missing')
-      }
-
-      values[name] = read(value)
-    }
-
-    if (Object.keys(raw).length !== found) {
-      throw new DecoderError('Field is unknown')
-    }
-
-    const packet = this.type.from(values)
-    const reason = this.type.schema.breach(packet as object)
-    if (reason !== null) throw new DecoderError(reason)
-
-    return packet
+    return this.decoder(raw, skip)
   }
 
   /**
@@ -307,20 +306,87 @@ export class TreeShape<P> {
    * @param target where the fields go
    */
   public write(packet: object, target: Record<string, unknown>): void {
-    const reason = this.type.schema.breach(packet)
-    if (reason !== null) throw new EncoderError(reason)
+    this.encoder(packet, target)
+  }
 
-    const names = this.names
-    const writes = this.writes
+  /**
+   * Compiles the read and write steps into one function each
+   */
+  private seal(): void {
+    const keys = this.names.map((name: string): string => Compiled.key(name))
+    const check = (failure: string): string =>
+      this.type.schema.rules.length > 0
+        ? `const reason = schema.breach(packet)\nif (reason !== null) throw new ${failure}(reason)`
+        : ''
 
-    for (let index = 0; index < writes.length; index++) {
-      const name = names[index] ?? ''
-      const write = writes[index]
-      if (write === undefined) continue
+    const steps = keys.map((key: string, index: number): string => {
+      const at = String(index)
+      const take =
+        this.inherited[index] === true
+          ? `Object.hasOwn(raw, ${key}) ? raw[${key}] : undefined`
+          : `raw[${key}]`
+      const missing =
+        this.optional[index] === true
+          ? ''
+          : ` else { throw new Failure('Field is missing') }`
 
-      const value = write(Reflect.get(packet, name))
-      if (value !== undefined) target[name] = value
-    }
+      return [
+        `const a${at} = ${take}`,
+        `if (a${at} !== undefined) { found += 1 }${missing}`,
+        `const v${at} = r${at}(a${at})`,
+      ].join('\n')
+    })
+    const fields = keys.map(
+      (key: string, index: number): string => `${key}: v${String(index)}`,
+    )
+
+    this.decoder = Compiled.build<Decode<P>>(
+      [
+        'type',
+        'schema',
+        'Shape',
+        'Failure',
+        ...TreeShape.labels('r', this.reads.length),
+      ],
+      [this.type, this.type.schema, TreeShape, DecoderError, ...this.reads],
+      [
+        'return function read(raw, skip) {',
+        "if (!Shape.plain(raw)) throw new Failure('Packet is invalid')",
+        'let found = skip !== null && raw[skip] !== undefined ? 1 : 0',
+        ...steps,
+        "if (Object.keys(raw).length !== found) throw new Failure('Field is unknown')",
+        `const packet = type.from({ ${fields.join(', ')} })`,
+        check('Failure'),
+        'return packet',
+        '}',
+      ].join('\n'),
+    )
+
+    this.encoder = Compiled.build<Encode>(
+      ['schema', 'Failure', ...TreeShape.labels('w', this.writes.length)],
+      [this.type.schema, EncoderError, ...this.writes],
+      [
+        'return function write(packet, target) {',
+        check('Failure'),
+        ...keys.map((key: string, index: number): string => {
+          const at = String(index)
+          return `const x${at} = w${at}(packet[${key}])\nif (x${at} !== undefined) target[${key}] = x${at}`
+        }),
+        '}',
+      ].join('\n'),
+    )
+  }
+
+  /**
+   * Parameter names for a run of steps
+   * @param prefix letter each name starts with
+   * @param count how many there are
+   */
+  private static labels(prefix: string, count: number): string[] {
+    return Array.from(
+      { length: count },
+      (unused: unknown, index: number): string => `${prefix}${String(index)}`,
+    )
   }
 
   /**

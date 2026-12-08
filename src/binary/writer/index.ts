@@ -1,4 +1,4 @@
-import { EncoderError, type Endian } from '@netifyjs/netify'
+import { ByteBuf, EncoderError, type Endian } from '@netifyjs/netify'
 
 import type { PrefixSize } from '../../field/text/index.ts'
 
@@ -151,9 +151,9 @@ export class PacketWriter {
    */
   public put(at: number, size: 1 | 2 | 4, value: number): void {
     const index = this.origin + at
-    if (size === 1) this.view.setUint8(index, value)
-    else if (size === 2) this.view.setUint16(index, value, this.little)
-    else this.view.setUint32(index, value, this.little)
+    if (size === 1) this.buffer[index] = value
+    else if (size === 2) this.two(index, value)
+    else this.four(index, value)
   }
 
   /**
@@ -161,7 +161,7 @@ export class PacketWriter {
    * @param value a small signed number
    */
   public int8(value: number): this {
-    this.view.setInt8(this.room(1), value)
+    this.buffer[this.room(1)] = value
     return this
   }
 
@@ -170,7 +170,7 @@ export class PacketWriter {
    * @param value the byte
    */
   public uint8(value: number): this {
-    this.view.setUint8(this.room(1), value)
+    this.buffer[this.room(1)] = value
     return this
   }
 
@@ -187,7 +187,7 @@ export class PacketWriter {
    * @param value the number
    */
   public int16(value: number): this {
-    this.view.setInt16(this.room(2), value, this.little)
+    this.two(this.room(2), value)
     return this
   }
 
@@ -196,7 +196,7 @@ export class PacketWriter {
    * @param value the number
    */
   public uint16(value: number): this {
-    this.view.setUint16(this.room(2), value, this.little)
+    this.two(this.room(2), value)
     return this
   }
 
@@ -205,7 +205,7 @@ export class PacketWriter {
    * @param value the number
    */
   public int32(value: number): this {
-    this.view.setInt32(this.room(4), value, this.little)
+    this.four(this.room(4), value)
     return this
   }
 
@@ -214,7 +214,7 @@ export class PacketWriter {
    * @param value the number
    */
   public uint32(value: number): this {
-    this.view.setUint32(this.room(4), value, this.little)
+    this.four(this.room(4), value)
     return this
   }
 
@@ -338,8 +338,47 @@ export class PacketWriter {
    * @param value what to copy in
    */
   public bytes(value: Uint8Array): this {
-    this.buffer.set(value, this.room(value.length))
+    const size = value.length
+    ByteBuf.copyBytes(value, 0, this.buffer, this.room(size), size)
     return this
+  }
+
+  /**
+   * Stores the low 16 bits of a number in the byte order
+   * @param at where the first byte goes
+   * @param value the number
+   */
+  private two(at: number, value: number): void {
+    const buffer = this.buffer
+    if (this.little) {
+      buffer[at] = value
+      buffer[at + 1] = value >>> 8
+      return
+    }
+
+    buffer[at] = value >>> 8
+    buffer[at + 1] = value
+  }
+
+  /**
+   * Stores the low 32 bits of a number in the byte order
+   * @param at where the first byte goes
+   * @param value the number
+   */
+  private four(at: number, value: number): void {
+    const buffer = this.buffer
+    if (this.little) {
+      buffer[at] = value
+      buffer[at + 1] = value >>> 8
+      buffer[at + 2] = value >>> 16
+      buffer[at + 3] = value >>> 24
+      return
+    }
+
+    buffer[at] = value >>> 24
+    buffer[at + 1] = value >>> 16
+    buffer[at + 2] = value >>> 8
+    buffer[at + 3] = value
   }
 
   /**

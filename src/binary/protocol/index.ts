@@ -293,33 +293,30 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
    * @param input bytes so far
    */
   public override decode(input: ByteBuf): object | null {
-    const readable = input.readableBytes
-    const lengthSize = this.lengthSize
-    if (readable < lengthSize) return null
+    const reader = this.reader
+    reader.begin(input, input.writerIndex)
+    if (reader.remaining < this.lengthSize) return null
 
-    const start = input.readerIndex
-    const size = this.peek(input, start)
+    const size = reader.size(this.lengthSize)
     if (size > this.maxFrameLength) throw new DecoderError('Frame is too large')
     if (size < this.opcodeSize) throw new DecoderError('Frame is too short')
-    if (readable < lengthSize + size) return null
+    if (reader.remaining < size) return null
 
-    const end = start + lengthSize + size
-    input.skipBytes(lengthSize)
+    const end = reader.position + size
+    reader.narrow(end)
 
-    const opcode =
-      this.opcodeSize === 1 ? input.readUint8() : input.readUint16(this.endian)
+    const opcode = this.opcodeSize === 1 ? reader.uint8() : reader.uint16()
     const entry = this.opcodes[opcode] ?? null
     if (entry === null) {
       input.readerIndex = end
       throw new DecoderError('Packet is unknown')
     }
 
-    this.reader.begin(input, end)
-    const packet = entry.shape.read(this.reader)
-    if (input.readerIndex !== end) {
-      input.readerIndex = end
-      throw new DecoderError('Packet has bytes left over')
-    }
+    const packet = entry.shape.read(reader)
+    const finished = reader.position === end
+
+    input.readerIndex = end
+    if (!finished) throw new DecoderError('Packet has bytes left over')
 
     return packet
   }
@@ -423,16 +420,5 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
     if (typeof packet !== 'object' || packet === null) return null
 
     return this.types.get(packet.constructor) ?? null
-  }
-
-  /**
-   * Reads a frame's length without moving past it
-   * @param input bytes so far
-   * @param at where the length starts
-   */
-  private peek(input: ByteBuf, at: number): number {
-    if (this.lengthSize === 1) return input.getUint8(at)
-    if (this.lengthSize === 2) return input.getUint16(at, this.endian)
-    return input.getUint32(at, this.endian)
   }
 }
