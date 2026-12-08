@@ -242,4 +242,7 @@ test('reads and writes what another MessagePack library does', (): void => {
   }
 
   expect<unknown>(reader.read(encode({ 7: 'seven' }))).toEqual({ 7: 'seven' })
+  expect<() => unknown>((): unknown =>
+    reader.read(new Uint8Array([0x82, 0xa1, 0x61, 0x01, 0xa1, 0x61, 0x02])),
+  ).toThrow('Key is repeated')
 })

@@ -11,6 +11,7 @@ import {
   Field,
   Packet,
   PacketDispatcher,
+  Schema,
   type BinaryFrameCodec,
 } from '../../src/index.ts'
 import {
@@ -211,4 +212,73 @@ test('speaks the same packets over WebSocket, a message at a time', async (): Pr
 
   socket.close()
   await server.close()
+})
+
+test('carries full safe varints and rejects packets nested past the depth limit', (): void => {
+  /**
+   * Holds a signed varint at safe integer limits
+   * @class
+   */
+  class Extreme extends Packet.of({ value: Field.varint() }) {}
+
+  /**
+   * Self-recursive node
+   * @class
+   */
+  class Node {
+    /**
+     * Its fields in wire order
+     */
+    public static schema: Schema
+
+    /**
+     * Next node, or null
+     */
+    public readonly next: Node | null
+
+    /**
+     * @param next child node, or null
+     */
+    public constructor(next: Node | null) {
+      this.next = next
+    }
+
+    /**
+     * Builds a node from decoded values
+     * @param values decoded fields
+     */
+    public static from(values: Readonly<Record<string, unknown>>): Node {
+      return new Node((values['next'] as Node | null | undefined) ?? null)
+    }
+  }
+  Node.schema = Schema.of({})
+  Node.schema = Schema.of({
+    next: Field.optional<Node>(Field.packet<Node>(Node)),
+  })
+
+  const protocol = BinaryProtocol.of({
+    length: 2,
+    opcode: 2,
+    maxFrameLength: 1024,
+  })
+    .add<Extreme>(1, Extreme)
+    .add<Node>(2, Node)
+  for (const value of [Number.MAX_SAFE_INTEGER, Number.MIN_SAFE_INTEGER]) {
+    const wire = protocol.encode(Extreme.of({ value })) ?? new Uint8Array()
+    expect<unknown>(protocol.decode(ByteBuf.wrap(wire))).toEqual(
+      Extreme.of({ value }),
+    )
+  }
+
+  const deep = new Uint8Array(2 + 2 + 261)
+  deep[0] = (263 >>> 8) & 0xff
+  deep[1] = 263 & 0xff
+  deep[2] = 0
+  deep[3] = 2
+  deep.fill(1, 4, 264)
+  deep[264] = 0
+
+  expect<() => unknown>((): unknown =>
+    protocol.decode(ByteBuf.wrap(deep)),
+  ).toThrow('Packet is too deep')
 })

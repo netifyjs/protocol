@@ -7,13 +7,30 @@ import {
 } from '@netifyjs/netify'
 
 import { BinaryCodec } from '../../binary/codec/index.ts'
+import { Arrive, Move } from '../../handoff/packets/index.ts'
 import { Hello, Refused, Welcome } from '../../handshake/packets/index.ts'
 import { Protocol, type DirectWriter, type Role } from '../../protocol/index.ts'
 import type { SchemaType } from '../../schema/index.ts'
 import { TreeShape, type TreeStyle } from '../../tree/index.ts'
 import { MessagePackFrameCodec } from '../frames/index.ts'
 import { MessagePackReader } from '../reader/index.ts'
+import { MessagePackShape } from '../shape/index.ts'
 import { MessagePackWriter } from '../writer/index.ts'
+
+/**
+ * Bun's native UTF-8 decoder on a byte range
+ */
+type Utf8Slice = (this: Uint8Array, start: number, end: number) => string
+
+/**
+ * Where Bun keeps its native UTF-8 decoder
+ */
+type Utf8Source = {
+  /**
+   * Decodes a byte range
+   */
+  readonly utf8Slice: Utf8Slice
+}
 
 /**
  * How a MessagePack protocol frames and tags its packets
@@ -55,9 +72,19 @@ type Entry = {
   readonly name: string
 
   /**
+   * Its name pre-encoded as a MessagePack fixstr, or null
+   */
+  readonly nameBytes: Uint8Array | null
+
+  /**
    * Its schema as plain value steps
    */
   readonly shape: TreeShape<object>
+
+  /**
+   * Compiled direct MessagePack codec, or null
+   */
+  readonly fast: MessagePackShape<object> | null
 }
 
 /**
@@ -69,6 +96,13 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
    * Largest packet anyone gets by default
    */
   public static readonly defaultMaxFrameLength: number = 64 * 1024
+
+  /**
+   * Decodes UTF-8 straight from any Uint8Array
+   */
+  private static readonly utf8Slice: Utf8Slice = (
+    Buffer.prototype as unknown as Utf8Source
+  ).utf8Slice
 
   /**
    * 64 bit numbers as bigints and bytes as bytes
@@ -95,9 +129,19 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
   private readonly endian: Endian
 
   /**
+   * Whether the length is little endian
+   */
+  private readonly little: boolean
+
+  /**
    * Key naming each packet's type
    */
   private readonly key: string
+
+  /**
+   * Key pre-encoded as a MessagePack fixstr, or null
+   */
+  private readonly keyBytes: Uint8Array | null
 
   /**
    * Packets by name
@@ -125,9 +169,44 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
   private readonly writer: MessagePackWriter
 
   /**
-   * What the last measure encoded, a view into the writer
+   * Reusable buffer for standalone direct encodes
+   */
+  private scratch: Uint8Array
+
+  /**
+   * What the last measure encoded on the fallback path, a view into the writer
    */
   private staged: Uint8Array
+
+  /**
+   * Entry found by the last direct measure, or null
+   */
+  private measuredEntry: Entry | null
+
+  /**
+   * Whether the last measure used the direct path
+   */
+  private measuredFast: boolean
+
+  /**
+   * Last packet class encoded, or null
+   */
+  private lastType: unknown
+
+  /**
+   * Entry for the last packet class encoded, or null
+   */
+  private lastTyped: Entry | null
+
+  /**
+   * Pre-encoded name bytes of the last packet decoded on the fast path, or null
+   */
+  private lastNameBytes: Uint8Array | null
+
+  /**
+   * Entry for the last packet decoded on the fast path, or null
+   */
+  private lastNamed: Entry | null
 
   /**
    * @param options framing and tag
@@ -141,16 +220,27 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
   ) {
     super(options.role ?? 'server')
 
+    const endian = options.endian ?? 'big'
+
     this.maxFrameLength = maxFrameLength
     this.lengthSize = options.length ?? 4
-    this.endian = options.endian ?? 'big'
+    this.endian = endian
+    this.little = endian === 'little'
     this.key = key
+    this.keyBytes = MessagePackShape.encodeKey(key)
     this.names = new Map<string, Entry>()
     this.types = new Map<unknown, Entry>()
     this.shapes = new Map<unknown, TreeShape<unknown>>()
     this.reader = new MessagePackReader()
     this.writer = new MessagePackWriter()
+    this.scratch = new Uint8Array(2048)
     this.staged = new Uint8Array(0)
+    this.measuredEntry = null
+    this.measuredFast = false
+    this.lastType = null
+    this.lastTyped = null
+    this.lastNameBytes = null
+    this.lastNamed = null
   }
 
   /**
@@ -194,7 +284,9 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
 
     const entry: Entry = {
       name,
+      nameBytes: MessagePackShape.encodeKey(name),
       shape: TreeShape.of<P>(type, MessagePackProtocol.style, this.shapes),
+      fast: MessagePackShape.of<P>(this.key, name, type),
     }
     if (reads) this.names.set(name, entry)
     if (writes) this.types.set(type, entry)
@@ -209,6 +301,17 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
     this.add<Hello>('_hello', Hello, 'client')
       .add<Welcome>('_welcome', Welcome, 'server')
       .add<Refused>('_refused', Refused, 'server')
+  }
+
+  /**
+   * Adds the move and arrive packets under names of their own
+   */
+  protected override reserveMoves(): void {
+    this.add<Move>('_move', Move, 'server').add<Arrive>(
+      '_arrive',
+      Arrive,
+      'client',
+    )
   }
 
   /**
@@ -230,11 +333,29 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
    * @param packet what's being sent
    */
   public encode(packet: unknown): Uint8Array | null {
-    const size = this.measure(packet)
-    if (size < 0) return null
+    const entry = this.entryOf(packet)
+    if (entry === null) return null
 
-    const bytes = new Uint8Array(size)
-    this.write(packet, bytes, 0)
+    const fast = entry.fast
+    if (fast !== null) {
+      const lengthSize = this.lengthSize
+      const scratch = this.ensureScratch(
+        lengthSize + fast.bound(packet as object),
+      )
+      const size = fast.write(packet as object, scratch, lengthSize)
+      if (size > this.maxFrameLength) {
+        throw new EncoderError('Packet is too large')
+      }
+
+      this.putLength(scratch, 0, size)
+      return MessagePackShape.copySlice(scratch, 0, lengthSize + size)
+    }
+
+    this.fillEntry(entry, packet as object)
+    const body = this.staged
+    const bytes = new Uint8Array(this.lengthSize + body.length)
+    this.putLength(bytes, 0, body.length)
+    bytes.set(body, this.lengthSize)
     return bytes
   }
 
@@ -243,7 +364,22 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
    * @param packet what's being sent
    */
   public message(packet: unknown): Uint8Array | null {
-    return this.fill(packet) ? this.staged.slice() : null
+    const entry = this.entryOf(packet)
+    if (entry === null) return null
+
+    const fast = entry.fast
+    if (fast !== null) {
+      const scratch = this.ensureScratch(fast.bound(packet as object))
+      const size = fast.write(packet as object, scratch, 0)
+      if (size > this.maxFrameLength) {
+        throw new EncoderError('Packet is too large')
+      }
+
+      return MessagePackShape.copySlice(scratch, 0, size)
+    }
+
+    this.fillEntry(entry, packet as object)
+    return this.staged.slice()
   }
 
   /**
@@ -258,7 +394,19 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
    * @param packet what's being sent
    */
   public measure(packet: unknown): number {
-    return this.fill(packet) ? this.lengthSize + this.staged.length : -1
+    const entry = this.entryOf(packet)
+    if (entry === null) return -1
+
+    if (entry.fast !== null) {
+      this.measuredEntry = entry
+      this.measuredFast = true
+      return this.lengthSize + entry.fast.bound(packet as object)
+    }
+
+    this.measuredEntry = null
+    this.measuredFast = false
+    this.fillEntry(entry, packet as object)
+    return this.lengthSize + this.staged.length
   }
 
   /**
@@ -268,16 +416,25 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
    * @param offset where it starts in the target
    */
   public write(packet: unknown, target: Uint8Array, offset: number): number {
-    const body = this.staged
     const lengthSize = this.lengthSize
-    const little = this.endian === 'little'
-    const size = body.length
+    if (this.measuredFast && this.measuredEntry !== null) {
+      const fast = this.measuredEntry.fast
+      this.measuredEntry = null
+      this.measuredFast = false
+      if (fast === null) return -1
 
-    for (let index = 0; index < lengthSize; index++) {
-      const shift = 8 * (little ? index : lengthSize - 1 - index)
-      target[offset + index] = (size >>> shift) & 0xff
+      const size = fast.write(packet as object, target, offset + lengthSize)
+      if (size > this.maxFrameLength) {
+        throw new EncoderError('Packet is too large')
+      }
+
+      this.putLength(target, offset, size)
+      return lengthSize + size
     }
 
+    const body = this.staged
+    const size = body.length
+    this.putLength(target, offset, size)
     target.set(body, offset + lengthSize)
     return lengthSize + size
   }
@@ -298,7 +455,7 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
 
     const from = input.arrayOffset + start + lengthSize
     input.skipBytes(lengthSize + size)
-    return this.read(input.array.subarray(from, from + size))
+    return this.readRange(input.array, from, from + size)
   }
 
   /**
@@ -306,14 +463,174 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
    * @param bytes the packet without its length
    */
   public read(bytes: Uint8Array): object {
-    const raw = this.reader.read(bytes)
+    return this.readRange(bytes, 0, bytes.length)
+  }
+
+  /**
+   * Reads one whole packet's MessagePack from a byte range
+   * @param bytes backing array
+   * @param start first byte of the packet
+   * @param end index just past the packet
+   */
+  private readRange(bytes: Uint8Array, start: number, end: number): object {
+    const fast = this.tryFastRead(bytes, start, end)
+    if (fast !== null) return fast
+
+    const raw = this.reader.readRange(bytes, start, end)
     if (!TreeShape.plain(raw)) throw new DecoderError('Packet is invalid')
 
     const name = raw[this.key]
     const entry = typeof name === 'string' ? this.names.get(name) : undefined
     if (entry === undefined) throw new DecoderError('Packet is unknown')
 
-    return entry.shape.read(raw, this.key)
+    return entry.shape.readPlain(raw, this.key)
+  }
+
+  /**
+   * Decodes a standard-order fixmap into a packet, or null
+   * @param bytes backing array
+   * @param start first byte of the packet
+   * @param end index just past the packet
+   */
+  private tryFastRead(
+    bytes: Uint8Array,
+    start: number,
+    end: number,
+  ): object | null {
+    const keyBytes = this.keyBytes
+    if (keyBytes === null || start >= end) return null
+
+    const head = bytes[start] ?? 0
+    if (head < 0x81 || head > 0x8f) return null
+
+    const count = head & 0x0f
+    const keyLength = keyBytes.length
+    let at = start + 1
+    if (at + keyLength > end) return null
+
+    for (let index = 0; index < keyLength; index++) {
+      if (bytes[at + index] !== keyBytes[index]) return null
+    }
+
+    at += keyLength
+    if (at >= end) return null
+
+    const lastBytes = this.lastNameBytes
+    let entry: Entry | null
+    if (
+      lastBytes !== null &&
+      at + lastBytes.length <= end &&
+      MessagePackProtocol.matches(bytes, at, lastBytes)
+    ) {
+      entry = this.lastNamed
+      at += lastBytes.length
+    } else {
+      const nameHead = bytes[at] ?? 0
+      if ((nameHead & 0xe0) !== 0xa0) return null
+
+      const nameLength = nameHead & 0x1f
+      const nameEnd = at + 1 + nameLength
+      if (nameEnd > end) return null
+
+      const name = MessagePackProtocol.utf8Slice.call(bytes, at + 1, nameEnd)
+      entry = this.names.get(name) ?? null
+      const nameBytes = entry?.nameBytes ?? null
+      if (entry !== null && nameBytes !== null) {
+        this.lastNameBytes = nameBytes
+        this.lastNamed = entry
+      }
+
+      at = nameEnd
+    }
+
+    const fast = entry?.fast ?? null
+    if (fast?.entries !== count) return null
+
+    return fast.read(bytes, at, end)
+  }
+
+  /**
+   * Whether bytes at an offset equal a constant array
+   * @param bytes backing array
+   * @param at starting offset
+   * @param expected bytes to match
+   */
+  private static matches(
+    bytes: Uint8Array,
+    at: number,
+    expected: Uint8Array,
+  ): boolean {
+    for (let index = 0; index < expected.length; index++) {
+      if (bytes[at + index] !== expected[index]) return false
+    }
+
+    return true
+  }
+
+  /**
+   * Writes the frame length prefix at an offset
+   * @param target destination array
+   * @param offset first byte of the length
+   * @param size body length in bytes
+   */
+  private putLength(target: Uint8Array, offset: number, size: number): void {
+    const lengthSize = this.lengthSize
+    if (lengthSize === 1) {
+      target[offset] = size
+      return
+    }
+
+    if (lengthSize === 2) {
+      if (this.little) {
+        target[offset] = size
+        target[offset + 1] = size >>> 8
+      } else {
+        target[offset] = size >>> 8
+        target[offset + 1] = size
+      }
+
+      return
+    }
+
+    if (this.little) {
+      target[offset] = size
+      target[offset + 1] = size >>> 8
+      target[offset + 2] = size >>> 16
+      target[offset + 3] = size >>> 24
+      return
+    }
+
+    target[offset] = size >>> 24
+    target[offset + 1] = size >>> 16
+    target[offset + 2] = size >>> 8
+    target[offset + 3] = size
+  }
+
+  /**
+   * Reusable scratch buffer large enough for a direct encode
+   * @param size bytes needed
+   */
+  private ensureScratch(size: number): Uint8Array {
+    if (size <= this.scratch.length) return this.scratch
+
+    this.scratch = new Uint8Array(Math.max(size, this.scratch.length * 2))
+    return this.scratch
+  }
+
+  /**
+   * Entry a packet is sent under, or null
+   * @param packet what's being sent
+   */
+  private entryOf(packet: unknown): Entry | null {
+    if (typeof packet !== 'object' || packet === null) return null
+
+    const type: unknown = packet.constructor
+    if (type === this.lastType) return this.lastTyped
+
+    const entry = this.types.get(type) ?? null
+    this.lastType = type
+    this.lastTyped = entry
+    return entry
   }
 
   /**
@@ -343,15 +660,11 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
   }
 
   /**
-   * Encodes a packet into the encoder's own bytes, false for anything else
+   * Encodes a packet into the encoder's own bytes
+   * @param entry the packet's registration
    * @param packet what's being sent
    */
-  private fill(packet: unknown): boolean {
-    if (typeof packet !== 'object' || packet === null) return false
-
-    const entry = this.types.get(packet.constructor)
-    if (entry === undefined) return false
-
+  private fillEntry(entry: Entry, packet: object): void {
     const target: Record<string, unknown> = { [this.key]: entry.name }
     entry.shape.write(packet, target)
 
@@ -361,7 +674,6 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
     }
 
     this.staged = body
-    return true
   }
 
   /**

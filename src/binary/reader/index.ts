@@ -3,14 +3,41 @@ import { ByteBuf, DecoderError, type Endian } from '@netifyjs/netify'
 import type { PrefixSize } from '../../field/text/index.ts'
 
 /**
+ * Decodes UTF-8 straight out of a byte array
+ */
+type Utf8Slice = (this: Uint8Array, start: number, end: number) => string
+
+/**
+ * Where Bun keeps its native UTF-8 decoder
+ */
+type Utf8Source = {
+  /**
+   * Decodes a byte range
+   */
+  readonly utf8Slice: Utf8Slice
+}
+
+/**
  * Reads the fields of one packet straight off its bytes, never past its end
  * @class
  */
 export class PacketReader {
   /**
+   * Decodes UTF-8 straight from any Uint8Array
+   */
+  private static readonly utf8Slice: Utf8Slice = (
+    Buffer.prototype as unknown as Utf8Source
+  ).utf8Slice
+
+  /**
    * Largest copy that's quicker to allocate and fill than to slice
    */
   private static readonly smallCopy: number = 192
+
+  /**
+   * Deepest nested packet allowed
+   */
+  private static readonly deepest: number = 256
 
   /**
    * Byte order of every number
@@ -48,6 +75,11 @@ export class PacketReader {
   private limit: number
 
   /**
+   * Current nested packet depth
+   */
+  private nesting: number
+
+  /**
    * @param endian byte order of every number
    */
   public constructor(endian: Endian) {
@@ -58,6 +90,7 @@ export class PacketReader {
     this.base = 0
     this.at = 0
     this.limit = 0
+    this.nesting = 0
   }
 
   /**
@@ -87,6 +120,25 @@ export class PacketReader {
     this.base = base
     this.at = base + input.readerIndex
     this.limit = base + end
+    this.nesting = 0
+  }
+
+  /**
+   * Enters one nested packet level, throwing past the depth limit
+   */
+  public enter(): void {
+    if (this.nesting >= PacketReader.deepest) {
+      throw new DecoderError('Packet is too deep')
+    }
+
+    this.nesting += 1
+  }
+
+  /**
+   * Leaves one nested packet level
+   */
+  public leave(): void {
+    this.nesting -= 1
   }
 
   /**
@@ -228,9 +280,47 @@ export class PacketReader {
    * A zigzag signed varint
    */
   public varInt(): number {
-    const zigzag = this.varUint()
+    const bytes = this.source
+    const limit = this.limit
+    let at = this.at
+    let value = 0
+    let scale = 1
 
-    return zigzag % 2 === 0 ? zigzag / 2 : -(zigzag + 1) / 2
+    for (let count = 0; count < 8; count++) {
+      if (at >= limit) throw new DecoderError('Packet is too short')
+
+      const byte = bytes[at++] ?? 0
+      if (count === 7) {
+        if (byte >= 0x80) throw new DecoderError('Varint is too long')
+        if (byte > 0x1f) throw new DecoderError('Varint is too large')
+
+        if (byte > 0x0f) {
+          const zigzag = BigInt(value) + (BigInt(byte) << 49n)
+          const decoded = Number(
+            (zigzag & 1n) === 0n ? zigzag >> 1n : -((zigzag + 1n) >> 1n),
+          )
+          if (
+            decoded < Number.MIN_SAFE_INTEGER ||
+            decoded > Number.MAX_SAFE_INTEGER
+          ) {
+            throw new DecoderError('Varint is too large')
+          }
+
+          this.at = at
+          return decoded
+        }
+      }
+
+      value += (byte & 0x7f) * scale
+      if (byte < 0x80) {
+        this.at = at
+        return value % 2 === 0 ? value / 2 : -(value + 1) / 2
+      }
+
+      scale *= 0x80
+    }
+
+    throw new DecoderError('Varint is too long')
   }
 
   /**
@@ -249,10 +339,9 @@ export class PacketReader {
    */
   public string(prefix: PrefixSize = 2): string {
     const size = this.size(prefix)
-    const input = this.input
+    const at = this.take(size)
 
-    input.readerIndex = this.take(size) - this.base
-    return input.readString(size)
+    return PacketReader.utf8Slice.call(this.source, at, at + size)
   }
 
   /**

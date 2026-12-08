@@ -134,6 +134,7 @@ export class ReliableCodec
       peer,
       this,
       this.protocol.handshake,
+      this.protocol.handoff,
     )
     this.sessions.set(peer, session)
     return session

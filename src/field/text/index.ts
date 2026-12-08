@@ -131,7 +131,7 @@ export class TextField extends FieldType<string> {
    * @param pattern the shape asked for
    */
   private static anchored(pattern: RegExp): RegExp {
-    const flags = pattern.flags.replace(/[gy]/g, '')
+    const flags = pattern.flags.replace(/[gym]/g, '')
     return new RegExp(`^(?:${pattern.source})$`, flags)
   }
 }

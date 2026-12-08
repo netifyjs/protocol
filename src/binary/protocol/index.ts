@@ -7,6 +7,7 @@ import {
 } from '@netifyjs/netify'
 
 import type { SchemaType } from '../../schema/index.ts'
+import { Arrive, Move } from '../../handoff/packets/index.ts'
 import { Hello, Refused, Welcome } from '../../handshake/packets/index.ts'
 import { Protocol, type DirectWriter, type Role } from '../../protocol/index.ts'
 import { BinaryCodec } from '../codec/index.ts'
@@ -131,6 +132,16 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
   private readonly writer: PacketWriter
 
   /**
+   * Class of the last packet encoded, or null
+   */
+  private lastType: unknown
+
+  /**
+   * Entry of the last packet encoded, or null
+   */
+  private lastEntry: Entry | null
+
+  /**
    * The packet the last measure found, or null
    */
   private measured: Entry | null
@@ -164,6 +175,8 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
     this.shapes = new Map<unknown, BinaryShape<unknown>>()
     this.reader = new PacketReader(endian)
     this.writer = new PacketWriter(options.length + maxFrameLength, endian)
+    this.lastType = null
+    this.lastEntry = null
     this.measured = null
     this.room = 0
   }
@@ -220,6 +233,19 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
     this.add<Hello>(top - 2, Hello, 'client')
       .add<Welcome>(top - 1, Welcome, 'server')
       .add<Refused>(top, Refused, 'server')
+  }
+
+  /**
+   * Adds the move and arrive packets under the two opcodes below the handshake
+   */
+  protected override reserveMoves(): void {
+    const top = 2 ** (8 * this.opcodeSize) - 1
+
+    this.add<Move>(top - 4, Move, 'server').add<Arrive>(
+      top - 3,
+      Arrive,
+      'client',
+    )
   }
 
   /**
@@ -419,6 +445,12 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
   private entryOf(packet: unknown): Entry | null {
     if (typeof packet !== 'object' || packet === null) return null
 
-    return this.types.get(packet.constructor) ?? null
+    const type: unknown = packet.constructor
+    if (type === this.lastType) return this.lastEntry
+
+    const entry = this.types.get(type) ?? null
+    this.lastType = type
+    this.lastEntry = entry
+    return entry
   }
 }

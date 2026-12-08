@@ -37,9 +37,9 @@ export class PacketWriter {
   private own: Uint8Array
 
   /**
-   * Numbers view over its own buffer
+   * Numbers view over its own buffer, built lazily
    */
-  private ownView: DataView
+  private ownView: DataView | null
 
   /**
    * Where the packet is being written
@@ -47,9 +47,9 @@ export class PacketWriter {
   private buffer: Uint8Array
 
   /**
-   * Numbers view over the same bytes
+   * Numbers view over the same bytes, built lazily
    */
-  private view: DataView
+  private view: DataView | null
 
   /**
    * Where the packet started
@@ -79,9 +79,9 @@ export class PacketWriter {
     this.limit = limit
     this.little = endian === 'little'
     this.own = new Uint8Array(Math.min(limit, 256))
-    this.ownView = new DataView(this.own.buffer)
+    this.ownView = null
     this.buffer = this.own
-    this.view = this.ownView
+    this.view = null
     this.origin = 0
     this.position = 0
     this.end = this.own.length
@@ -130,11 +130,7 @@ export class PacketWriter {
   ): void {
     if (target !== this.buffer) {
       this.buffer = target
-      this.view = new DataView(
-        target.buffer,
-        target.byteOffset,
-        target.byteLength,
-      )
+      this.view = null
     }
 
     this.origin = offset
@@ -223,7 +219,7 @@ export class PacketWriter {
    * @param value the number
    */
   public int64(value: bigint): this {
-    this.view.setBigInt64(this.room(8), value, this.little)
+    this.data.setBigInt64(this.room(8), value, this.little)
     return this
   }
 
@@ -232,7 +228,7 @@ export class PacketWriter {
    * @param value the number
    */
   public uint64(value: bigint): this {
-    this.view.setBigUint64(this.room(8), value, this.little)
+    this.data.setBigUint64(this.room(8), value, this.little)
     return this
   }
 
@@ -241,7 +237,7 @@ export class PacketWriter {
    * @param value the number
    */
   public float32(value: number): this {
-    this.view.setFloat32(this.room(4), value, this.little)
+    this.data.setFloat32(this.room(4), value, this.little)
     return this
   }
 
@@ -250,7 +246,7 @@ export class PacketWriter {
    * @param value the number
    */
   public float64(value: number): this {
-    this.view.setFloat64(this.room(8), value, this.little)
+    this.data.setFloat64(this.room(8), value, this.little)
     return this
   }
 
@@ -278,7 +274,22 @@ export class PacketWriter {
    * @param value a whole number that may be negative
    */
   public varInt(value: number): this {
-    return this.varUint(value < 0 ? -value * 2 - 1 : value * 2)
+    if (!Number.isSafeInteger(value)) {
+      throw new EncoderError('Varint is out of range')
+    }
+
+    if (value >= -4_503_599_627_370_496 && value <= 4_503_599_627_370_495) {
+      return this.varUint(value < 0 ? -value * 2 - 1 : value * 2)
+    }
+
+    let rest = value < 0 ? -BigInt(value) * 2n - 1n : BigInt(value) * 2n
+    while (rest > 0x7fn) {
+      this.buffer[this.room(1)] = Number(rest & 0x7fn) | 0x80
+      rest >>= 7n
+    }
+
+    this.buffer[this.room(1)] = Number(rest)
+    return this
   }
 
   /**
@@ -339,8 +350,29 @@ export class PacketWriter {
    */
   public bytes(value: Uint8Array): this {
     const size = value.length
-    ByteBuf.copyBytes(value, 0, this.buffer, this.room(size), size)
+    const at = this.room(size)
+    if (size >= 24) this.buffer.set(value, at)
+    else ByteBuf.copyBytes(value, 0, this.buffer, at, size)
+
     return this
+  }
+
+  /**
+   * Lazy number view over the active buffer
+   */
+  private get data(): DataView {
+    if (this.view !== null) return this.view
+
+    const buffer = this.buffer
+    const view = new DataView(
+      buffer.buffer,
+      buffer.byteOffset,
+      buffer.byteLength,
+    )
+    this.view = view
+    if (buffer === this.own) this.ownView = view
+
+    return view
   }
 
   /**
@@ -408,9 +440,9 @@ export class PacketWriter {
     )
     own.set(this.own.subarray(0, this.position))
     this.own = own
-    this.ownView = new DataView(own.buffer)
+    this.ownView = null
     this.buffer = own
-    this.view = this.ownView
+    this.view = null
     this.end = own.length
   }
 }

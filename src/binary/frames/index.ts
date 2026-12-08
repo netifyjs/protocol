@@ -1,7 +1,10 @@
 import {
   BinaryWebSocketFrame,
   ByteBuf,
+  ContinuationWebSocketFrame,
+  DecoderError,
   EncoderError,
+  TextWebSocketFrame,
   type DecoderOptions,
   type HandlerContext,
 } from '@netifyjs/netify'
@@ -20,6 +23,11 @@ export class BinaryFrameCodec extends BinaryCodec {
   private readonly packets: BinaryProtocol
 
   /**
+   * Whether a fragmented binary message is still arriving
+   */
+  private joining: boolean
+
+  /**
    * @param protocol knows the frame layout and every packet
    * @param options buffering limits
    */
@@ -27,6 +35,7 @@ export class BinaryFrameCodec extends BinaryCodec {
     super(protocol, options)
 
     this.packets = protocol
+    this.joining = false
   }
 
   /**
@@ -35,10 +44,30 @@ export class BinaryFrameCodec extends BinaryCodec {
    * @param message a frame from the socket, or anything else
    */
   public override channelRead(context: HandlerContext, message: unknown): void {
-    super.channelRead(
-      context,
-      message instanceof BinaryWebSocketFrame ? message.content : message,
-    )
+    if (message instanceof BinaryWebSocketFrame && !this.joining) {
+      this.joining = !message.finalFragment
+      super.channelRead(context, message.content)
+      return
+    }
+
+    if (message instanceof ContinuationWebSocketFrame && this.joining) {
+      this.joining = !message.finalFragment
+      super.channelRead(context, message.content)
+      return
+    }
+
+    if (message instanceof BinaryWebSocketFrame) {
+      throw new DecoderError('Message is out of order')
+    }
+
+    if (
+      message instanceof ContinuationWebSocketFrame ||
+      message instanceof TextWebSocketFrame
+    ) {
+      throw new DecoderError('Message is not binary')
+    }
+
+    super.channelRead(context, message)
   }
 
   /**

@@ -224,9 +224,11 @@ export class MessagePackWriter {
    * @param value any string
    */
   private string(value: string): void {
-    const most = 3 * value.length
-    const reserved = most < 0x20 ? 1 : most < 0x100 ? 2 : most < 0x10000 ? 3 : 5
-    this.room(reserved + most)
+    const length = value.length
+    const most = 3 * length
+    const reserved =
+      length < 0x20 ? 1 : length < 0x100 ? 2 : length < 0x10000 ? 3 : 5
+    this.room(5 + most)
 
     const bytes = this.bytes
     const at = this.at

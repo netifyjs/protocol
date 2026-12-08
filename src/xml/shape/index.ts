@@ -27,7 +27,7 @@ export class XmlShape {
    * An element's text, refusing child elements and attributes
    * @param value the field's element
    */
-  private static readonly text = (value: XML.Value): string => {
+  public static readonly text = (value: XML.Value): string => {
     if (typeof value === 'string') return value
 
     for (const key in value) {
@@ -38,9 +38,69 @@ export class XmlShape {
   }
 
   /**
+   * Throws the right error for stray attributes, text or fields
+   * @param element the parsed element
+   */
+  public static rejectExtra(element: XML.Element): never {
+    for (const key in element) {
+      if (key.startsWith('@')) throw new DecoderError('Attribute is unknown')
+      if (key === '#text') throw new DecoderError('Text is unexpected')
+    }
+
+    throw new DecoderError('Field is unknown')
+  }
+
+  /**
+   * Throws the right error for a missing required field
+   * @param element the parsed element
+   */
+  public static rejectMissing(element: XML.Element): never {
+    for (const key in element) {
+      if (key.startsWith('@')) throw new DecoderError('Attribute is unknown')
+      if (key === '#text') throw new DecoderError('Text is unexpected')
+    }
+
+    throw new DecoderError('Field is missing')
+  }
+
+  /**
+   * Non-negative base-10 integer without leading zeros, or NaN
+   * @param value element text
+   */
+  public static unsigned(value: string): number {
+    const length = value.length
+    if (length === 0 || length > 15) return Number.NaN
+
+    const first = value.charCodeAt(0) - 48
+    if (first < 0 || first > 9) return Number.NaN
+    if (length === 1) return first
+    if (first === 0) return Number.NaN
+
+    let total = first
+    for (let index = 1; index < length; index++) {
+      const digit = value.charCodeAt(index) - 48
+      if (digit < 0 || digit > 9) return Number.NaN
+
+      total = total * 10 + digit
+    }
+
+    return total
+  }
+
+  /**
    * An element with nothing inside
    */
   private static readonly empty: XML.Element = {}
+
+  /**
+   * Deepest nested packet allowed
+   */
+  private static readonly deepest: number = 256
+
+  /**
+   * Active nested packet depth
+   */
+  private static depth = 0
 
   /**
    * Names an element can have
@@ -50,7 +110,7 @@ export class XmlShape {
   /**
    * Text with nothing to escape and nothing XML 1.0 refuses
    */
-  private static readonly plain: RegExp =
+  public static readonly plain: RegExp =
     /^[\t\u0020-\u0025\u0027-\u003b\u003d\u003f-\ud7ff\ue000-\ufffd]*$/
 
   /**
@@ -181,7 +241,18 @@ export class XmlShape {
   ): Convert {
     if (field instanceof NestedField) {
       const shape = XmlShape.of(field.type, known)
-      return (value: XML.Value): unknown => shape.read(value)
+      return (value: XML.Value): unknown => {
+        if (XmlShape.depth >= XmlShape.deepest) {
+          throw new DecoderError('Packet is too deep')
+        }
+
+        XmlShape.depth += 1
+        try {
+          return shape.read(value)
+        } finally {
+          XmlShape.depth -= 1
+        }
+      }
     }
 
     if (field instanceof ListField) {
@@ -296,7 +367,7 @@ export class XmlShape {
    * Text made safe inside an element, keeping line breaks off the wire
    * @param value what the field holds
    */
-  private static escape(value: string): string {
+  public static escape(value: string): string {
     if (XmlShape.plain.test(value)) return value
     if (XmlShape.forbidden.test(value)) {
       throw new EncoderError('Text has characters XML cannot hold')

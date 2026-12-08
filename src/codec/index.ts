@@ -9,6 +9,7 @@ import {
   type OutboundHandler,
 } from '@netifyjs/netify'
 
+import type { Handoff } from '../handoff/terms/index.ts'
 import type { Handshake } from '../handshake/terms/index.ts'
 import type { DirectWriter, Protocol } from '../protocol/index.ts'
 
@@ -93,6 +94,13 @@ export abstract class PacketCodec<O = unknown>
    */
   public get handshake(): Handshake | null {
     return this.protocol.handshake
+  }
+
+  /**
+   * How the protocol moves players between shards, or null
+   */
+  public get handoff(): Handoff | null {
+    return this.protocol.handoff
   }
 
   /**

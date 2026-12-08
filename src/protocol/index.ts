@@ -2,6 +2,7 @@ import type { ByteBuf, ChannelHandler } from '@netifyjs/netify'
 
 import { DatagramCodec } from '../datagram/index.ts'
 import { PacketGroup } from '../group/index.ts'
+import { Handoff, type HandoffOptions } from '../handoff/terms/index.ts'
 import { Handshake, type HandshakeOptions } from '../handshake/terms/index.ts'
 import { ReliableCodec, type PacketLanes } from '../reliable/index.ts'
 
@@ -45,11 +46,17 @@ export abstract class Protocol {
   private terms: Handshake | null
 
   /**
+   * How players move between shards, or null
+   */
+  private moves: Handoff | null
+
+  /**
    * @param role which end this is
    */
   protected constructor(role: Role) {
     this.role = role
     this.terms = null
+    this.moves = null
   }
 
   /**
@@ -57,6 +64,13 @@ export abstract class Protocol {
    */
   public get handshake(): Handshake | null {
     return this.terms
+  }
+
+  /**
+   * How players move between shards, or null
+   */
+  public get handoff(): Handoff | null {
+    return this.moves
   }
 
   /**
@@ -69,6 +83,19 @@ export abstract class Protocol {
     const terms = Handshake.of(this.role, options)
     this.reserve()
     this.terms = terms
+    return this
+  }
+
+  /**
+   * Lets players move between shards, carrying their state
+   * @param options the shard's link and ports, needed on servers
+   */
+  public sharded(options: HandoffOptions = {}): this {
+    if (this.moves !== null) throw new Error('Protocol is already sharded')
+
+    const moves = Handoff.of(this.role, options)
+    this.reserveMoves()
+    this.moves = moves
     return this
   }
 
@@ -111,6 +138,13 @@ export abstract class Protocol {
    */
   protected reserve(): void {
     throw new Error('Protocol has no handshake')
+  }
+
+  /**
+   * Adds the move and arrive packets
+   */
+  protected reserveMoves(): void {
+    throw new Error('Protocol has no moves')
   }
 
   /**

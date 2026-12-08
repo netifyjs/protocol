@@ -10,6 +10,7 @@ import {
 import {
   Opened,
   PacketDispatcher,
+  keyed,
   on,
   when,
   type Session,
@@ -323,5 +324,76 @@ describe('PacketDispatcher', (): void => {
 
     expect<number[]>(slow.done).toEqual([1, 2, 3, 4])
     expect<string[]>(catcher.errors).toEqual(['Step failed'])
+  })
+
+  test('keeps keyed routes active after plain routes are added', (): void => {
+    /**
+     * Keyed message carrying a command name
+     * @class
+     */
+    class Command {
+      /**
+       * Route key for the dispatcher
+       */
+      public readonly route: string
+
+      /**
+       * @param route command kind
+       */
+      public constructor(route: string) {
+        this.route = route
+      }
+    }
+
+    /**
+     * Registers a keyed handler ahead of a plain handler
+     * @class
+     */
+    class Combined {
+      /**
+       * Calls seen in order
+       */
+      public readonly seen: string[]
+
+      /**
+       * Starts empty
+       */
+      public constructor() {
+        this.seen = []
+      }
+
+      /**
+       * Handles a keyed command
+       * @param session the connection
+       * @param packet the command
+       */
+      @keyed<Command>(Command, 'jump')
+      public jump(session: Session, packet: Command): void {
+        if (session.channel.isActive) this.seen.push(packet.route)
+      }
+
+      /**
+       * Handles a plain packet
+       * @param session the connection
+       * @param packet the step
+       */
+      @on<Step>(Step)
+      public step(session: Session, packet: Step): void {
+        if (session.channel.isActive) this.seen.push(String(packet.value))
+      }
+    }
+
+    const combined = new Combined()
+    const channel = quietChannel()
+    channel.pipeline.addLast<PacketDispatcher>(
+      'dispatcher',
+      PacketDispatcher.of<unknown>().add<Combined>(combined),
+    )
+    channel.activate()
+
+    channel.pipeline.fireChannelRead(new Command('jump'))
+    channel.pipeline.fireChannelRead(new Step(5))
+
+    expect<string[]>(combined.seen).toEqual(['jump', '5'])
   })
 })

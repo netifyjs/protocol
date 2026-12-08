@@ -19,6 +19,7 @@ import { TextField } from '../../field/text/index.ts'
 import { TransformField } from '../../field/transform/index.ts'
 import { TupleField } from '../../field/tuple/index.ts'
 import { UnionField } from '../../field/union/index.ts'
+import { Packet } from '../../packet/index.ts'
 import type { SchemaEntry, SchemaType } from '../../schema/index.ts'
 import type { PacketReader } from '../reader/index.ts'
 import type { PacketWriter } from '../writer/index.ts'
@@ -123,6 +124,11 @@ export class BinaryShape<P> {
   private readonly varied: string[]
 
   /**
+   * Variable fields in the same order as varied
+   */
+  private readonly variedFields: FieldType<unknown>[]
+
+  /**
    * Most bytes each of those takes
    */
   private readonly sizes: Size[]
@@ -152,6 +158,7 @@ export class BinaryShape<P> {
     this.writes = []
     this.fixed = 0
     this.varied = []
+    this.variedFields = []
     this.sizes = []
     this.decoder = BinaryShape.unready
     this.encoder = BinaryShape.unready
@@ -232,71 +239,247 @@ export class BinaryShape<P> {
    * Compiles the read, write and size steps into one function each
    */
   private seal(): void {
+    const entries = this.type.schema.entries
     const keys = this.names.map((name: string): string => Compiled.key(name))
     const ruled = this.type.schema.rules.length > 0
     const check = ruled
       ? 'const reason = schema.breach(packet)\nif (reason !== null) throw new Failure(reason)\n'
       : ''
 
-    const fields = keys.map(
-      (key: string, index: number): string => `${key}: v${String(index)}`,
-    )
+    const maker = Packet.maker<P>(this.type)
+    const readParameters: string[] = ['type', 'schema', 'Failure']
+    const readValues: unknown[] = [this.type, this.type.schema, DecoderError]
+    if (maker !== null) {
+      readParameters.push('make')
+      readValues.push(maker)
+    }
+
+    const readSteps: string[] = []
+
+    for (let index = 0; index < keys.length; index++) {
+      const field = entries[index]?.field
+      const inline = field === undefined ? null : BinaryShape.inlineRead(field)
+      if (inline !== null) {
+        readSteps.push(`const v${String(index)} = ${inline}`)
+        continue
+      }
+
+      const label = `r${String(index)}`
+      readParameters.push(label)
+      readValues.push(this.reads[index])
+      readSteps.push(`const v${String(index)} = ${label}(reader)`)
+    }
+
+    const buildPacket =
+      maker === null
+        ? `type.from({ ${keys.map((key: string, index: number): string => `${key}: v${String(index)}`).join(', ')} })`
+        : `new make(${keys.map((_: string, index: number): string => `v${String(index)}`).join(', ')})`
     this.decoder = Compiled.build<Decode<P>>(
-      [
-        'type',
-        'schema',
-        'Failure',
-        ...BinaryShape.labels('r', this.reads.length),
-      ],
-      [this.type, this.type.schema, DecoderError, ...this.reads],
+      readParameters,
+      readValues,
       [
         'return function read(reader) {',
-        ...keys.map(
-          (key: string, index: number): string =>
-            `const v${String(index)} = r${String(index)}(reader)`,
-        ),
-        `const packet = type.from({ ${fields.join(', ')} })`,
+        ...readSteps,
+        `const packet = ${buildPacket}`,
         check,
         'return packet',
         '}',
       ].join('\n'),
     )
 
+    const writeParameters: string[] = ['schema', 'Failure']
+    const writeValues: unknown[] = [this.type.schema, EncoderError]
+    const writeSteps: string[] = []
+
+    for (let index = 0; index < keys.length; index++) {
+      const key = keys[index] ?? '""'
+      const field = entries[index]?.field
+      const valueName = `v${String(index)}`
+      const fieldName = `f${String(index)}`
+      const inline =
+        field === undefined
+          ? null
+          : BinaryShape.inlineWrite(field, valueName, fieldName)
+      if (inline !== null) {
+        writeParameters.push(fieldName)
+        writeValues.push(field)
+        writeSteps.push(`const ${valueName} = packet[${key}]`)
+        writeSteps.push(inline)
+        continue
+      }
+
+      const label = `w${String(index)}`
+      writeParameters.push(label)
+      writeValues.push(this.writes[index])
+      writeSteps.push(`${label}(packet[${key}], writer)`)
+    }
+
     this.encoder = Compiled.build<Encode>(
-      ['schema', 'Failure', ...BinaryShape.labels('w', this.writes.length)],
-      [this.type.schema, EncoderError, ...this.writes],
+      writeParameters,
+      writeValues,
       [
         'return function write(packet, writer) {',
         check,
-        ...keys.map(
-          (key: string, index: number): string =>
-            `w${String(index)}(packet[${key}], writer)`,
-        ),
+        ...writeSteps,
         '}',
       ].join('\n'),
     )
 
-    const sized = this.varied.map(
-      (name: string, index: number): string =>
-        `s${String(index)}(packet[${Compiled.key(name)}])`,
-    )
+    const sizeParameters: string[] = ['fixed']
+    const sizeValues: unknown[] = [this.fixed]
+    const sized: string[] = ['fixed']
+
+    for (let index = 0; index < this.varied.length; index++) {
+      const name = this.varied[index] ?? ''
+      const field = this.variedFields[index]
+      const expression = `packet[${Compiled.key(name)}]`
+      const inline =
+        field === undefined ? null : BinaryShape.inlineSize(field, expression)
+      if (inline !== null) {
+        sized.push(inline)
+        continue
+      }
+
+      const label = `s${String(index)}`
+      sizeParameters.push(label)
+      sizeValues.push(this.sizes[index])
+      sized.push(`${label}(${expression})`)
+    }
+
     this.measurer = Compiled.build<Bound>(
-      ['fixed', ...BinaryShape.labels('s', this.sizes.length)],
-      [this.fixed, ...this.sizes],
-      `return function bound(packet) {\nreturn ${['fixed', ...sized].join(' + ')}\n}`,
+      sizeParameters,
+      sizeValues,
+      `return function bound(packet) {\nreturn ${sized.join(' + ')}\n}`,
     )
   }
 
   /**
-   * Parameter names for a run of steps
-   * @param prefix letter each name starts with
-   * @param count how many there are
+   * Inline read expression for an unruled primitive field, or null
+   * @param field what it holds
    */
-  private static labels(prefix: string, count: number): string[] {
-    return Array.from(
-      { length: count },
-      (unused: unknown, index: number): string => `${prefix}${String(index)}`,
-    )
+  private static inlineRead(field: FieldType<unknown>): string | null {
+    if (field.ruled) return null
+    if (field instanceof NumberField) {
+      return `reader.${BinaryShape.numberMethod(field.kind)}()`
+    }
+
+    if (field instanceof BigIntField) {
+      return field.kind === 'int64' ? 'reader.int64()' : 'reader.uint64()'
+    }
+
+    if (field instanceof TextField) {
+      return `reader.string(${String(field.prefix)})`
+    }
+
+    if (field instanceof BytesField) {
+      return field.prefix === 0
+        ? 'reader.rest()'
+        : `reader.blob(${String(field.prefix)})`
+    }
+
+    return null
+  }
+
+  /**
+   * Inline check and write statements for a simple field, or null
+   * @param field what it holds
+   * @param value local variable holding the field value
+   * @param owner bound variable holding the field
+   */
+  private static inlineWrite(
+    field: FieldType<unknown>,
+    value: string,
+    owner: string,
+  ): string | null {
+    if (field.rules.length > 0) return null
+    if (field instanceof NumberField) {
+      const method = BinaryShape.numberMethod(field.kind)
+      const check = BinaryShape.numberCheck(field, value)
+      return `if (${check}) throw new Failure(${owner}.refusal(${value}) ?? 'Number is invalid')\nwriter.${method}(${value})`
+    }
+
+    if (field instanceof BooleanField) {
+      return `if (typeof ${value} !== 'boolean') throw new Failure(${owner}.refusal(${value}) ?? 'Boolean is invalid')\nwriter.boolean(${value})`
+    }
+
+    if (field instanceof TextField && field.pattern === null) {
+      const checks = [`typeof ${value} !== 'string'`]
+      if (field.min > 0) checks.push(`${value}.length < ${String(field.min)}`)
+      if (field.max !== null) {
+        checks.push(`${value}.length > ${String(field.max)}`)
+      }
+
+      return `if (${checks.join(' || ')}) throw new Failure(${owner}.refusal(${value}) ?? 'Text is invalid')\nwriter.string(${value}, ${String(field.prefix)})`
+    }
+
+    if (field instanceof BytesField) {
+      const checks = [`!(${value} instanceof Uint8Array)`]
+      if (field.min > 0) checks.push(`${value}.length < ${String(field.min)}`)
+      if (field.max !== null) {
+        checks.push(`${value}.length > ${String(field.max)}`)
+      }
+
+      const call =
+        field.prefix === 0
+          ? `writer.bytes(${value})`
+          : `writer.blob(${value}, ${String(field.prefix)})`
+      return `if (${checks.join(' || ')}) throw new Failure(${owner}.refusal(${value}) ?? 'Bytes are invalid')\n${call}`
+    }
+
+    return null
+  }
+
+  /**
+   * Inline bound expression for a variable primitive field, or null
+   * @param field what it holds
+   * @param value expression reading the field from the packet
+   */
+  private static inlineSize(
+    field: FieldType<unknown>,
+    value: string,
+  ): string | null {
+    if (field instanceof TextField) {
+      return `(${String(field.prefix)} + (typeof ${value} === 'string' ? 3 * ${value}.length : 0))`
+    }
+
+    if (field instanceof BytesField) {
+      return `(${String(field.prefix)} + (${value} instanceof Uint8Array ? ${value}.length : 0))`
+    }
+
+    return null
+  }
+
+  /**
+   * Reader and writer method name for a number width
+   * @param kind width and sort of number
+   */
+  private static numberMethod(kind: NumberKind): string {
+    if (kind === 'varint') return 'varInt'
+    if (kind === 'varuint') return 'varUint'
+    return kind
+  }
+
+  /**
+   * Condition that fails if a value does not fit a number field
+   * @param field the number field
+   * @param value local variable holding the value
+   */
+  private static numberCheck(field: NumberField, value: string): string {
+    const min = String(field.min)
+    const max = String(field.max)
+    if (!field.whole) {
+      return `typeof ${value} !== 'number' || !Number.isFinite(${value}) || ${value} < ${min} || ${value} > ${max}`
+    }
+
+    if (field.kind === 'uint32') {
+      return `typeof ${value} !== 'number' || (${value} >>> 0) !== ${value} || ${value} < ${min} || ${value} > ${max}`
+    }
+
+    if (field.kind === 'varint' || field.kind === 'varuint') {
+      return `typeof ${value} !== 'number' || !Number.isInteger(${value}) || ${value} < ${min} || ${value} > ${max}`
+    }
+
+    return `typeof ${value} !== 'number' || (${value} | 0) !== ${value} || ${value} < ${min} || ${value} > ${max}`
   }
 
   /**
@@ -399,6 +582,7 @@ export class BinaryShape<P> {
     }
 
     this.varied.push(entry.name)
+    this.variedFields.push(entry.field)
     this.sizes.push(size)
   }
 
@@ -729,7 +913,14 @@ export class BinaryShape<P> {
 
     if (field instanceof NestedField) {
       const shape = BinaryShape.of<unknown>(field.type, known)
-      return (reader: PacketReader): unknown => shape.read(reader)
+      return (reader: PacketReader): unknown => {
+        reader.enter()
+        try {
+          return shape.read(reader)
+        } finally {
+          reader.leave()
+        }
+      }
     }
 
     if (field instanceof LiteralField) {

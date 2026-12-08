@@ -1,8 +1,10 @@
+import { Compiled } from '../compiled/index.ts'
 import type { Rule } from '../field/rule/index.ts'
 import {
   Schema,
   type Fields,
   type Input,
+  type SchemaType,
   type Values,
 } from '../schema/index.ts'
 
@@ -53,10 +55,70 @@ export type PacketClass<F extends Fields> = {
  */
 export class Packet {
   /**
+   * Every base class handed out by Packet.of
+   */
+  private static readonly bases: Set<unknown> = new Set<unknown>()
+
+  /**
+   * Matches an empty subclass with no own constructor or field initialisers
+   */
+  private static readonly emptySubclass: RegExp = /^class\s+[^{]*\{\s*\}$/
+
+  /**
    * Only static builders
    */
   private constructor() {
     return
+  }
+
+  /**
+   * Positional constructor for a plain Packet.of subclass, or null
+   * @param type the packet class
+   */
+  public static maker<P>(type: SchemaType<P>): unknown {
+    if (!Packet.isPlain(type)) return null
+
+    const entries = type.schema.entries
+    const args: string[] = []
+    const assigns: string[] = []
+    for (let index = 0; index < entries.length; index++) {
+      const entry = entries[index]
+      if (entry === undefined) continue
+
+      const name = `v${String(index)}`
+      args.push(name)
+      assigns.push(`this[${Compiled.key(entry.name)}] = ${name}`)
+    }
+
+    return Compiled.build<unknown>(
+      ['prototype'],
+      [type.prototype],
+      [
+        `function PacketInstance(${args.join(', ')}) {`,
+        ...assigns,
+        '}',
+        'PacketInstance.prototype = prototype',
+        'return PacketInstance',
+      ].join('\n'),
+    )
+  }
+
+  /**
+   * Whether a packet class has no custom constructor, fields or from override
+   * @param type the packet class
+   */
+  private static isPlain<P>(type: SchemaType<P>): boolean {
+    const candidate: unknown = type
+    if (typeof candidate !== 'function') return false
+    if (Packet.bases.has(candidate)) return true
+
+    const base: unknown = Object.getPrototypeOf(candidate)
+    if (!Packet.bases.has(base)) return false
+    if (type.from !== (base as SchemaType<unknown>).from) return false
+
+    return Packet.emptySubclass.test(
+      Function.prototype.toString.call(candidate),
+    )
   }
 
   /**
@@ -73,7 +135,7 @@ export class Packet {
     const schema = Schema.of(fields, rules as readonly Rule<never>[])
     const fill = schema.fill
 
-    return class Defined {
+    const defined = class Defined {
       /**
        * Its fields in wire order
        */
@@ -107,6 +169,8 @@ export class Packet {
       ): P {
         return new this(values)
       }
-    } as unknown as PacketClass<F>
+    }
+    Packet.bases.add(defined)
+    return defined as unknown as PacketClass<F>
   }
 }

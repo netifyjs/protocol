@@ -63,6 +63,11 @@ export class MessagePackReader {
   private at: number
 
   /**
+   * Index just past the last byte of the current value
+   */
+  private limit: number
+
+  /**
    * Short ASCII keys by hash, reused instead of decoded again
    */
   private readonly keys: Map<number, string>
@@ -74,6 +79,7 @@ export class MessagePackReader {
     this.bytes = MessagePackReader.empty
     this.view = null
     this.at = 0
+    this.limit = 0
     this.keys = new Map<number, string>()
   }
 
@@ -82,13 +88,24 @@ export class MessagePackReader {
    * @param bytes a whole MessagePack value
    */
   public read(bytes: Uint8Array): unknown {
+    return this.readRange(bytes, 0, bytes.length)
+  }
+
+  /**
+   * The one value in a byte range
+   * @param bytes backing array holding the value
+   * @param start index of its first byte
+   * @param end index just past its last byte
+   */
+  public readRange(bytes: Uint8Array, start: number, end: number): unknown {
     this.bytes = bytes
     this.view = null
-    this.at = 0
+    this.at = start
+    this.limit = end
 
     try {
       const value = this.value(0)
-      if (this.at !== bytes.length) throw new DecoderError('Packet is invalid')
+      if (this.at !== end) throw new DecoderError('Packet is invalid')
 
       return value
     } finally {
@@ -102,9 +119,12 @@ export class MessagePackReader {
    * @param depth lists and maps it sits in
    */
   private value(depth: number): unknown {
+    const at = this.at
+    if (at >= this.limit) throw new DecoderError('Packet is invalid')
+
     const bytes = this.bytes
-    const head = bytes[this.at++]
-    if (head === undefined) throw new DecoderError('Packet is invalid')
+    const head = bytes[at] ?? 0
+    this.at = at + 1
     if (head < 0x80) return head
     if (head >= 0xe0) return head - 0x100
     if (head < 0x90) return this.record(head & 0x0f, depth)
@@ -182,7 +202,7 @@ export class MessagePackReader {
   private size(width: 1 | 2 | 4): number {
     const bytes = this.bytes
     const at = this.at
-    if (at + width > bytes.length) throw new DecoderError('Packet is invalid')
+    if (at + width > this.limit) throw new DecoderError('Packet is invalid')
 
     this.at = at + width
     if (width === 1) return bytes[at] ?? 0
@@ -203,12 +223,12 @@ export class MessagePackReader {
    */
   private data(width: number): DataView {
     const bytes = this.bytes
-    if (this.at + width > bytes.length) {
+    if (this.at + width > this.limit) {
       throw new DecoderError('Packet is invalid')
     }
 
     this.at += width
-    this.view ??= new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
+    this.view ??= new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
     return this.view
   }
 
@@ -220,7 +240,7 @@ export class MessagePackReader {
     const bytes = this.bytes
     const at = this.at
     const end = at + size
-    if (end > bytes.length) throw new DecoderError('Packet is invalid')
+    if (end > this.limit) throw new DecoderError('Packet is invalid')
 
     this.at = end
     return MessagePackReader.utf8Slice.call(bytes, at, end)
@@ -233,7 +253,7 @@ export class MessagePackReader {
   private blob(size: number): Uint8Array {
     const at = this.at
     const end = at + size
-    if (end > this.bytes.length) throw new DecoderError('Packet is invalid')
+    if (end > this.limit) throw new DecoderError('Packet is invalid')
 
     this.at = end
     return this.bytes.slice(at, end)
@@ -249,7 +269,7 @@ export class MessagePackReader {
       throw new DecoderError('Packet is too deep')
     }
 
-    if (count > this.bytes.length - this.at) {
+    if (count > this.limit - this.at) {
       throw new DecoderError('Packet is invalid')
     }
 
@@ -271,13 +291,15 @@ export class MessagePackReader {
       throw new DecoderError('Packet is too deep')
     }
 
-    if (2 * count > this.bytes.length - this.at) {
+    if (2 * count > this.limit - this.at) {
       throw new DecoderError('Packet is invalid')
     }
 
     const record: Record<string, unknown> = {}
     for (let index = 0; index < count; index++) {
       const key = this.key()
+      if (Object.hasOwn(record, key)) throw new DecoderError('Key is repeated')
+
       record[key] = this.value(depth + 1)
     }
 
@@ -289,6 +311,8 @@ export class MessagePackReader {
    */
   private key(): string {
     const bytes = this.bytes
+    if (this.at >= this.limit) throw new DecoderError('Packet is invalid')
+
     const head = bytes[this.at] ?? 0
     if ((head & 0xe0) !== 0xa0) {
       if (!MessagePackReader.keyed(head))
@@ -300,7 +324,7 @@ export class MessagePackReader {
 
     const size = head & 0x1f
     const start = this.at + 1
-    if (size > MessagePackReader.longestKey || start + size > bytes.length) {
+    if (size > MessagePackReader.longestKey || start + size > this.limit) {
       this.at = start
       return this.checked(this.string(size))
     }

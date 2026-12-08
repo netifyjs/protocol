@@ -1,0 +1,320 @@
+import { afterEach, expect, test } from 'bun:test'
+
+import {
+  Bootstrap,
+  EmbeddedChannel,
+  ReconnectingClient,
+  ServerBootstrap,
+  ShardLink,
+  ShardMap,
+  type Channel,
+  type ChannelHandler,
+  type ServerChannel,
+} from '@netifyjs/netify'
+
+import {
+  Arrive,
+  Closed,
+  Field,
+  JsonProtocol,
+  Moved,
+  Opened,
+  Packet,
+  PacketDispatcher,
+  on,
+  when,
+  type Session,
+} from '../../src/index.ts'
+import { Chat } from '../fixtures/packets/index.ts'
+import { Notes } from '../fixtures/tally/index.ts'
+
+/**
+ * Someone giving their name
+ * @class
+ */
+class Login extends Packet.of({ name: Field.string({ max: 16 }) }) {}
+
+/**
+ * Asking to go to another shard
+ * @class
+ */
+class Travel extends Packet.of({ shard: Field.uint8() }) {}
+
+/**
+ * Who's playing
+ */
+type Player = {
+  /**
+   * Name they play under
+   */
+  readonly name: string
+
+  /**
+   * Health left
+   */
+  readonly health: number
+}
+
+/**
+ * One shard's side of the game
+ * @class
+ */
+class Door {
+  /**
+   * Which shard it's on
+   */
+  private readonly shard: number
+
+  /**
+   * What every shard saw, shared
+   */
+  private readonly seen: string[]
+
+  /**
+   * @param shard which shard it's on
+   * @param seen what every shard saw
+   */
+  public constructor(shard: number, seen: string[]) {
+    this.shard = shard
+    this.seen = seen
+  }
+
+  /**
+   * Logs a player in
+   * @param session the connection
+   * @param packet their name
+   */
+  @on<Login>(Login)
+  public login(session: Session<Player>, packet: Login): void {
+    session.user = { name: packet.name, health: 7 }
+  }
+
+  /**
+   * Sends a player to another shard
+   * @param session who's going
+   * @param packet where to
+   */
+  @on<Travel>(Travel)
+  public travel(session: Session<Player>, packet: Travel): void {
+    void session.move(packet.shard)
+  }
+
+  /**
+   * Notes a player landing
+   * @param session who landed
+   */
+  @when<Moved>(Moved)
+  public moved(session: Session<Player>): void {
+    const player = session.user
+    this.seen.push(
+      `${String(this.shard)} moved ${player?.name ?? ''} ${String(player?.health)}`,
+    )
+  }
+
+  /**
+   * Notes a player leaving
+   * @param session who left
+   */
+  @when<Closed>(Closed)
+  public closed(session: Session<Player>): void {
+    this.seen.push(`${String(this.shard)} closed ${String(session.moving)}`)
+  }
+
+  /**
+   * Answers a line with who said it
+   * @param session who said it
+   * @param packet the line
+   */
+  @on<Chat>(Chat)
+  public chat(session: Session<Player>, packet: Chat): void {
+    session.send(
+      Chat.of({
+        room: this.shard,
+        text: `${session.user?.name ?? ''}: ${packet.text}`,
+      }),
+    )
+  }
+}
+
+/**
+ * The game client's side
+ * @class
+ */
+class Traveller {
+  /**
+   * What it saw
+   */
+  public readonly seen: string[]
+
+  /**
+   * Settles once a line comes back
+   */
+  public readonly answered: PromiseWithResolvers<undefined>
+
+  /**
+   * Starts with nothing seen
+   */
+  public constructor() {
+    this.seen = []
+    this.answered = Promise.withResolvers<undefined>()
+  }
+
+  /**
+   * Logs in and asks to move
+   * @param session the first shard
+   */
+  @when<Opened>(Opened)
+  public opened(session: Session): void {
+    this.seen.push('opened')
+    session.send(Login.of({ name: 'ada' }))
+    session.send(Travel.of({ shard: 1 }))
+  }
+
+  /**
+   * Says something on the new shard
+   * @param session the new shard
+   */
+  @when<Moved>(Moved)
+  public moved(session: Session): void {
+    this.seen.push('moved')
+    session.send(Chat.of({ room: 0, text: 'hi' }))
+  }
+
+  /**
+   * Notes the answer
+   * @param session the shard
+   * @param packet what came back
+   */
+  @on<Chat>(Chat)
+  public chat(session: Session, packet: Chat): void {
+    this.seen.push(`${String(packet.room)} ${packet.text}`)
+    this.answered.resolve(undefined)
+  }
+}
+
+/**
+ * The game's packets for one end
+ * @param role which end
+ */
+const game = (role: 'server' | 'client'): JsonProtocol =>
+  JsonProtocol.of({ role })
+    .add<Login>('login', Login)
+    .add<Travel>('travel', Travel)
+    .add<Chat>('chat', Chat)
+
+const servers: ServerChannel[] = []
+const links: ShardLink[] = []
+const clients: ReconnectingClient[] = []
+
+afterEach(async (): Promise<void> => {
+  await Promise.all(
+    clients.splice(0).map((client: ReconnectingClient) => client.stop()),
+  )
+  await Promise.all(
+    servers.splice(0).map((server: ServerChannel) => server.close()),
+  )
+  await Promise.all(links.splice(0).map((link: ShardLink) => link.close()))
+})
+
+/**
+ * Two linked shards on fresh ports
+ */
+const shards = async (): Promise<[ShardLink, ShardLink, ShardMap]> => {
+  const base = 27000 + Math.floor(Math.random() * 1000)
+  const peers = [
+    { hostname: '127.0.0.1', port: base },
+    { hostname: '127.0.0.1', port: base + 1 },
+  ]
+  const first = await ShardLink.open({ id: 0, peers })
+  const second = await ShardLink.open({ id: 1, peers })
+  links.push(first, second)
+
+  return [first, second, new ShardMap({ count: 2, port: base + 10 })]
+}
+
+test('moves a player to another shard with their state and the client follows', async (): Promise<void> => {
+  const [first, second, map] = await shards()
+  const seen: string[] = []
+  const notes = new Notes()
+
+  for (const link of [first, second]) {
+    const protocol = game('server').sharded({ link, shards: map })
+    const dispatcher = PacketDispatcher.of<Player>().add<Door>(
+      new Door(link.id, seen),
+    )
+    const server = await new ServerBootstrap()
+      .childOptions({ logger: notes })
+      .childHandler((channel: Channel): void => {
+        channel.pipeline
+          .addLast<ChannelHandler>('game', protocol.codec())
+          .addLast<PacketDispatcher<Player>>('doors', dispatcher)
+      })
+      .bind({ hostname: '127.0.0.1', port: map.portOf(link.id) })
+    servers.push(server)
+  }
+
+  const protocol = game('client').sharded()
+  const traveller = new Traveller()
+  const dispatcher = PacketDispatcher.of().add<Traveller>(traveller)
+  const client = new ReconnectingClient(
+    new Bootstrap()
+      .options({ logger: notes })
+      .handler((channel: Channel): void => {
+        channel.pipeline
+          .addLast<ChannelHandler>('game', protocol.codec())
+          .addLast<PacketDispatcher>('traveller', dispatcher)
+      }),
+    { hostname: '127.0.0.1', port: map.portOf(0) },
+  )
+  clients.push(client)
+
+  await client.start()
+  await traveller.answered.promise
+
+  expect<string[]>(traveller.seen).toEqual(['opened', 'moved', '1 ada: hi'])
+  expect<string[]>(seen.toSorted()).toEqual(['0 closed true', '1 moved ada 7'])
+  expect<string[]>(notes.warnings).toEqual([])
+  expect<number>(first.stats.handoffs).toBe(1)
+})
+
+test('sends a player back for a failed claim and hangs up once nobody has them', async (): Promise<void> => {
+  const [first, second, map] = await shards()
+  const client = game('client').sharded()
+  const arrive = client.encode(Arrive.of({ token: '0.gone' }))
+
+  const landing = EmbeddedChannel.of(
+    game('server').sharded({ link: second, shards: map }).codec(),
+    PacketDispatcher.of(),
+  )
+  landing.writeInbound(arrive)
+  while (landing.isActive) await landing.settle()
+
+  const back = new TextDecoder().decode(
+    landing.readOutbound() ?? new Uint8Array(),
+  )
+  expect<unknown>(JSON.parse(back)).toEqual({
+    type: '_move',
+    host: '',
+    port: map.portOf(0),
+    token: '0.gone',
+  })
+
+  const home = EmbeddedChannel.of(
+    game('server').sharded({ link: first, shards: map }).codec(),
+    PacketDispatcher.of(),
+  )
+  home.writeInbound(arrive)
+  await Bun.sleep(10)
+
+  expect<() => void>((): void => {
+    home.checkException()
+  }).toThrow('Player is lost')
+  expect<boolean>(home.isActive).toBe(false)
+
+  expect<() => void>((): void => {
+    game('server').sharded()
+  }).toThrow('Shards are missing')
+  expect<() => void>((): void => {
+    game('client').sharded().sharded()
+  }).toThrow('Protocol is already sharded')
+})

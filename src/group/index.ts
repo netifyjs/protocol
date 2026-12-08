@@ -121,24 +121,34 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
     const skipped = except?.channel ?? null
     let count = 0
 
-    for (const channel of this.streams) {
-      if (channel === skipped) continue
+    if (this.streams.size > 0) {
+      if (skipped === null) {
+        count += this.streams.broadcast(bytes, null)
+      } else {
+        for (const channel of this.streams) {
+          if (channel === skipped) continue
 
-      channel.send(bytes)
-      count += 1
+          channel.send(bytes)
+          count += 1
+        }
+      }
     }
 
-    for (const channel of this.messages) {
-      if (channel === skipped) continue
+    if (this.messages.size > 0) {
+      for (const channel of this.messages) {
+        if (channel === skipped) continue
 
-      const codec = PacketCodec.on(channel)
-      channel.writeAndFlush(codec === null ? bytes : codec.frame(bytes))
-      count += 1
+        const codec = PacketCodec.on(channel)
+        channel.writeAndFlush(codec === null ? bytes : codec.frame(bytes))
+        count += 1
+      }
     }
 
-    for (const session of this.peers) {
-      if (session === except) continue
-      if (PacketGroup.relay(session, packet, bytes)) count += 1
+    if (this.peers.size > 0) {
+      for (const session of this.peers) {
+        if (session === except) continue
+        if (PacketGroup.relay(session, packet, bytes)) count += 1
+      }
     }
 
     return count

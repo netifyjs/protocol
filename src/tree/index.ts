@@ -19,6 +19,7 @@ import { TextField } from '../field/text/index.ts'
 import { TransformField } from '../field/transform/index.ts'
 import { TupleField } from '../field/tuple/index.ts'
 import { UnionField } from '../field/union/index.ts'
+import { Packet } from '../packet/index.ts'
 import type { SchemaEntry, SchemaType } from '../schema/index.ts'
 import { TreeTag } from './tag/index.ts'
 
@@ -115,6 +116,16 @@ export class TreeShape<P> {
    * @param raw what the wire carried
    */
   private static readonly same = (raw: unknown): unknown => raw
+
+  /**
+   * Deepest nested packet allowed
+   */
+  private static readonly deepest: number = 256
+
+  /**
+   * Active nested packet depth
+   */
+  private static depth = 0
 
   /**
    * Writes a leaf as text
@@ -234,6 +245,11 @@ export class TreeShape<P> {
   private decoder: Decode<P>
 
   /**
+   * Reads a whole packet off an object already known to be plain
+   */
+  private plainDecoder: Decode<P>
+
+  /**
    * Writes a whole packet, compiled once every field is in
    */
   private encoder: Encode
@@ -249,6 +265,7 @@ export class TreeShape<P> {
     this.reads = []
     this.writes = []
     this.decoder = TreeShape.unready
+    this.plainDecoder = TreeShape.unready
     this.encoder = TreeShape.unready
   }
 
@@ -276,7 +293,7 @@ export class TreeShape<P> {
       shape.compile(entry, style, known)
     }
 
-    shape.seal()
+    shape.seal(style)
     return shape
   }
 
@@ -301,6 +318,18 @@ export class TreeShape<P> {
   }
 
   /**
+   * Reads a whole packet off an object already checked to be plain
+   * @param raw a plain object off the wire
+   * @param skip a key the format uses itself, or null
+   */
+  public readPlain(
+    raw: Readonly<Record<string, unknown>>,
+    skip: string | null = null,
+  ): P {
+    return this.plainDecoder(raw, skip)
+  }
+
+  /**
    * Writes a whole packet's fields onto a plain object, refusing values that break a rule
    * @param packet what's being sent
    * @param target where the fields go
@@ -311,8 +340,10 @@ export class TreeShape<P> {
 
   /**
    * Compiles the read and write steps into one function each
+   * @param style how leaves look
    */
-  private seal(): void {
+  private seal(style: TreeStyle): void {
+    const entries = this.type.schema.entries
     const keys = this.names.map((name: string): string => Compiled.key(name))
     const check = (failure: string): string =>
       this.type.schema.rules.length > 0
@@ -329,37 +360,67 @@ export class TreeShape<P> {
         this.optional[index] === true
           ? ''
           : ` else { throw new Failure('Field is missing') }`
+      const field = entries[index]?.field
+      const fast =
+        field === undefined
+          ? null
+          : TreeShape.inlineRead(field, style, `a${at}`)
+      const readLine =
+        fast === null
+          ? `const v${at} = r${at}(a${at})`
+          : `const v${at} = ${fast} ? a${at} : r${at}(a${at})`
 
       return [
         `const a${at} = ${take}`,
         `if (a${at} !== undefined) { found += 1 }${missing}`,
-        `const v${at} = r${at}(a${at})`,
+        readLine,
       ].join('\n')
     })
-    const fields = keys.map(
-      (key: string, index: number): string => `${key}: v${String(index)}`,
-    )
+    const maker = Packet.maker<P>(this.type)
+    const buildPacket =
+      maker === null
+        ? `type.from({ ${keys.map((key: string, index: number): string => `${key}: v${String(index)}`).join(', ')} })`
+        : `new make(${keys.map((_: string, index: number): string => `v${String(index)}`).join(', ')})`
+
+    const bodyLines = [
+      'let found = skip !== null && raw[skip] !== undefined ? 1 : 0',
+      ...steps,
+      "if (Object.keys(raw).length !== found) throw new Failure('Field is unknown')",
+      `const packet = ${buildPacket}`,
+      check('Failure'),
+      'return packet',
+    ]
+    const readParams = [
+      'type',
+      'schema',
+      'Shape',
+      'Failure',
+      ...(maker === null ? [] : ['make']),
+      ...TreeShape.labels('r', this.reads.length),
+    ]
+    const readValues: unknown[] = [
+      this.type,
+      this.type.schema,
+      TreeShape,
+      DecoderError,
+      ...(maker === null ? [] : [maker]),
+      ...this.reads,
+    ]
 
     this.decoder = Compiled.build<Decode<P>>(
-      [
-        'type',
-        'schema',
-        'Shape',
-        'Failure',
-        ...TreeShape.labels('r', this.reads.length),
-      ],
-      [this.type, this.type.schema, TreeShape, DecoderError, ...this.reads],
+      readParams,
+      readValues,
       [
         'return function read(raw, skip) {',
         "if (!Shape.plain(raw)) throw new Failure('Packet is invalid')",
-        'let found = skip !== null && raw[skip] !== undefined ? 1 : 0',
-        ...steps,
-        "if (Object.keys(raw).length !== found) throw new Failure('Field is unknown')",
-        `const packet = type.from({ ${fields.join(', ')} })`,
-        check('Failure'),
-        'return packet',
+        ...bodyLines,
         '}',
       ].join('\n'),
+    )
+    this.plainDecoder = Compiled.build<Decode<P>>(
+      readParams,
+      readValues,
+      ['return function readPlain(raw, skip) {', ...bodyLines, '}'].join('\n'),
     )
 
     this.encoder = Compiled.build<Encode>(
@@ -370,11 +431,72 @@ export class TreeShape<P> {
         check('Failure'),
         ...keys.map((key: string, index: number): string => {
           const at = String(index)
-          return `const x${at} = w${at}(packet[${key}])\nif (x${at} !== undefined) target[${key}] = x${at}`
+          const omitNull = entries[index]?.field instanceof OptionalField
+          const guard = omitNull
+            ? `x${at} !== undefined && x${at} !== null`
+            : `x${at} !== undefined`
+          return `const x${at} = w${at}(packet[${key}])\nif (${guard}) target[${key}] = x${at}`
         }),
         '}',
       ].join('\n'),
     )
+  }
+
+  /**
+   * Inline acceptance test for a plain value that needs no conversion, or null
+   * @param field what it holds
+   * @param style how leaves look
+   * @param value local variable holding the raw value
+   */
+  private static inlineRead(
+    field: FieldType<unknown>,
+    style: TreeStyle,
+    value: string,
+  ): string | null {
+    if (field.rules.length > 0) return null
+    if (field instanceof NumberField && !style.text) {
+      const min = String(field.min)
+      const max = String(field.max)
+      if (!field.whole) {
+        return `typeof ${value} === 'number' && Number.isFinite(${value}) && ${value} >= ${min} && ${value} <= ${max}`
+      }
+
+      if (field.kind === 'uint32') {
+        return `typeof ${value} === 'number' && (${value} >>> 0) === ${value} && ${value} >= ${min} && ${value} <= ${max}`
+      }
+
+      if (field.kind === 'varint' || field.kind === 'varuint') {
+        return `typeof ${value} === 'number' && Number.isInteger(${value}) && ${value} >= ${min} && ${value} <= ${max}`
+      }
+
+      return `typeof ${value} === 'number' && (${value} | 0) === ${value} && ${value} >= ${min} && ${value} <= ${max}`
+    }
+
+    if (field instanceof BooleanField && !style.text) {
+      return `typeof ${value} === 'boolean'`
+    }
+
+    if (field instanceof TextField && field.pattern === null) {
+      const checks = [`typeof ${value} === 'string'`]
+      if (field.min > 0) checks.push(`${value}.length >= ${String(field.min)}`)
+      if (field.max !== null) {
+        checks.push(`${value}.length <= ${String(field.max)}`)
+      }
+
+      return checks.join(' && ')
+    }
+
+    if (field instanceof BytesField && style.bytes) {
+      const checks = [`${value} instanceof Uint8Array`]
+      if (field.min > 0) checks.push(`${value}.length >= ${String(field.min)}`)
+      if (field.max !== null) {
+        checks.push(`${value}.length <= ${String(field.max)}`)
+      }
+
+      return checks.join(' && ')
+    }
+
+    return null
   }
 
   /**
@@ -485,7 +607,18 @@ export class TreeShape<P> {
 
     if (field instanceof NestedField) {
       const shape = TreeShape.of<unknown>(field.type, style, known)
-      return (raw: unknown): unknown => shape.read(raw)
+      return (raw: unknown): unknown => {
+        if (TreeShape.depth >= TreeShape.deepest) {
+          throw new DecoderError('Packet is too deep')
+        }
+
+        TreeShape.depth += 1
+        try {
+          return shape.read(raw)
+        } finally {
+          TreeShape.depth -= 1
+        }
+      }
     }
 
     if (field instanceof CustomField && field.options.parse !== undefined) {
@@ -600,7 +733,7 @@ export class TreeShape<P> {
     if (field instanceof OptionalField) {
       const inner = TreeShape.plainWriter(field.inner, style, known)
       return (value: unknown): unknown =>
-        value === null ? undefined : inner(value)
+        value === null ? (style.text ? undefined : null) : inner(value)
     }
 
     if (field instanceof NestedField) {

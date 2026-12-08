@@ -6,6 +6,7 @@ import {
 } from '@netifyjs/netify'
 
 import { PacketCodec } from '../../codec/index.ts'
+import type { Handoff } from '../../handoff/terms/index.ts'
 import type { Handshake } from '../../handshake/terms/index.ts'
 
 /**
@@ -63,6 +64,16 @@ export class Session<U = unknown> {
   public readonly handshake: Handshake | null
 
   /**
+   * How players move between shards, or null
+   */
+  public readonly handoff: Handoff | null
+
+  /**
+   * When each rate limit on this session frees up again, in ms
+   */
+  public readonly meters: number[]
+
+  /**
    * Version both ends agreed on, or null
    */
   private agreed: number | null
@@ -76,6 +87,21 @@ export class Session<U = unknown> {
    * Whether the handshake turned this session away
    */
   private turned: boolean
+
+  /**
+   * Whether the player is heading to another shard
+   */
+  private leaving: boolean
+
+  /**
+   * Whether a handoff arrival claim is in flight
+   */
+  private claiming: boolean
+
+  /**
+   * Whether a peer session has ended
+   */
+  private gone: boolean
 
   /**
    * Sends for UDP sessions, or null for channels
@@ -94,6 +120,7 @@ export class Session<U = unknown> {
    * @param address the plain UDP sender, or null
    * @param link what sends for UDP sessions, or null
    * @param handshake terms to agree on first, or null
+   * @param handoff how players move between shards, or null
    */
   private constructor(
     channel: Channel,
@@ -101,16 +128,22 @@ export class Session<U = unknown> {
     address: PacketAddress | null,
     link: SessionLink | null,
     handshake: Handshake | null,
+    handoff: Handoff | null,
   ) {
     this.channel = channel
     this.peer = peer
     this.address = address
     this.link = link
     this.handshake = handshake
+    this.handoff = handoff
+    this.meters = []
     this.user = null
     this.agreed = null
     this.extras = new Set<string>()
     this.turned = false
+    this.leaving = false
+    this.claiming = false
+    this.gone = false
     this.ending = peer === null ? null : Promise.withResolvers<undefined>()
     this.closed =
       this.ending?.promise ??
@@ -125,8 +158,15 @@ export class Session<U = unknown> {
     const known = channel.attributes.get<Session>(Session.key)
     if (known !== null) return known as Session<U>
 
-    const handshake = PacketCodec.on(channel)?.handshake ?? null
-    const session = new Session<U>(channel, null, null, null, handshake)
+    const codec = PacketCodec.on(channel)
+    const session = new Session<U>(
+      channel,
+      null,
+      null,
+      null,
+      codec?.handshake ?? null,
+      codec?.handoff ?? null,
+    )
     channel.attributes.set<Session>(Session.key, session)
     return session
   }
@@ -137,14 +177,16 @@ export class Session<U = unknown> {
    * @param peer the peer
    * @param link what sends its packets
    * @param handshake terms to agree on first, or null
+   * @param handoff how players move between shards, or null
    */
   public static peer<U>(
     channel: Channel,
     peer: ReliablePeer,
     link: SessionLink,
     handshake: Handshake | null,
+    handoff: Handoff | null = null,
   ): Session<U> {
-    return new Session<U>(channel, peer, null, link, handshake)
+    return new Session<U>(channel, peer, null, link, handshake, handoff)
   }
 
   /**
@@ -169,7 +211,7 @@ export class Session<U = unknown> {
       port: address.port,
     }
 
-    return new Session<U>(channel, null, copy, link, null)
+    return new Session<U>(channel, null, copy, link, null, null)
   }
 
   /**
@@ -211,6 +253,41 @@ export class Session<U = unknown> {
   }
 
   /**
+   * Whether the player is heading to another shard
+   */
+  public get moving(): boolean {
+    return this.leaving
+  }
+
+  /**
+   * Whether a handoff arrival claim is in flight
+   */
+  public get arriving(): boolean {
+    return this.claiming
+  }
+
+  /**
+   * Whether this session's underlying connection or peer is still live
+   */
+  public get active(): boolean {
+    return this.peer !== null ? !this.gone : this.channel.isActive
+  }
+
+  /**
+   * Marks a handoff arrival claim as running
+   */
+  public beginArrival(): void {
+    this.claiming = true
+  }
+
+  /**
+   * Clears the in-flight handoff arrival flag
+   */
+  public finishArrival(): void {
+    this.claiming = false
+  }
+
+  /**
    * Marks the handshake as failed
    */
   public refuse(): void {
@@ -227,6 +304,29 @@ export class Session<U = unknown> {
   }
 
   /**
+   * Marks the player as heading to another shard
+   */
+  public leave(): void {
+    this.leaving = true
+  }
+
+  /**
+   * Sends the logged in player to another shard with their state
+   * @param shard where they go
+   */
+  public move(shard: number): Promise<void> {
+    const handoff = this.handoff
+    if (handoff === null) throw new Error('Protocol is not sharded')
+    if (this.user === null) throw new Error('Session has no user')
+
+    const move = handoff.depart(shard, this.user)
+
+    this.leave()
+    this.send(move)
+    return this.close()
+  }
+
+  /**
    * Hangs up once what's queued has gone out
    */
   public close(): Promise<void> {
@@ -240,6 +340,7 @@ export class Session<U = unknown> {
    * Marks a peer's session as gone
    */
   public end(): void {
+    this.gone = true
     this.ending?.resolve(undefined)
   }
 }

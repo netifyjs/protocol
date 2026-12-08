@@ -10,7 +10,9 @@ export { PacketCodec } from './codec/index.ts'
 export { DatagramCodec } from './datagram/index.ts'
 export {
   Arrival,
+  Blocked,
   Closed,
+  Moved,
   Opened,
   PacketDispatcher,
   Routes,
@@ -73,6 +75,27 @@ export type {
   Wired,
 } from './field/index.ts'
 export { PacketGroup } from './group/index.ts'
+export {
+  GuardChain,
+  Guards,
+  MemoryLimitStore,
+  RateLimit,
+  guard,
+  limit,
+} from './guard/index.ts'
+export type {
+  Guard,
+  GuardCheck,
+  GuardDecorator,
+  GuardPlan,
+  Handler,
+  LimitOptions,
+  LimitStore,
+  LimitWindow,
+  Verdict,
+} from './guard/index.ts'
+export { Arrive, Handoff, Landing, Move } from './handoff/index.ts'
+export type { HandoffOptions } from './handoff/index.ts'
 export { Handshake, Hello, Refused, Welcome } from './handshake/index.ts'
 export type { HandshakeOptions } from './handshake/index.ts'
 export { ReliableCodec } from './reliable/index.ts'

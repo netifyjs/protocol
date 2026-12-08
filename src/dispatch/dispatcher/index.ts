@@ -1,25 +1,31 @@
 import {
   DatagramChannel,
   InboundHandlerAdapter,
+  ReconnectingClient,
   WebSocketChannel,
   WebSocketHandshakeComplete,
   type Channel,
+  type ConnectOptions,
   type HandlerContext,
-  type Outcome,
 } from '@netifyjs/netify'
 
 import { PacketCodec } from '../../codec/index.ts'
+import { GuardChain, type Handler } from '../../guard/chain/index.ts'
+import { Guards, type Guard, type GuardPlan } from '../../guard/table/index.ts'
+import type { Landing } from '../../handoff/landing/index.ts'
+import { Arrive, Move } from '../../handoff/packets/index.ts'
+import { Handoff } from '../../handoff/terms/index.ts'
 import { Hello, Refused, Welcome } from '../../handshake/packets/index.ts'
 import type { Handshake } from '../../handshake/terms/index.ts'
 import { Arrival } from '../arrival/index.ts'
-import { Closed, Opened } from '../event/index.ts'
+import { Blocked, Closed, Moved, Opened } from '../event/index.ts'
 import { Routes, type Keyed, type Route } from '../route/index.ts'
 import { Session } from '../session/index.ts'
 
 /**
- * A handler method tied to its instance
+ * A handler method tied to its instance, with its guards in front
  */
-type Bound = (session: Session, packet: unknown) => Outcome
+type Bound = Handler
 
 /**
  * Hands each packet to the method decorated for it
@@ -42,6 +48,11 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   private readonly events: Map<unknown, Bound[]>
 
   /**
+   * Whether any keyed routes have been registered
+   */
+  private hasKeyed: boolean
+
+  /**
    * Class of the last packet read, or null
    */
   private lastType: unknown
@@ -62,11 +73,17 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   private lastSession: Session<U> | null
 
   /**
+   * How many rate limits have been registered under each handler label
+   */
+  private readonly labels: Map<string, number>
+
+  /**
    * Starts with no handlers
    */
   private constructor() {
     super()
 
+    this.hasKeyed = false
     this.lastType = null
     this.lastKeys = null
     this.lastTyped = null
@@ -75,6 +92,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     this.events = new Map<unknown, Bound[]>()
     this.typed = new Map<unknown, Bound>()
     this.keyed = new Map<unknown, Map<string | number, Bound>>()
+    this.labels = new Map<string, number>()
   }
 
   /**
@@ -101,7 +119,13 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
           name,
         )?.value
         const route = Routes.shared.find(method)
-        if (route === null) continue
+        if (route === null) {
+          if (Guards.shared.plans(method).length > 0) {
+            throw new Error('Guard needs a route')
+          }
+
+          continue
+        }
 
         seen.add(name)
         this.register(handler, name, route)
@@ -124,7 +148,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
       return
     }
 
-    if (message instanceof Arrival) {
+    if (message.constructor === Arrival) {
       this.arrive(context, message)
       return
     }
@@ -135,21 +159,28 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
       return
     }
 
+    if (session.arriving) {
+      PacketDispatcher.hangUp(
+        context,
+        session,
+        new Error('Arrival is in progress'),
+      )
+      return
+    }
+
     const bound = this.find(message)
     if (bound === null) {
+      if (this.reserved(context, session, message)) return
       if (this.events.has(message.constructor)) {
         throw new Error('Packet is routed with when')
       }
 
-      if (!this.repeated(context, session, message)) {
-        context.fireChannelRead(message)
-      }
-
+      context.fireChannelRead(message)
       return
     }
 
     const outcome = bound(session, message)
-    if (outcome instanceof Promise) PacketDispatcher.hold(context, outcome)
+    if (outcome !== undefined) this.settle(context, session, outcome)
   }
 
   /**
@@ -160,7 +191,9 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     if (!PacketDispatcher.shared(context.channel)) {
       const session = this.session(context.channel)
       if (session.waiting) PacketDispatcher.begin(session, false)
-      else this.emit(context, session, Opened.now())
+      else if (!PacketDispatcher.upgrading(context.channel)) {
+        this.open(context, session)
+      }
     }
 
     context.fireChannelActive()
@@ -191,8 +224,11 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     event: unknown,
   ): void {
     const session = this.session(context.channel)
-    if (event instanceof WebSocketHandshakeComplete && session.waiting) {
-      PacketDispatcher.begin(session, true)
+    if (event instanceof WebSocketHandshakeComplete) {
+      if (session.waiting) PacketDispatcher.begin(session, true)
+      else if (PacketDispatcher.upgrading(context.channel)) {
+        this.open(context, session)
+      }
     }
 
     this.emit(context, session, event)
@@ -224,22 +260,29 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
       return
     }
 
-    if (this.events.has(message.constructor)) {
-      this.emit(context, session, message)
+    if (session.arriving && !(message instanceof Closed)) {
+      PacketDispatcher.hangUp(
+        context,
+        session,
+        new Error('Arrival is in progress'),
+      )
       return
     }
 
     const bound = this.find(message)
     if (bound === null) {
-      if (!this.repeated(context, session, message)) {
-        context.fireChannelRead(arrival)
+      if (this.reserved(context, session, message)) return
+      if (this.events.has(message.constructor)) {
+        this.emit(context, session, message)
+        return
       }
 
+      context.fireChannelRead(arrival)
       return
     }
 
     const outcome = bound(session, message)
-    if (outcome instanceof Promise) PacketDispatcher.hold(context, outcome)
+    if (outcome !== undefined) this.settle(context, session, outcome)
   }
 
   /**
@@ -293,7 +336,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
       }
 
       session.agree(message.version, message.features)
-      this.emit(context, session, Opened.now())
+      this.open(context, session)
       return
     }
 
@@ -345,16 +388,56 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   }
 
   /**
-   * Hangs up on a handshake packet sent after the handshake, true if it was one
+   * Fires Opened, or hands in a move token and fires Moved
+   * @param context the connection
+   * @param session the connection that just came up
+   */
+  private open(context: HandlerContext, session: Session): void {
+    const token = PacketDispatcher.pending(session)
+    if (token === null) {
+      this.emit(context, session, Opened.now())
+      return
+    }
+
+    session.send(Arrive.of({ token }))
+    this.emit(context, session, Moved.now())
+  }
+
+  /**
+   * The move token a client brought to this connection, or null
+   * @param session a new connection
+   */
+  private static pending(session: Session): string | null {
+    if (session.handoff?.role !== 'client') return null
+
+    const attributes = ReconnectingClient.of(session.channel)?.attributes
+    const token = attributes?.get<string>(Handoff.token) ?? null
+    if (token !== null) attributes?.delete<string>(Handoff.token)
+
+    return token
+  }
+
+  /**
+   * Handles a packet the protocol keeps for itself, true if it was one
    * @param context the connection
    * @param session who sent it
    * @param message a packet nothing handles
    */
-  private repeated(
+  private reserved(
     context: HandlerContext,
     session: Session,
     message: object,
   ): boolean {
+    if (message instanceof Move) {
+      this.follow(context, session, message)
+      return true
+    }
+
+    if (message instanceof Arrive) {
+      this.land(context, session as Session<U>, message)
+      return true
+    }
+
     if (session.handshake === null) return false
     if (
       !(message instanceof Hello) &&
@@ -369,6 +452,129 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   }
 
   /**
+   * Follows the server to another shard, carrying the token along
+   * @param context the connection
+   * @param session the connection being left
+   * @param move where to go
+   */
+  private follow(context: HandlerContext, session: Session, move: Move): void {
+    session.leave()
+
+    const listened = this.events.has(Move)
+    if (listened) this.emit(context, session, move)
+
+    const client = ReconnectingClient.of(session.channel)
+    if (client === null) {
+      if (!listened) {
+        PacketDispatcher.hangUp(
+          context,
+          session,
+          new Error('Move needs a reconnecting client'),
+        )
+      }
+
+      return
+    }
+
+    const hostname = PacketDispatcher.hostname(move, client.target)
+    if (hostname === null) {
+      PacketDispatcher.hangUp(context, session, new Error('Move needs a host'))
+      return
+    }
+
+    client.attributes.set<string>(Handoff.token, move.token)
+    client.redirect({ hostname, port: move.port })
+  }
+
+  /**
+   * The host a move sends the client to, or null
+   * @param move where to go
+   * @param target where the client is connected now
+   */
+  private static hostname(move: Move, target: ConnectOptions): string | null {
+    if (move.host !== '') return move.host
+
+    return 'hostname' in target ? target.hostname : null
+  }
+
+  /**
+   * Picks up a player who handed in a move token
+   * @param context the connection
+   * @param session the player's new connection
+   * @param packet their token
+   */
+  private land(
+    context: HandlerContext,
+    session: Session<U>,
+    packet: Arrive,
+  ): void {
+    const handoff = session.handoff
+    if (handoff === null || session.user !== null || session.arriving) {
+      PacketDispatcher.hangUp(
+        context,
+        session,
+        new Error('Arrival is unexpected'),
+      )
+      return
+    }
+
+    session.beginArrival()
+    this.hold(context, this.landed(context, session, handoff, packet.token))
+  }
+
+  /**
+   * Settles a player's arrival
+   * @param context the connection
+   * @param session the player's new connection
+   * @param handoff how players move between shards
+   * @param token from their old shard
+   */
+  private async landed(
+    context: HandlerContext,
+    session: Session<U>,
+    handoff: Handoff,
+    token: string,
+  ): Promise<void> {
+    let landing: Landing
+    try {
+      landing = await handoff.land(token)
+    } catch (cause) {
+      session.finishArrival()
+      if (!session.active) return
+
+      PacketDispatcher.hangUp(
+        context,
+        session,
+        new Error('Arrival failed', { cause }),
+      )
+      return
+    }
+
+    session.finishArrival()
+    if (!session.active || session.user !== null) return
+
+    if (landing.arrived) {
+      session.user = landing.state as U
+      this.emit(context, session, Moved.now())
+      return
+    }
+
+    if (landing.move === null) {
+      PacketDispatcher.hangUp(context, session, new Error('Player is lost'))
+      return
+    }
+
+    session.leave()
+    session.send(landing.move)
+    void session.close()
+    if (landing.cause !== null) {
+      context.fireExceptionCaught(
+        new Error('Claim failed', { cause: landing.cause }),
+      )
+    }
+  }
+
+  /**
    * Hangs up on a session that broke the handshake
    * @param context the connection
    * @param session who broke it
@@ -380,6 +586,20 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     error: Error,
   ): void {
     session.refuse()
+    PacketDispatcher.hangUp(context, session, error)
+  }
+
+  /**
+   * Hangs up and reports what went wrong
+   * @param context the connection
+   * @param session who to hang up on
+   * @param error what went wrong
+   */
+  private static hangUp(
+    context: HandlerContext,
+    session: Session,
+    error: Error,
+  ): void {
     void session.close()
     context.fireExceptionCaught(error)
   }
@@ -390,6 +610,15 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
    */
   private find(message: object): Bound | null {
     const type: unknown = message.constructor
+    if (!this.hasKeyed) {
+      if (type !== this.lastType) {
+        this.lastType = type
+        this.lastTyped = this.typed.get(type) ?? null
+      }
+
+      return this.lastTyped
+    }
+
     if (type !== this.lastType) {
       this.lastType = type
       this.lastKeys = this.keyed.get(type) ?? null
@@ -400,18 +629,43 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   }
 
   /**
+   * Deals with what a handler gave back
+   * @param context the connection
+   * @param session who sent the packet
+   * @param outcome what the handler or its guards gave back
+   */
+  private settle(
+    context: HandlerContext,
+    session: Session,
+    outcome: unknown,
+  ): void {
+    if (outcome instanceof Blocked) this.emit(context, session, outcome)
+    else if (outcome instanceof Promise) {
+      this.hold(context, outcome as Promise<unknown>, session)
+    }
+  }
+
+  /**
    * Holds later reads back while an async handler runs
    * @param context the connection
    * @param outcome what the handler is still doing
+   * @param session who sent the packet, or null
    */
-  private static hold(context: HandlerContext, outcome: Promise<void>): void {
+  private hold(
+    context: HandlerContext,
+    outcome: Promise<unknown>,
+    session: Session | null = null,
+  ): void {
     const channel = context.channel
     const paused = channel.isActive && !PacketDispatcher.shared(channel)
 
     if (paused) channel.pauseReads()
     outcome.then(
-      (): void => {
+      (value: unknown): void => {
         if (paused) channel.resumeReads()
+        if (session !== null && value instanceof Blocked) {
+          this.emit(context, session, value)
+        }
       },
       (error: unknown): void => {
         if (paused) channel.resumeReads()
@@ -444,7 +698,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     }
 
     const rest = PacketDispatcher.run(listeners, 0, session, event)
-    if (rest !== null) PacketDispatcher.hold(context, rest)
+    if (rest !== null) this.hold(context, rest)
   }
 
   /**
@@ -495,11 +749,30 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
    */
   private register(handler: object, name: string, route: Route): void {
     const method: unknown = Reflect.get(handler, name)
-    const bound: Bound =
+    const call: Bound =
       typeof method === 'function'
         ? (method as Route['method']).bind(handler)
         : route.method.bind(handler)
+
+    const plans = Guards.shared.plans(route.method)
+    if (route.event && plans.length > 0) {
+      throw new Error('Event cannot be guarded')
+    }
+
+    const base = `${handler.constructor.name}.${name}`
+    const bound = GuardChain.wrap(
+      call,
+      plans.map((plan: GuardPlan): Guard => {
+        if (plan.length === 0) return plan(base)
+
+        const seen = this.labels.get(base) ?? 0
+        this.labels.set(base, seen + 1)
+        return plan(seen === 0 ? base : `${base}#${String(seen)}`)
+      }),
+    )
     this.lastType = null
+    this.lastKeys = null
+    this.lastTyped = null
 
     if (route.event) {
       const listeners = this.events.get(route.type) ?? []
@@ -521,5 +794,6 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     if (keys.has(route.key)) throw new Error('Packet is already handled')
     keys.set(route.key, bound)
     this.keyed.set(route.type, keys)
+    this.hasKeyed = true
   }
 }

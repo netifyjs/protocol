@@ -72,7 +72,7 @@ export abstract class TextProtocol extends Protocol {
   /**
    * Bun's native UTF-8 writer, called on plain byte arrays
    */
-  private static readonly utf8Write: Utf8Write = (
+  protected static readonly utf8Write: Utf8Write = (
     Buffer.prototype as Utf8Source
   ).utf8Write
 
@@ -84,7 +84,12 @@ export abstract class TextProtocol extends Protocol {
   /**
    * Byte that ends each packet
    */
-  private readonly delimiter: number
+  protected readonly delimiter: number
+
+  /**
+   * Single character string matching the delimiter
+   */
+  private readonly tail: string
 
   /**
    * Text measure made, kept for the write that follows
@@ -111,6 +116,7 @@ export abstract class TextProtocol extends Protocol {
 
     this.maxFrameLength = maxFrameLength
     this.delimiter = (framing.delimiter ?? delimiter) === 'line' ? 0x0a : 0x00
+    this.tail = this.delimiter === 0x0a ? '\n' : '\0'
     this.measured = null
     this.measuredFor = null
   }
@@ -137,9 +143,7 @@ export abstract class TextProtocol extends Protocol {
     const text = this.formatted(packet)
     if (text === null) return null
 
-    const bytes = TextProtocol.encoder.encode(
-      text + String.fromCharCode(this.delimiter),
-    )
+    const bytes = TextProtocol.encoder.encode(text + this.tail)
     if (bytes.length - 1 > this.maxFrameLength) {
       throw new EncoderError('Packet is too large')
     }
@@ -250,12 +254,39 @@ export abstract class TextProtocol extends Protocol {
    */
   public take(input: ByteBuf, end: number): object | null {
     const size = end - input.readerIndex
-    const text = input.readString(size)
+    if (size === 0) {
+      input.skipBytes(1)
+      return null
+    }
 
+    const start = input.arrayOffset + input.readerIndex
+    const fast = this.parseBytes(input.array, start, start + size)
+    if (fast !== null) {
+      input.skipBytes(size + 1)
+      return fast
+    }
+
+    const text = input.readString(size)
     input.skipBytes(1)
-    if (size === 0 || (size === 1 && text === '\r')) return null
+    if (size === 1 && text === '\r') return null
 
     return this.message(text)
+  }
+
+  /**
+   * Fast-path byte parser for one packet without its delimiter, or null
+   * @param bytes backing array
+   * @param start first byte of the packet
+   * @param end index just past the packet
+   */
+  protected parseBytes(
+    bytes: Uint8Array,
+    start: number,
+    end: number,
+  ): object | null {
+    if (bytes.length === 0 || start >= end) return null
+
+    return null
   }
 
   /**
