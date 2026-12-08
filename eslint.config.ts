@@ -87,6 +87,13 @@ export default defineConfig(
        * Generics stay explicit even when they match the default
        */
       '@typescript-eslint/no-unnecessary-type-arguments': 'off',
+      /**
+       * Static builders like Field and Packet
+       */
+      '@typescript-eslint/no-extraneous-class': [
+        'error',
+        { allowStaticOnly: true },
+      ],
     },
   },
   prettier,

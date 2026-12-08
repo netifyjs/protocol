@@ -1,10 +1,17 @@
 import {
+  DatagramChannel,
   InboundHandlerAdapter,
+  WebSocketChannel,
+  WebSocketHandshakeComplete,
   type Channel,
   type HandlerContext,
   type Outcome,
 } from '@netifyjs/netify'
 
+import { PacketCodec } from '../../codec/index.ts'
+import { Hello, Refused, Welcome } from '../../handshake/packets/index.ts'
+import type { Handshake } from '../../handshake/terms/index.ts'
+import { Arrival } from '../arrival/index.ts'
 import { Closed, Opened } from '../event/index.ts'
 import { Routes, type Keyed, type Route } from '../route/index.ts'
 import { Session } from '../session/index.ts'
@@ -117,29 +124,44 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
       return
     }
 
-    const type: unknown = message.constructor
-    if (type !== this.lastType) {
-      this.lastType = type
-      this.lastKeys = this.keyed.get(type) ?? null
-      this.lastTyped = this.typed.get(type) ?? null
-    }
-
-    const bound = this.lastKeys?.get((message as Keyed).route) ?? this.lastTyped
-    if (bound === null) {
-      context.fireChannelRead(message)
+    if (message instanceof Arrival) {
+      this.arrive(context, message)
       return
     }
 
-    const outcome = bound(this.session(context.channel), message)
+    const session = this.session(context.channel)
+    if (session.waiting) {
+      this.greet(context, session, message)
+      return
+    }
+
+    const bound = this.find(message)
+    if (bound === null) {
+      if (this.events.has(message.constructor)) {
+        throw new Error('Packet is routed with when')
+      }
+
+      if (!this.repeated(context, session, message)) {
+        context.fireChannelRead(message)
+      }
+
+      return
+    }
+
+    const outcome = bound(session, message)
     if (outcome instanceof Promise) PacketDispatcher.hold(context, outcome)
   }
 
   /**
-   * Tells listeners a connection came up, once across shards
+   * Tells listeners a connection came up
    * @param context the connection
    */
   public override channelActive(context: HandlerContext): void {
-    if (!this.session(context.channel).moved) this.emit(context, Opened.now())
+    if (!PacketDispatcher.shared(context.channel)) {
+      const session = this.session(context.channel)
+      if (session.waiting) PacketDispatcher.begin(session, false)
+      else this.emit(context, session, Opened.now())
+    }
 
     context.fireChannelActive()
   }
@@ -149,7 +171,11 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
    * @param context the connection
    */
   public override channelInactive(context: HandlerContext): void {
-    this.emit(context, Closed.now())
+    if (!PacketDispatcher.shared(context.channel)) {
+      const session = this.session(context.channel)
+      if (!session.waiting) this.emit(context, session, Closed.now())
+    }
+
     if (this.lastSession?.channel === context.channel) this.lastSession = null
 
     context.fireChannelInactive()
@@ -164,8 +190,213 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     context: HandlerContext,
     event: unknown,
   ): void {
-    this.emit(context, event)
+    const session = this.session(context.channel)
+    if (event instanceof WebSocketHandshakeComplete && session.waiting) {
+      PacketDispatcher.begin(session, true)
+    }
+
+    this.emit(context, session, event)
     context.fireUserEventTriggered(event)
+  }
+
+  /**
+   * Whether every UDP peer shares the channel, with sessions coming from its codec
+   * @param channel any channel
+   */
+  private static shared(channel: Channel): boolean {
+    return channel instanceof DatagramChannel
+  }
+
+  /**
+   * Routes a packet or event from a UDP session
+   * @param context the datagram channel
+   * @param arrival the message and who sent it
+   */
+  private arrive(context: HandlerContext, arrival: Arrival): void {
+    const session = arrival.session
+    const message = arrival.message
+    if (session.waiting) {
+      if (message instanceof Opened) PacketDispatcher.begin(session, false)
+      else if (!(message instanceof Closed)) {
+        this.greet(context, session, message)
+      }
+
+      return
+    }
+
+    if (this.events.has(message.constructor)) {
+      this.emit(context, session, message)
+      return
+    }
+
+    const bound = this.find(message)
+    if (bound === null) {
+      if (!this.repeated(context, session, message)) {
+        context.fireChannelRead(arrival)
+      }
+
+      return
+    }
+
+    const outcome = bound(session, message)
+    if (outcome instanceof Promise) PacketDispatcher.hold(context, outcome)
+  }
+
+  /**
+   * Opens the handshake, a client saying hello
+   * @param session the new connection
+   * @param upgraded whether a WebSocket upgrade just finished
+   */
+  private static begin(session: Session, upgraded: boolean): void {
+    const handshake = session.handshake
+    if (handshake?.role !== 'client') return
+    if (!upgraded && PacketDispatcher.upgrading(session.channel)) return
+
+    session.send(handshake.hello())
+  }
+
+  /**
+   * Whether a WebSocket upgrade still has to finish before anything is sent
+   * @param channel the connection
+   */
+  private static upgrading(channel: Channel): boolean {
+    return (
+      !(channel instanceof WebSocketChannel) &&
+      PacketCodec.on(channel)?.framed() === true
+    )
+  }
+
+  /**
+   * Settles the handshake with a packet that came in before it finished
+   * @param context the connection
+   * @param session who sent it
+   * @param message what they sent
+   */
+  private greet(
+    context: HandlerContext,
+    session: Session,
+    message: object,
+  ): void {
+    const handshake = session.handshake
+    if (handshake === null || session.refused) return
+
+    if (handshake.role === 'server') {
+      this.welcome(context, session, handshake, message)
+      return
+    }
+
+    if (message instanceof Welcome) {
+      const reason = handshake.mismatch(message)
+      if (reason !== null) {
+        PacketDispatcher.drop(context, session, new Error(reason))
+        return
+      }
+
+      session.agree(message.version, message.features)
+      this.emit(context, session, Opened.now())
+      return
+    }
+
+    if (message instanceof Refused) {
+      session.refuse()
+      void session.close()
+
+      if (this.events.has(Refused)) this.emit(context, session, message)
+      else {
+        context.fireExceptionCaught(
+          new Error('Version is refused', { cause: message }),
+        )
+      }
+
+      return
+    }
+
+    PacketDispatcher.drop(context, session, new Error('Welcome is missing'))
+  }
+
+  /**
+   * Answers a client's hello with a welcome or a refusal
+   * @param context the connection
+   * @param session the client
+   * @param handshake what the server speaks
+   * @param message the client's first packet
+   */
+  private welcome(
+    context: HandlerContext,
+    session: Session,
+    handshake: Handshake,
+    message: object,
+  ): void {
+    const answer =
+      message instanceof Hello
+        ? handshake.answer(message)
+        : handshake.refused('Hello is missing')
+
+    if (answer instanceof Refused) {
+      session.refuse()
+      session.send(answer)
+      void session.close()
+      return
+    }
+
+    session.agree(answer.version, answer.features)
+    session.send(answer)
+    this.emit(context, session, Opened.now())
+  }
+
+  /**
+   * Hangs up on a handshake packet sent after the handshake, true if it was one
+   * @param context the connection
+   * @param session who sent it
+   * @param message a packet nothing handles
+   */
+  private repeated(
+    context: HandlerContext,
+    session: Session,
+    message: object,
+  ): boolean {
+    if (session.handshake === null) return false
+    if (
+      !(message instanceof Hello) &&
+      !(message instanceof Welcome) &&
+      !(message instanceof Refused)
+    ) {
+      return false
+    }
+
+    PacketDispatcher.drop(context, session, new Error('Handshake is repeated'))
+    return true
+  }
+
+  /**
+   * Hangs up on a session that broke the handshake
+   * @param context the connection
+   * @param session who broke it
+   * @param error what went wrong
+   */
+  private static drop(
+    context: HandlerContext,
+    session: Session,
+    error: Error,
+  ): void {
+    session.refuse()
+    void session.close()
+    context.fireExceptionCaught(error)
+  }
+
+  /**
+   * The method for a packet, or null
+   * @param message a packet
+   */
+  private find(message: object): Bound | null {
+    const type: unknown = message.constructor
+    if (type !== this.lastType) {
+      this.lastType = type
+      this.lastKeys = this.keyed.get(type) ?? null
+      this.lastTyped = this.typed.get(type) ?? null
+    }
+
+    return this.lastKeys?.get((message as Keyed).route) ?? this.lastTyped
   }
 
   /**
@@ -175,7 +406,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
    */
   private static hold(context: HandlerContext, outcome: Promise<void>): void {
     const channel = context.channel
-    const paused = channel.isActive
+    const paused = channel.isActive && !PacketDispatcher.shared(channel)
 
     if (paused) channel.pauseReads()
     outcome.then(
@@ -192,15 +423,26 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   /**
    * Runs every listener of an event in the order they were added
    * @param context the connection
+   * @param session whose event it is
    * @param event what happened
    */
-  private emit(context: HandlerContext, event: unknown): void {
+  private emit(
+    context: HandlerContext,
+    session: Session,
+    event: unknown,
+  ): void {
     if (typeof event !== 'object' || event === null) return
 
-    const listeners = this.events.get(event.constructor)
-    if (listeners === undefined) return
+    const type: unknown = event.constructor
+    const listeners = this.events.get(type)
+    if (listeners === undefined) {
+      if (this.typed.has(type) || this.keyed.has(type)) {
+        throw new Error('Event is routed with on')
+      }
 
-    const session = this.session(context.channel)
+      return
+    }
+
     const rest = PacketDispatcher.run(listeners, 0, session, event)
     if (rest !== null) PacketDispatcher.hold(context, rest)
   }

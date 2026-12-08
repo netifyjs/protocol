@@ -1,3 +1,4 @@
+import { Closed, Opened } from '../event/index.ts'
 import type { Session } from '../session/index.ts'
 
 /**
@@ -103,6 +104,9 @@ export class Routes {
     key: string | number | null,
     event = false,
   ): RouteDecorator<P> {
+    const reason = Routes.refusal(type, event)
+    if (reason !== null) throw new Error(reason)
+
     return <T extends object, S extends Session>(
       method: (this: T, session: S, packet: P) => void | Promise<void>,
     ): void => {
@@ -113,6 +117,19 @@ export class Routes {
         method: method as RouteMethod,
       })
     }
+  }
+
+  /**
+   * Why a method can't take this class, or null
+   * @param type class the method takes
+   * @param event whether it listens for an event
+   */
+  private static refusal(type: unknown, event: boolean): string | null {
+    if (!event && (type === Opened || type === Closed)) {
+      return 'Event is routed with on'
+    }
+
+    return null
   }
 }
 

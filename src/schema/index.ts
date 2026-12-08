@@ -1,0 +1,176 @@
+import type { FieldType } from '../field/base/index.ts'
+import { FallbackField } from '../field/fallback/index.ts'
+import { Rules, type Rule } from '../field/rule/index.ts'
+
+/**
+ * A packet's fields by name, in the order they go on the wire
+ */
+export type Fields = Readonly<Record<string, FieldType<unknown>>>
+
+/**
+ * What a packet holds for some fields
+ */
+export type Values<F extends Fields> = {
+  readonly [K in keyof F]: F[K] extends FieldType<infer T> ? T : never
+}
+
+/**
+ * Names of the fields that fall back on a default
+ */
+type Defaulted<F extends Fields> = {
+  [K in keyof F]: F[K] extends FallbackField<unknown> ? K : never
+}[keyof F]
+
+/**
+ * What building a packet takes, with defaulted fields left optional
+ */
+export type Input<F extends Fields> = {
+  readonly [
+    K in keyof F as K extends Defaulted<F> ? never : K
+  ]: F[K] extends FieldType<infer T> ? T : never
+} & {
+  readonly [K in Defaulted<F>]?: F[K] extends FieldType<infer T> ? T : never
+}
+
+/**
+ * One named field of a schema
+ */
+export type SchemaEntry = {
+  /**
+   * The property it lives under
+   */
+  readonly name: string
+
+  /**
+   * What it holds
+   */
+  readonly field: FieldType<unknown>
+}
+
+/**
+ * A packet class that carries its schema
+ */
+export type SchemaType<P> = {
+  /**
+   * Shape of its instances
+   */
+  readonly prototype: P
+
+  /**
+   * Its fields in wire order
+   */
+  readonly schema: Schema
+
+  /**
+   * Builds one from values that already passed the schema
+   * @param values each field's value by name
+   */
+  from(values: Readonly<Record<string, unknown>>): NoInfer<P>
+}
+
+/**
+ * The fields of one packet, in the order they go on the wire
+ * @class
+ */
+export class Schema {
+  /**
+   * Names a field can't have, since they'd reach into the prototype
+   */
+  private static readonly reserved: ReadonlySet<string> = new Set<string>([
+    '__proto__',
+    'constructor',
+    'prototype',
+  ])
+
+  /**
+   * Every field in wire order
+   */
+  public readonly entries: readonly SchemaEntry[]
+
+  /**
+   * Whether any field has rules past what its encoding ensures
+   */
+  public readonly ruled: boolean
+
+  /**
+   * Rules across fields, run once every field fits
+   */
+  public readonly rules: readonly Rule<never>[]
+
+  /**
+   * @param entries every field in wire order
+   */
+  private constructor(
+    entries: readonly SchemaEntry[],
+    rules: readonly Rule<never>[],
+  ) {
+    this.entries = entries
+    this.rules = rules
+    this.ruled =
+      rules.length > 0 ||
+      entries.some((entry: SchemaEntry): boolean => entry.field.ruled)
+  }
+
+  /**
+   * A schema for some fields
+   * @param fields each field by name, in wire order
+   * @param rules rules across fields
+   */
+  public static of(fields: Fields, rules: readonly Rule<never>[] = []): Schema {
+    const entries = Object.entries(fields).map(
+      ([name, field]: [string, FieldType<unknown>]): SchemaEntry => ({
+        name,
+        field,
+      }),
+    )
+
+    for (const entry of entries) {
+      if (Schema.reserved.has(entry.name)) {
+        throw new Error('Field name is reserved')
+      }
+    }
+
+    return new Schema(entries, rules)
+  }
+
+  /**
+   * Why a packet breaks the schema, or null
+   * @param packet anything claiming to fit it
+   */
+  public refusal(packet: unknown): string | null {
+    if (typeof packet !== 'object' || packet === null) {
+      return 'Packet is invalid'
+    }
+
+    for (const entry of this.entries) {
+      const reason = entry.field.refusal(Reflect.get(packet, entry.name))
+      if (reason !== null) return reason
+    }
+
+    return this.breach(packet)
+  }
+
+  /**
+   * The first rule across fields a packet breaks, or null
+   * @param packet a packet whose fields all fit
+   */
+  public breach(packet: object): string | null {
+    return this.rules.length === 0 ? null : Rules.breach(this.rules, packet)
+  }
+
+  /**
+   * Copies each field's value onto a packet in wire order
+   * @param target the packet being built
+   * @param values each field's value by name
+   */
+  public fill(target: object, values: Readonly<Record<string, unknown>>): void {
+    const record = target as Record<string, unknown>
+    for (const entry of this.entries) {
+      const value = values[entry.name]
+      record[entry.name] =
+        value === undefined && FallbackField.is(entry.field)
+          ? entry.field.fresh()
+          : value
+    }
+  }
+}

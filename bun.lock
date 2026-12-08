@@ -6,6 +6,7 @@
       "name": "@netifyjs/protocol",
       "devDependencies": {
         "@eslint/js": "^10.0.1",
+        "@msgpack/msgpack": "^3.1.3",
         "@netifyjs/netify": "link:@netifyjs/netify",
         "@types/bun": "^1.4.5",
         "eslint": "^10.15.0",
@@ -13,7 +14,6 @@
         "eslint-plugin-import-x": "^4.18.1",
         "jiti": "^2.7.0",
         "prettier": "^3.10.1",
-        "sfs2x-api": "1.8.6",
         "typescript": "^6",
         "typescript-eslint": "^8.74.0",
       },
@@ -58,6 +58,8 @@
     "@keyv/bigmap": ["@keyv/bigmap@1.3.1", "", { "dependencies": { "hashery": "^1.4.0", "hookified": "^1.15.0" }, "peerDependencies": { "keyv": "^5.6.0" } }, "sha512-WbzE9sdmQtKy8vrNPa9BRnwZh5UF4s1KTmSK0KUVLo3eff5BlQNNWDnFOouNpKfPKDnms9xynJjsMYjMaT/aFQ=="],
 
     "@keyv/serialize": ["@keyv/serialize@1.1.1", "", {}, "sha512-dXn3FZhPv0US+7dtJsIi2R+c7qWYiReoEh5zUntWCf4oSpMNib8FDhSoed6m3QyZdx5hK7iLFkYk3rNxwt8vTA=="],
+
+    "@msgpack/msgpack": ["@msgpack/msgpack@3.1.3", "", {}, "sha512-47XIizs9XZXvuJgoaJUIE2lFoID8ugvc0jzSHP+Ptfk8nTbnR8g788wv48N03Kx0UkAv559HWRQ3yzOgzlRNUA=="],
 
     "@netifyjs/netify": ["@netifyjs/netify@link:@netifyjs/netify", {}],
 
@@ -260,8 +262,6 @@
     "resolve-pkg-maps": ["resolve-pkg-maps@1.0.0", "", {}, "sha512-seS2Tj26TBVOC2NIc2rOe2y2ZO7efxITtLZcGSOnHHNOQ7CkiUBfw0Iw2ck6xkIhPwLhKNLS8BO+hEpngQlqzw=="],
 
     "semver": ["semver@7.8.6", "", { "bin": { "semver": "bin/semver.js" } }, "sha512-9lpSSU4Mly3mrtruwLs1eLK6+gzbzqeBFwRNjIjE+9LuDpWdYctrQlQ3ej1Ilgi7gknpsTRnPoLP8DpCHqHIJw=="],
-
-    "sfs2x-api": ["sfs2x-api@1.8.6", "", {}, "sha512-QUvy6NhFWm5kriE6df+K138YR02Jys9BtJ+ePl+FFfNNecHZyTPx2FKRA0VnM/acDd/Zqrr21Pj6GzWEcV4oYg=="],
 
     "shebang-command": ["shebang-command@2.0.0", "", { "dependencies": { "shebang-regex": "^3.0.0" } }, "sha512-kHxr2zZpYtdmrN1qDjrrX/Z1rR1kG8Dx+gkpK1G4eXmvXswmcE1hTWBWYUzlraYw1/yZp6YuDY77YtvbN0dmDA=="],
 

@@ -9,6 +9,7 @@ import {
   type OutboundHandler,
 } from '@netifyjs/netify'
 
+import type { Handshake } from '../handshake/terms/index.ts'
 import type { DirectWriter, Protocol } from '../protocol/index.ts'
 
 /**
@@ -88,6 +89,28 @@ export abstract class PacketCodec<O = unknown>
   }
 
   /**
+   * Versions and features the protocol agrees on first, or null
+   */
+  public get handshake(): Handshake | null {
+    return this.protocol.handshake
+  }
+
+  /**
+   * Whether a group has to wrap encoded packets for this connection
+   */
+  public framed(): boolean {
+    return false
+  }
+
+  /**
+   * What a group sends this connection for a packet it already encoded
+   * @param bytes the packet as the protocol encodes it
+   */
+  public frame(bytes: Uint8Array): unknown {
+    return bytes
+  }
+
+  /**
    * Encodes packets and lets everything else through
    * @param context where the bytes go
    * @param message anything heading out
@@ -108,22 +131,6 @@ export abstract class PacketCodec<O = unknown>
     }
 
     context.write(bytes ?? message)
-  }
-
-  /**
-   * Passes a flush on
-   * @param context where it goes
-   */
-  public flush(context: HandlerContext): void {
-    context.flush()
-  }
-
-  /**
-   * Passes a close on
-   * @param context where it goes
-   */
-  public close(context: HandlerContext): void {
-    void context.close()
   }
 
   /**

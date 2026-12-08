@@ -7,7 +7,13 @@ import {
   type Transport,
 } from '@netifyjs/netify'
 
-import { PacketDispatcher, on, type Session } from '../../../src/index.ts'
+import {
+  Opened,
+  PacketDispatcher,
+  on,
+  when,
+  type Session,
+} from '../../../src/index.ts'
 import { Notes } from '../../fixtures/tally/index.ts'
 
 /**
@@ -191,6 +197,55 @@ class QuietTransport implements Transport {
 }
 
 /**
+ * Something a handler upstream raises
+ * @class
+ */
+class Wave {
+  /**
+   * Who waved
+   */
+  public readonly from: string = 'ada'
+}
+
+/**
+ * Has its routes the wrong way round
+ * @class
+ */
+class Mixed {
+  /**
+   * Whatever reached a method
+   */
+  public readonly heard: unknown[]
+
+  /**
+   * Starts with nothing heard
+   */
+  public constructor() {
+    this.heard = []
+  }
+
+  /**
+   * Meant for the wave event
+   * @param session the connection
+   * @param packet the wave
+   */
+  @on<Wave>(Wave)
+  public wave(session: Session, packet: Wave): void {
+    this.heard.push(packet)
+  }
+
+  /**
+   * Meant for the step packet
+   * @param session the connection
+   * @param packet the step
+   */
+  @when<Step>(Step)
+  public step(session: Session, packet: Step): void {
+    this.heard.push(packet)
+  }
+}
+
+/**
  * Channel on a quiet socket with logs kept out of the output
  */
 const quietChannel = (): Channel =>
@@ -208,6 +263,32 @@ describe('PacketDispatcher', (): void => {
     expect<() => PacketDispatcher>((): PacketDispatcher =>
       dispatcher.add<First>(new First()),
     ).toThrow('Packet is already handled')
+  })
+
+  test('refuses events routed with on and packets routed with when', (): void => {
+    expect<() => unknown>((): unknown => on<Opened>(Opened)).toThrow(
+      'Event is routed with on',
+    )
+
+    const mixed = new Mixed()
+    const catcher = new Catcher()
+    const channel = quietChannel()
+    channel.pipeline
+      .addLast<PacketDispatcher>(
+        'dispatcher',
+        PacketDispatcher.of<unknown>().add<Mixed>(mixed),
+      )
+      .addLast<Catcher>('catcher', catcher)
+    channel.activate()
+
+    channel.pipeline.fireUserEventTriggered(new Wave())
+    channel.pipeline.fireChannelRead(new Step(1))
+
+    expect<string[]>(catcher.errors).toEqual([
+      'Event is routed with on',
+      'Packet is routed with when',
+    ])
+    expect<unknown[]>(mixed.heard).toEqual([])
   })
 
   test('calls an override of a decorated method', (): void => {

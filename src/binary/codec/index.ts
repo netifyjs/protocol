@@ -1,0 +1,56 @@
+import type { ByteBuf, DecoderOptions, HandlerContext } from '@netifyjs/netify'
+
+import { PacketCodec } from '../../codec/index.ts'
+import type { Protocol } from '../../protocol/index.ts'
+
+/**
+ * A protocol that pulls whole packets off a stream
+ */
+export type FrameReader = Protocol & {
+  /**
+   * The next whole packet in the buffer, or null
+   * @param input bytes so far
+   */
+  decode(input: ByteBuf): object | null
+}
+
+/**
+ * Cuts length prefixed frames into packets for one connection
+ * @class
+ */
+export class BinaryCodec extends PacketCodec<object> {
+  /**
+   * Knows the frame layout and every packet
+   */
+  private readonly frames: FrameReader
+
+  /**
+   * @param protocol knows the frame layout and every packet
+   * @param options buffering limits
+   */
+  public constructor(protocol: FrameReader, options: DecoderOptions) {
+    super(protocol, options)
+
+    this.frames = protocol
+  }
+
+  /**
+   * Every whole packet in the buffer
+   * @param context the connection
+   * @param input bytes so far
+   * @param out where packets go
+   */
+  protected override decode(
+    context: HandlerContext,
+    input: ByteBuf,
+    out: object[],
+  ): void {
+    for (;;) {
+      const start = input.readerIndex
+      const packet = this.frames.decode(input)
+      if (packet === null) return
+
+      this.push(out, packet, start)
+    }
+  }
+}

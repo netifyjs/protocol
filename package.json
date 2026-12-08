@@ -17,7 +17,7 @@
     "check": "bun run typecheck && bun run lint && bun --bun prettier --check . && bun test"
   },
   "engines": {
-    "bun": ">=1.2.0"
+    "bun": ">=1.4.0"
   },
   "author": "Sxip",
   "license": "MIT",
@@ -37,6 +37,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
+    "@msgpack/msgpack": "^3.1.3",
     "@netifyjs/netify": "link:@netifyjs/netify",
     "@types/bun": "^1.4.5",
     "eslint": "^10.15.0",
@@ -44,7 +45,6 @@
     "eslint-plugin-import-x": "^4.18.1",
     "jiti": "^2.7.0",
     "prettier": "^3.10.1",
-    "sfs2x-api": "1.8.6",
     "typescript": "^6",
     "typescript-eslint": "^8.74.0"
   }

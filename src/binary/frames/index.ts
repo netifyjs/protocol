@@ -1,0 +1,79 @@
+import {
+  BinaryWebSocketFrame,
+  ByteBuf,
+  EncoderError,
+  type DecoderOptions,
+  type HandlerContext,
+} from '@netifyjs/netify'
+
+import { BinaryCodec } from '../codec/index.ts'
+import type { BinaryProtocol } from '../protocol/index.ts'
+
+/**
+ * A binary protocol's packets inside WebSocket binary messages
+ * @class
+ */
+export class BinaryFrameCodec extends BinaryCodec {
+  /**
+   * Knows every packet
+   */
+  private readonly packets: BinaryProtocol
+
+  /**
+   * @param protocol knows the frame layout and every packet
+   * @param options buffering limits
+   */
+  public constructor(protocol: BinaryProtocol, options: DecoderOptions) {
+    super(protocol, options)
+
+    this.packets = protocol
+  }
+
+  /**
+   * Reads the packets out of a binary message
+   * @param context the connection
+   * @param message a frame from the socket, or anything else
+   */
+  public override channelRead(context: HandlerContext, message: unknown): void {
+    super.channelRead(
+      context,
+      message instanceof BinaryWebSocketFrame ? message.content : message,
+    )
+  }
+
+  /**
+   * Each packet goes out as its own binary message
+   */
+  public override framed(): boolean {
+    return true
+  }
+
+  /**
+   * Wraps an encoded packet in a binary message
+   * @param bytes the packet as the protocol encodes it
+   */
+  public override frame(bytes: Uint8Array): BinaryWebSocketFrame {
+    return new BinaryWebSocketFrame(bytes)
+  }
+
+  /**
+   * Sends each packet as its own binary message
+   * @param context where the frames go
+   * @param message anything heading out
+   */
+  public override write(context: HandlerContext, message: unknown): void {
+    if (message instanceof ByteBuf || message instanceof Uint8Array) {
+      context.write(message)
+      return
+    }
+
+    let bytes: Uint8Array | null
+    try {
+      bytes = this.packets.encode(message)
+    } catch (cause) {
+      throw new EncoderError('Encoding failed', { cause })
+    }
+
+    context.write(bytes === null ? message : new BinaryWebSocketFrame(bytes))
+  }
+}

@@ -1,0 +1,312 @@
+import { DecoderError, EncoderError } from '@netifyjs/netify'
+import type { XML } from 'bun'
+
+import type { FieldType } from '../../field/base/index.ts'
+import { FallbackField } from '../../field/fallback/index.ts'
+import { ListField } from '../../field/list/index.ts'
+import { MapField } from '../../field/map/index.ts'
+import { NestedField } from '../../field/nested/index.ts'
+import { OptionalField } from '../../field/optional/index.ts'
+import { TransformField } from '../../field/transform/index.ts'
+import { TupleField } from '../../field/tuple/index.ts'
+import { UnionField } from '../../field/union/index.ts'
+import type { SchemaType } from '../../schema/index.ts'
+import { TreeTag } from '../../tree/tag/index.ts'
+
+/**
+ * Turns an element's compact value into a plain value
+ */
+type Convert = (value: XML.Value) => unknown
+
+/**
+ * A packet's schema turned into steps between XML elements and plain values
+ * @class
+ */
+export class XmlShape {
+  /**
+   * An element's text, refusing child elements and attributes
+   * @param value the field's element
+   */
+  private static readonly text = (value: XML.Value): string => {
+    if (typeof value === 'string') return value
+
+    for (const key in value) {
+      if (key.startsWith('@')) throw new DecoderError('Attribute is unknown')
+    }
+
+    throw new DecoderError('Field is invalid')
+  }
+
+  /**
+   * An element with nothing inside
+   */
+  private static readonly empty: XML.Element = {}
+
+  /**
+   * Names an element can have
+   */
+  private static readonly naming: RegExp = /^[A-Za-z_][\w.-]*$/
+
+  /**
+   * Text with nothing to escape and nothing XML 1.0 refuses
+   */
+  private static readonly plain: RegExp =
+    /^[\t\u0020-\u0025\u0027-\u003b\u003d\u003f-\ud7ff\ue000-\ufffd]*$/
+
+  /**
+   * Characters XML 1.0 can't carry
+   */
+  private static readonly forbidden: RegExp =
+    // eslint-disable-next-line no-control-regex
+    /[\u0000-\u0008\u000b\u000c\u000e-\u001f￾￿]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/
+
+  /**
+   * Each field's converter by element name
+   */
+  private readonly fields: Map<string, Convert>
+
+  /**
+   * @param fields each field's converter by element name
+   */
+  private constructor(fields: Map<string, Convert>) {
+    this.fields = fields
+  }
+
+  /**
+   * Compiles a packet class and every packet nested in it
+   * @param type the packet class
+   * @param known shapes compiled so far, for packets that hold themselves
+   */
+  public static of(
+    type: SchemaType<unknown>,
+    known: Map<unknown, XmlShape> = new Map<unknown, XmlShape>(),
+  ): XmlShape {
+    const found = known.get(type)
+    if (found !== undefined) return found
+
+    const fields = new Map<string, Convert>()
+    const shape = new XmlShape(fields)
+    known.set(type, shape)
+
+    for (const entry of type.schema.entries) {
+      if (!XmlShape.valid(entry.name)) throw new Error('Field name is invalid')
+      fields.set(entry.name, XmlShape.converter(entry.field, known))
+    }
+
+    return shape
+  }
+
+  /**
+   * Whether a name works as an element name
+   * @param name a packet or field name
+   */
+  public static valid(name: string): boolean {
+    return XmlShape.naming.test(name) && !name.toLowerCase().startsWith('xml')
+  }
+
+  /**
+   * A plain value tree as elements
+   * @param name the element's name
+   * @param value a string, a list or a plain object
+   */
+  public static write(name: string, value: unknown): string {
+    if (typeof value === 'string') {
+      return `<${name}>${XmlShape.escape(value)}</${name}>`
+    }
+
+    let inner = ''
+    if (value instanceof TreeTag) {
+      inner = XmlShape.write(`_${String(value.index)}`, value.value)
+    } else if (Array.isArray(value)) {
+      for (const item of value as unknown[]) {
+        inner += XmlShape.write('item', item)
+      }
+    } else {
+      const record = value as Record<string, unknown>
+      for (const key in record) inner += XmlShape.write(key, record[key])
+    }
+
+    return `<${name}>${inner}</${name}>`
+  }
+
+  /**
+   * Reads a packet element into a plain object
+   * @param value the packet's element
+   */
+  public read(value: XML.Value): Record<string, unknown> {
+    const children = XmlShape.children(value)
+    const raw: Record<string, unknown> = {}
+
+    for (const name in children) {
+      const convert = this.fields.get(name)
+      const child = children[name]
+      if (convert === undefined) throw new DecoderError('Field is unknown')
+      if (child === undefined || Array.isArray(child)) {
+        throw new DecoderError('Field is repeated')
+      }
+
+      raw[name] = convert(child)
+    }
+
+    return raw
+  }
+
+  /**
+   * An element's child elements by name, refusing stray text and attributes
+   * @param value any element
+   */
+  private static children(value: XML.Value): XML.Element {
+    if (typeof value === 'string') {
+      if (value.trim().length > 0) throw new DecoderError('Text is unexpected')
+
+      return XmlShape.empty
+    }
+
+    for (const key in value) {
+      if (key.startsWith('@')) throw new DecoderError('Attribute is unknown')
+      if (key === '#text') throw new DecoderError('Text is unexpected')
+    }
+
+    return value
+  }
+
+  /**
+   * How a field's element turns into a plain value
+   * @param field what it holds
+   * @param known shapes compiled so far
+   */
+  private static converter(
+    field: FieldType<unknown>,
+    known: Map<unknown, XmlShape>,
+  ): Convert {
+    if (field instanceof NestedField) {
+      const shape = XmlShape.of(field.type, known)
+      return (value: XML.Value): unknown => shape.read(value)
+    }
+
+    if (field instanceof ListField) {
+      const item = XmlShape.converter(field.item, known)
+      return (value: XML.Value): unknown[] =>
+        XmlShape.items(value, 'List is invalid').map(item)
+    }
+
+    if (
+      field instanceof OptionalField ||
+      FallbackField.is(field) ||
+      TransformField.is(field)
+    ) {
+      return XmlShape.converter(field.inner, known)
+    }
+
+    if (TupleField.is(field)) {
+      const items = field.items.map((item: FieldType<unknown>): Convert =>
+        XmlShape.converter(item, known),
+      )
+      return (value: XML.Value): unknown[] => {
+        const children = XmlShape.items(value, 'Tuple is invalid')
+        if (children.length !== items.length) {
+          throw new DecoderError('Tuple is invalid')
+        }
+
+        return children.map((child: XML.Value, index: number): unknown =>
+          items[index]?.(child),
+        )
+      }
+    }
+
+    if (field instanceof MapField) return XmlShape.mapConverter(field, known)
+    if (field instanceof UnionField) {
+      const members = field.members.map((member: FieldType<unknown>): Convert =>
+        XmlShape.converter(member, known),
+      )
+      return (value: XML.Value): TreeTag => {
+        const children = XmlShape.children(value)
+        const [name, extra] = Object.keys(children)
+        const index = name === undefined ? -1 : XmlShape.tagIndex(name)
+        const member = members[index]
+        const child = name === undefined ? undefined : children[name]
+        if (
+          extra !== undefined ||
+          member === undefined ||
+          child === undefined ||
+          Array.isArray(child)
+        ) {
+          throw new DecoderError('Union is invalid')
+        }
+
+        return TreeTag.of(index, member(child))
+      }
+    }
+
+    return XmlShape.text
+  }
+
+  /**
+   * Reads a map's entries as key and value pairs
+   * @param field what it holds
+   * @param known shapes compiled so far
+   */
+  private static mapConverter(
+    field: MapField<unknown, unknown>,
+    known: Map<unknown, XmlShape>,
+  ): Convert {
+    const value = XmlShape.converter(field.value, known)
+
+    return (element: XML.Value): unknown[][] =>
+      XmlShape.items(element, 'Map is invalid').map(
+        (entry: XML.Value): unknown[] => {
+          const pair = XmlShape.items(entry, 'Map is invalid')
+          const [key, item] = pair
+          if (pair.length !== 2 || key === undefined || item === undefined) {
+            throw new DecoderError('Map is invalid')
+          }
+
+          return [XmlShape.text(key), value(item)]
+        },
+      )
+  }
+
+  /**
+   * An element's item children in order, refusing any other child
+   * @param value any element
+   * @param reason what to say about anything else
+   */
+  private static items(value: XML.Value, reason: string): XML.Value[] {
+    const children = XmlShape.children(value)
+    for (const key in children) {
+      if (key !== 'item') throw new DecoderError(reason)
+    }
+
+    const items = children['item']
+    if (items === undefined) return []
+
+    return Array.isArray(items) ? items : [items]
+  }
+
+  /**
+   * The member index a union's tag names, or -1
+   * @param name the tag element's name
+   */
+  private static tagIndex(name: string): number {
+    const found = /^_(0|[1-9]\d{0,2})$/.exec(name)
+    return found === null ? -1 : Number(found[1])
+  }
+
+  /**
+   * Text made safe inside an element, keeping line breaks off the wire
+   * @param value what the field holds
+   */
+  private static escape(value: string): string {
+    if (XmlShape.plain.test(value)) return value
+    if (XmlShape.forbidden.test(value)) {
+      throw new EncoderError('Text has characters XML cannot hold')
+    }
+
+    return value
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('\r', '&#13;')
+      .replaceAll('\n', '&#10;')
+  }
+}

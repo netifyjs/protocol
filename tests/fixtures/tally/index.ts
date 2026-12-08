@@ -6,7 +6,7 @@ import type { LogFields, Logger } from '@netifyjs/netify'
  */
 export class Notes implements Logger {
   /**
-   * Every warning with the message of its error
+   * Every warning and debug line with the message of its error
    */
   public readonly warnings: string[]
 
@@ -18,10 +18,12 @@ export class Notes implements Logger {
   }
 
   /**
-   * Ignores the noise
+   * Keeps one debug line the same way
+   * @param fields context with the error
+   * @param message what happened
    */
-  public debug(): void {
-    return undefined
+  public debug(fields: LogFields, message: string): void {
+    this.warn(fields, message)
   }
 
   /**

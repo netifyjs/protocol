@@ -1,0 +1,305 @@
+import {
+  DecoderError,
+  EncoderError,
+  type ByteBuf,
+  type DecoderOptions,
+} from '@netifyjs/netify'
+
+import { Protocol, type DirectWriter, type Role } from '../../protocol/index.ts'
+import { TextCodec } from '../codec/index.ts'
+import { TextFrameCodec } from '../frames/index.ts'
+
+/**
+ * What ends each packet on a stream
+ */
+export type Delimiter = 'line' | 'null'
+
+/**
+ * How a text protocol cuts its stream
+ */
+export type TextFraming = {
+  /**
+   * What ends each packet
+   */
+  readonly delimiter?: Delimiter
+
+  /**
+   * Most bytes a packet takes before its delimiter, 64 KiB by default
+   */
+  readonly maxFrameLength?: number
+
+  /**
+   * Which end this is, the server by default
+   */
+  readonly role?: Role
+}
+
+/**
+ * Writes text as UTF-8 into bytes and says how many it took
+ */
+type Utf8Write = (
+  this: Uint8Array,
+  text: string,
+  offset: number,
+  length: number,
+) => number
+
+/**
+ * Where Bun keeps its UTF-8 writer
+ */
+type Utf8Source = {
+  /**
+   * Writes text as UTF-8 at an offset
+   */
+  readonly utf8Write: Utf8Write
+}
+
+/**
+ * Text packets cut by a delimiter on streams and sent whole on WebSockets
+ * @class
+ */
+export abstract class TextProtocol extends Protocol {
+  /**
+   * Largest packet anyone gets by default
+   */
+  public static readonly defaultMaxFrameLength: number = 64 * 1024
+
+  /**
+   * Turns text into bytes for every connection
+   */
+  private static readonly encoder: TextEncoder = new TextEncoder()
+
+  /**
+   * Bun's native UTF-8 writer, called on plain byte arrays
+   */
+  private static readonly utf8Write: Utf8Write = (
+    Buffer.prototype as Utf8Source
+  ).utf8Write
+
+  /**
+   * Most bytes a packet takes before its delimiter
+   */
+  public readonly maxFrameLength: number
+
+  /**
+   * Byte that ends each packet
+   */
+  private readonly delimiter: number
+
+  /**
+   * Text measure made, kept for the write that follows
+   */
+  private measured: string | null
+
+  /**
+   * The packet that text is for
+   */
+  private measuredFor: unknown
+
+  /**
+   * @param framing how the stream is cut
+   * @param delimiter what ends each packet by default
+   */
+  protected constructor(framing: TextFraming, delimiter: Delimiter) {
+    super(framing.role ?? 'server')
+
+    const maxFrameLength =
+      framing.maxFrameLength ?? TextProtocol.defaultMaxFrameLength
+    if (!Number.isInteger(maxFrameLength) || maxFrameLength < 1) {
+      throw new Error('Frame length is invalid')
+    }
+
+    this.maxFrameLength = maxFrameLength
+    this.delimiter = (framing.delimiter ?? delimiter) === 'line' ? 0x0a : 0x00
+    this.measured = null
+    this.measuredFor = null
+  }
+
+  /**
+   * A fresh codec for one TCP or TLS connection
+   */
+  public codec(): TextCodec {
+    return new TextCodec(this, this.decoderOptions())
+  }
+
+  /**
+   * A fresh codec for one WebSocket connection, a packet per text message
+   */
+  public websocket(): TextFrameCodec {
+    return new TextFrameCodec(this, this.decoderOptions())
+  }
+
+  /**
+   * The bytes a packet takes on a stream, delimiter included, or null for anything else
+   * @param packet what's being sent
+   */
+  public encode(packet: unknown): Uint8Array | null {
+    const text = this.formatted(packet)
+    if (text === null) return null
+
+    const bytes = TextProtocol.encoder.encode(
+      text + String.fromCharCode(this.delimiter),
+    )
+    if (bytes.length - 1 > this.maxFrameLength) {
+      throw new EncoderError('Packet is too large')
+    }
+
+    return bytes
+  }
+
+  /**
+   * Writes packets straight into the socket's outbound bytes
+   */
+  public override straight(): DirectWriter {
+    return this
+  }
+
+  /**
+   * Most bytes a packet takes written straight in, or -1
+   * @param packet what's being sent
+   */
+  public measure(packet: unknown): number {
+    let text: string | null
+    try {
+      text = this.format(packet)
+    } catch {
+      return -1
+    }
+
+    if (text === null) return -1
+
+    this.measured = text
+    this.measuredFor = packet
+    return 3 * text.length + 1
+  }
+
+  /**
+   * Writes the text measure just made, then the delimiter
+   * @param packet what's being sent
+   * @param target where it goes
+   * @param offset where it starts in the target
+   */
+  public write(packet: unknown, target: Uint8Array, offset: number): number {
+    const text = this.formatted(packet)
+    if (text === null) return -1
+
+    const written = TextProtocol.utf8Write.call(
+      target,
+      text,
+      offset,
+      3 * text.length,
+    )
+    if (written > this.maxFrameLength) {
+      throw new EncoderError('Packet is too large')
+    }
+
+    target[offset + written] = this.delimiter
+    return written + 1
+  }
+
+  /**
+   * A packet's text without its delimiter, or null for anything else
+   * @param packet what's being sent
+   */
+  public text(packet: unknown): string | null {
+    const text = this.format(packet)
+    if (text !== null && Buffer.byteLength(text) > this.maxFrameLength) {
+      throw new EncoderError('Packet is too large')
+    }
+
+    return text
+  }
+
+  /**
+   * The next whole packet in the buffer, or null
+   * @param input bytes so far
+   */
+  public override decode(input: ByteBuf): object | null {
+    for (;;) {
+      const end = this.find(input, input.readerIndex)
+      if (end < 0) return null
+
+      const packet = this.take(input, end)
+      if (packet !== null) return packet
+    }
+  }
+
+  /**
+   * Where the next delimiter sits, or -1 for a packet still arriving
+   * @param input bytes so far
+   * @param from where to start looking
+   */
+  public find(input: ByteBuf, from: number): number {
+    const limit = input.readerIndex + this.maxFrameLength
+    const end = input.indexOf(
+      this.delimiter,
+      from,
+      Math.min(input.writerIndex, limit + 1),
+    )
+    if (end < 0 && input.writerIndex > limit) {
+      throw new DecoderError('Frame is too large')
+    }
+
+    return end
+  }
+
+  /**
+   * Reads the packet up to a delimiter and moves past it, null for a blank one
+   * @param input bytes so far
+   * @param end where the delimiter sits
+   */
+  public take(input: ByteBuf, end: number): object | null {
+    const size = end - input.readerIndex
+    const text = input.readString(size)
+
+    input.skipBytes(1)
+    if (size === 0 || (size === 1 && text === '\r')) return null
+
+    return this.message(text)
+  }
+
+  /**
+   * Reads one whole packet
+   * @param text the packet without its delimiter
+   */
+  public message(text: string): object {
+    try {
+      return this.parse(text)
+    } catch (cause) {
+      if (cause instanceof DecoderError) throw cause
+      throw new DecoderError('Packet is invalid', { cause })
+    }
+  }
+
+  /**
+   * A packet's text, reusing what measure made for it
+   * @param packet what's being sent
+   */
+  private formatted(packet: unknown): string | null {
+    const measured = this.measured
+    const reused = measured !== null && this.measuredFor === packet
+
+    this.measured = null
+    this.measuredFor = null
+    return reused ? measured : this.format(packet)
+  }
+
+  /**
+   * Reads one packet's text
+   * @param text the packet without its delimiter
+   */
+  protected abstract parse(text: string): object
+
+  /**
+   * One packet's text, or null for anything else
+   * @param packet what's being sent
+   */
+  protected abstract format(packet: unknown): string | null
+
+  /**
+   * Buffering limits for each codec
+   */
+  private decoderOptions(): DecoderOptions {
+    return { maxCumulation: Math.max(1024 * 1024, 2 * this.maxFrameLength + 2) }
+  }
+}

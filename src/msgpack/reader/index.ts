@@ -1,0 +1,379 @@
+import { DecoderError } from '@netifyjs/netify'
+
+/**
+ * Bun's native UTF-8 decoder on a byte range
+ */
+type Utf8Slice = (this: Uint8Array, start: number, end: number) => string
+
+/**
+ * Where Bun keeps its native UTF-8 decoder
+ */
+type Utf8Source = {
+  /**
+   * Decodes a byte range
+   */
+  readonly utf8Slice: Utf8Slice
+}
+
+/**
+ * Reads one MessagePack value into plain values, refusing extensions
+ * @class
+ */
+export class MessagePackReader {
+  /**
+   * Decodes UTF-8 straight from any Uint8Array
+   */
+  private static readonly utf8Slice: Utf8Slice = (
+    Buffer.prototype as unknown as Utf8Source
+  ).utf8Slice
+
+  /**
+   * Nothing to read
+   */
+  private static readonly empty: Uint8Array = new Uint8Array(0)
+
+  /**
+   * Most lists and maps one value nests
+   */
+  private static readonly deepest: number = 256
+
+  /**
+   * Most keys kept for reuse
+   */
+  private static readonly remembered: number = 4096
+
+  /**
+   * Longest key kept for reuse
+   */
+  private static readonly longestKey: number = 24
+
+  /**
+   * The value being read
+   */
+  private bytes: Uint8Array
+
+  /**
+   * Number view of the value, made the first time a wide number shows up
+   */
+  private view: DataView | null
+
+  /**
+   * Where the next byte is
+   */
+  private at: number
+
+  /**
+   * Short ASCII keys by hash, reused instead of decoded again
+   */
+  private readonly keys: Map<number, string>
+
+  /**
+   * Starts with nothing to read
+   */
+  public constructor() {
+    this.bytes = MessagePackReader.empty
+    this.view = null
+    this.at = 0
+    this.keys = new Map<number, string>()
+  }
+
+  /**
+   * The one value the bytes hold
+   * @param bytes a whole MessagePack value
+   */
+  public read(bytes: Uint8Array): unknown {
+    this.bytes = bytes
+    this.view = null
+    this.at = 0
+
+    try {
+      const value = this.value(0)
+      if (this.at !== bytes.length) throw new DecoderError('Packet is invalid')
+
+      return value
+    } finally {
+      this.bytes = MessagePackReader.empty
+      this.view = null
+    }
+  }
+
+  /**
+   * Reads the next value
+   * @param depth lists and maps it sits in
+   */
+  private value(depth: number): unknown {
+    const bytes = this.bytes
+    const head = bytes[this.at++]
+    if (head === undefined) throw new DecoderError('Packet is invalid')
+    if (head < 0x80) return head
+    if (head >= 0xe0) return head - 0x100
+    if (head < 0x90) return this.record(head & 0x0f, depth)
+    if (head < 0xa0) return this.list(head & 0x0f, depth)
+    if (head < 0xc0) return this.string(head & 0x1f)
+
+    switch (head) {
+      case 0xc0:
+        return null
+      case 0xc2:
+        return false
+      case 0xc3:
+        return true
+      case 0xc4:
+        return this.blob(this.size(1))
+      case 0xc5:
+        return this.blob(this.size(2))
+      case 0xc6:
+        return this.blob(this.size(4))
+      case 0xca:
+        return this.data(4).getFloat32(this.at - 4)
+      case 0xcb:
+        return this.data(8).getFloat64(this.at - 8)
+      case 0xcc:
+        return this.size(1)
+      case 0xcd:
+        return this.size(2)
+      case 0xce:
+        return this.size(4)
+      case 0xcf:
+        return MessagePackReader.narrow(this.data(8).getBigUint64(this.at - 8))
+      case 0xd0:
+        return this.data(1).getInt8(this.at - 1)
+      case 0xd1:
+        return this.data(2).getInt16(this.at - 2)
+      case 0xd2:
+        return this.data(4).getInt32(this.at - 4)
+      case 0xd3:
+        return MessagePackReader.narrow(this.data(8).getBigInt64(this.at - 8))
+      case 0xd9:
+        return this.string(this.size(1))
+      case 0xda:
+        return this.string(this.size(2))
+      case 0xdb:
+        return this.string(this.size(4))
+      case 0xdc:
+        return this.list(this.size(2), depth)
+      case 0xdd:
+        return this.list(this.size(4), depth)
+      case 0xde:
+        return this.record(this.size(2), depth)
+      case 0xdf:
+        return this.record(this.size(4), depth)
+      case 0xc1:
+        throw new DecoderError('Packet is invalid')
+      default:
+        throw new DecoderError('Extension is not allowed')
+    }
+  }
+
+  /**
+   * A 64 bit number as a plain number if it fits one exactly
+   * @param value what the wire carried
+   */
+  private static narrow(value: bigint): number | bigint {
+    return value >= -9007199254740991n && value <= 9007199254740991n
+      ? Number(value)
+      : value
+  }
+
+  /**
+   * Reads a big-endian unsigned count of 1, 2 or 4 bytes
+   * @param width bytes it takes
+   */
+  private size(width: 1 | 2 | 4): number {
+    const bytes = this.bytes
+    const at = this.at
+    if (at + width > bytes.length) throw new DecoderError('Packet is invalid')
+
+    this.at = at + width
+    if (width === 1) return bytes[at] ?? 0
+    if (width === 2) return ((bytes[at] ?? 0) << 8) | (bytes[at + 1] ?? 0)
+
+    return (
+      ((bytes[at] ?? 0) * 0x1000000 +
+        (((bytes[at + 1] ?? 0) << 16) |
+          ((bytes[at + 2] ?? 0) << 8) |
+          (bytes[at + 3] ?? 0))) >>>
+      0
+    )
+  }
+
+  /**
+   * Moves past some bytes and hands back a view to read them with
+   * @param width bytes the number takes
+   */
+  private data(width: number): DataView {
+    const bytes = this.bytes
+    if (this.at + width > bytes.length) {
+      throw new DecoderError('Packet is invalid')
+    }
+
+    this.at += width
+    this.view ??= new DataView(bytes.buffer, bytes.byteOffset, bytes.length)
+    return this.view
+  }
+
+  /**
+   * Reads UTF-8 text
+   * @param size bytes it takes
+   */
+  private string(size: number): string {
+    const bytes = this.bytes
+    const at = this.at
+    const end = at + size
+    if (end > bytes.length) throw new DecoderError('Packet is invalid')
+
+    this.at = end
+    return MessagePackReader.utf8Slice.call(bytes, at, end)
+  }
+
+  /**
+   * Reads raw bytes into a copy of their own
+   * @param size bytes it takes
+   */
+  private blob(size: number): Uint8Array {
+    const at = this.at
+    const end = at + size
+    if (end > this.bytes.length) throw new DecoderError('Packet is invalid')
+
+    this.at = end
+    return this.bytes.slice(at, end)
+  }
+
+  /**
+   * Reads a list's items
+   * @param count items it claims
+   * @param depth lists and maps it sits in
+   */
+  private list(count: number, depth: number): unknown[] {
+    if (depth >= MessagePackReader.deepest) {
+      throw new DecoderError('Packet is too deep')
+    }
+
+    if (count > this.bytes.length - this.at) {
+      throw new DecoderError('Packet is invalid')
+    }
+
+    const items = new Array<unknown>(count)
+    for (let index = 0; index < count; index++) {
+      items[index] = this.value(depth + 1)
+    }
+
+    return items
+  }
+
+  /**
+   * Reads a map into a plain object
+   * @param count entries it claims
+   * @param depth lists and maps it sits in
+   */
+  private record(count: number, depth: number): Record<string, unknown> {
+    if (depth >= MessagePackReader.deepest) {
+      throw new DecoderError('Packet is too deep')
+    }
+
+    if (2 * count > this.bytes.length - this.at) {
+      throw new DecoderError('Packet is invalid')
+    }
+
+    const record: Record<string, unknown> = {}
+    for (let index = 0; index < count; index++) {
+      const key = this.key()
+      record[key] = this.value(depth + 1)
+    }
+
+    return record
+  }
+
+  /**
+   * Reads a map key, a string or a whole number
+   */
+  private key(): string {
+    const bytes = this.bytes
+    const head = bytes[this.at] ?? 0
+    if ((head & 0xe0) !== 0xa0) {
+      if (!MessagePackReader.keyed(head))
+        throw new DecoderError('Key is invalid')
+
+      const key = this.value(0)
+      return typeof key === 'string' ? this.checked(key) : String(key)
+    }
+
+    const size = head & 0x1f
+    const start = this.at + 1
+    if (size > MessagePackReader.longestKey || start + size > bytes.length) {
+      this.at = start
+      return this.checked(this.string(size))
+    }
+
+    let hash = size
+    for (let index = start; index < start + size; index++) {
+      const byte = bytes[index] ?? 0x80
+      if (byte >= 0x80) {
+        this.at = start
+        return this.checked(this.string(size))
+      }
+
+      hash = (Math.imul(hash, 31) + byte) | 0
+    }
+
+    const known = this.keys.get(hash)
+    if (
+      known !== undefined &&
+      MessagePackReader.same(known, bytes, start, size)
+    ) {
+      this.at = start + size
+      return known
+    }
+
+    this.at = start
+    const key = this.checked(this.string(size))
+    if (this.keys.size < MessagePackReader.remembered) this.keys.set(hash, key)
+
+    return key
+  }
+
+  /**
+   * Whether a value starting with this byte can be a key
+   * @param head the value's first byte
+   */
+  private static keyed(head: number): boolean {
+    return (
+      head < 0x80 ||
+      head >= 0xe0 ||
+      (head >= 0xcc && head <= 0xd3) ||
+      (head >= 0xd9 && head <= 0xdb)
+    )
+  }
+
+  /**
+   * Refuses a key that would reach into the prototype
+   * @param key a decoded key
+   */
+  private checked(key: string): string {
+    if (key === '__proto__') throw new DecoderError('Key is invalid')
+
+    return key
+  }
+
+  /**
+   * Whether an ASCII key matches the bytes at a spot
+   * @param key a key read before
+   * @param bytes the input
+   * @param start where the key's bytes begin
+   * @param size bytes the key takes
+   */
+  private static same(
+    key: string,
+    bytes: Uint8Array,
+    start: number,
+    size: number,
+  ): boolean {
+    if (key.length !== size) return false
+
+    for (let index = 0; index < key.length; index++) {
+      if (key.charCodeAt(index) !== bytes[start + index]) return false
+    }
+
+    return true
+  }
+}

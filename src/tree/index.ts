@@ -1,0 +1,1123 @@
+import { DecoderError, EncoderError } from '@netifyjs/netify'
+
+import type { FieldType } from '../field/base/index.ts'
+import { BigIntField } from '../field/bigint/index.ts'
+import { BooleanField } from '../field/boolean/index.ts'
+import { BytesField } from '../field/bytes/index.ts'
+import { ChoiceField } from '../field/choice/index.ts'
+import { CustomField } from '../field/custom/index.ts'
+import { FallbackField } from '../field/fallback/index.ts'
+import { JsonField } from '../field/json/index.ts'
+import { ListField } from '../field/list/index.ts'
+import { LiteralField } from '../field/literal/index.ts'
+import { MapField } from '../field/map/index.ts'
+import { NestedField } from '../field/nested/index.ts'
+import { NumberField } from '../field/number/index.ts'
+import { OptionalField } from '../field/optional/index.ts'
+import { TextField } from '../field/text/index.ts'
+import { TransformField } from '../field/transform/index.ts'
+import { TupleField } from '../field/tuple/index.ts'
+import { UnionField } from '../field/union/index.ts'
+import type { SchemaEntry, SchemaType } from '../schema/index.ts'
+import { TreeTag } from './tag/index.ts'
+
+/**
+ * How leaves look in a format's plain values
+ */
+export type TreeStyle = {
+  /**
+   * Every leaf is a string, like XML text, and unions carry a tag
+   */
+  readonly text: boolean
+
+  /**
+   * 64 bit numbers stay bigints instead of decimal strings
+   */
+  readonly bigints: boolean
+
+  /**
+   * Bytes stay bytes the format already copied, instead of base64
+   */
+  readonly bytes: boolean
+}
+
+/**
+ * The literal field that tells a union's packets apart
+ */
+type Discriminator = {
+  /**
+   * Its name in every packet
+   */
+  readonly key: string
+
+  /**
+   * Each packet by its value
+   */
+  readonly members: ReadonlyMap<unknown, NestedField<unknown>>
+}
+
+/**
+ * Turns a plain value into a field's value
+ */
+type Read = (raw: unknown) => unknown
+
+/**
+ * Turns a field's value into a plain value
+ */
+type Write = (value: unknown) => unknown
+
+/**
+ * Tries a plain value as one union member, giving its value or a miss
+ */
+type Probe = (raw: unknown) => unknown
+
+/**
+ * A packet's schema turned into steps between plain values and packets
+ * @class
+ */
+export class TreeShape<P> {
+  /**
+   * Plain numbers in JSON's grammar
+   */
+  private static readonly decimal: RegExp =
+    /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/
+
+  /**
+   * Plain whole numbers that fit 64 bits
+   */
+  private static readonly whole: RegExp = /^-?\d{1,20}$/
+
+  /**
+   * What a probe gives for a value its member doesn't read
+   */
+  private static readonly miss: unique symbol = Symbol('miss')
+
+  /**
+   * Hands a value on untouched for the field's rules to judge
+   * @param raw what the wire carried
+   */
+  private static readonly same = (raw: unknown): unknown => raw
+
+  /**
+   * Writes a leaf as text
+   * @param value what the field holds
+   */
+  private static readonly print = (value: unknown): string => String(value)
+
+  /**
+   * Writes bytes as base64
+   * @param value what the field holds
+   */
+  private static readonly encodeBase64 = (value: unknown): string =>
+    (value as Uint8Array).toBase64()
+
+  /**
+   * A number, or a small bigint some MessagePack encoders send
+   * @param raw what the wire carried
+   */
+  private static readonly number = (raw: unknown): unknown => {
+    if (typeof raw !== 'bigint') return raw
+    if (raw > BigInt(Number.MAX_SAFE_INTEGER)) return raw
+    if (raw < BigInt(Number.MIN_SAFE_INTEGER)) return raw
+
+    return Number(raw)
+  }
+
+  /**
+   * A number written out as decimal text
+   * @param raw what the wire carried
+   */
+  private static readonly decimalText = (raw: unknown): unknown => {
+    if (typeof raw !== 'string' || !TreeShape.decimal.test(raw)) return raw
+
+    return Number(raw)
+  }
+
+  /**
+   * A 64 bit number written out as whole decimal text
+   * @param raw what the wire carried
+   */
+  private static readonly wholeText = (raw: unknown): unknown => {
+    if (typeof raw !== 'string' || !TreeShape.whole.test(raw)) return raw
+
+    return BigInt(raw)
+  }
+
+  /**
+   * A 64 bit number, as a bigint, a safe whole number or decimal text
+   * @param raw what the wire carried
+   */
+  private static readonly bigint = (raw: unknown): unknown => {
+    if (typeof raw === 'number' && Number.isSafeInteger(raw)) {
+      return BigInt(raw)
+    }
+
+    return TreeShape.wholeText(raw)
+  }
+
+  /**
+   * A flag written out as text
+   * @param raw what the wire carried
+   */
+  private static readonly flagText = (raw: unknown): unknown => {
+    if (raw === 'true' || raw === '1') return true
+    if (raw === 'false' || raw === '0') return false
+
+    return raw
+  }
+
+  /**
+   * Parses JSON held as text
+   * @param raw what the wire carried
+   */
+  private static readonly jsonText = (raw: unknown): unknown => {
+    if (typeof raw !== 'string') return raw
+
+    try {
+      return JSON.parse(raw)
+    } catch (cause) {
+      throw new DecoderError('Field is invalid', { cause })
+    }
+  }
+
+  /**
+   * The packet class it builds
+   */
+  private readonly type: SchemaType<P>
+
+  /**
+   * Field names in schema order
+   */
+  private readonly names: string[]
+
+  /**
+   * Whether each field may be left out
+   */
+  private readonly optional: boolean[]
+
+  /**
+   * Whether each field's name is also on every object's prototype
+   */
+  private readonly inherited: boolean[]
+
+  /**
+   * How each field is read
+   */
+  private readonly reads: Read[]
+
+  /**
+   * How each field is written
+   */
+  private readonly writes: Write[]
+
+  /**
+   * @param type the packet class it builds
+   */
+  private constructor(type: SchemaType<P>) {
+    this.type = type
+    this.names = []
+    this.optional = []
+    this.inherited = []
+    this.reads = []
+    this.writes = []
+  }
+
+  /**
+   * Compiles a packet class and every packet nested in it
+   * @param type the packet class
+   * @param style how leaves look
+   * @param known shapes compiled so far, for packets that hold themselves
+   */
+  public static of<P>(
+    type: SchemaType<P>,
+    style: TreeStyle,
+    known: Map<unknown, TreeShape<unknown>> = new Map<
+      unknown,
+      TreeShape<unknown>
+    >(),
+  ): TreeShape<P> {
+    const found = known.get(type)
+    if (found !== undefined) return found as TreeShape<P>
+
+    const shape = new TreeShape<P>(type)
+    known.set(type, shape)
+
+    for (const entry of type.schema.entries) {
+      shape.compile(entry, style, known)
+    }
+
+    return shape
+  }
+
+  /**
+   * Whether a value is a plain object a format handed back
+   * @param raw anything parsed off the wire
+   */
+  public static plain(raw: unknown): raw is Record<string, unknown> {
+    if (typeof raw !== 'object' || raw === null) return false
+
+    const prototype: unknown = Object.getPrototypeOf(raw)
+    return prototype === Object.prototype || prototype === null
+  }
+
+  /**
+   * Reads a whole packet, checking every rule and refusing strangers
+   * @param raw a plain object off the wire
+   * @param skip a key the format uses itself, or null
+   */
+  public read(raw: unknown, skip: string | null = null): P {
+    if (!TreeShape.plain(raw)) throw new DecoderError('Packet is invalid')
+
+    const names = this.names
+    const reads = this.reads
+    const values: Record<string, unknown> = {}
+    let found = skip !== null && raw[skip] !== undefined ? 1 : 0
+
+    for (let index = 0; index < reads.length; index++) {
+      const name = names[index] ?? ''
+      const read = reads[index]
+      if (read === undefined) continue
+
+      const value =
+        this.inherited[index] === true && !Object.hasOwn(raw, name)
+          ? undefined
+          : raw[name]
+      if (value !== undefined) found += 1
+      else if (this.optional[index] !== true) {
+        throw new DecoderError('Field is missing')
+      }
+
+      values[name] = read(value)
+    }
+
+    if (Object.keys(raw).length !== found) {
+      throw new DecoderError('Field is unknown')
+    }
+
+    const packet = this.type.from(values)
+    const reason = this.type.schema.breach(packet as object)
+    if (reason !== null) throw new DecoderError(reason)
+
+    return packet
+  }
+
+  /**
+   * Writes a whole packet's fields onto a plain object, refusing values that break a rule
+   * @param packet what's being sent
+   * @param target where the fields go
+   */
+  public write(packet: object, target: Record<string, unknown>): void {
+    const reason = this.type.schema.breach(packet)
+    if (reason !== null) throw new EncoderError(reason)
+
+    const names = this.names
+    const writes = this.writes
+
+    for (let index = 0; index < writes.length; index++) {
+      const name = names[index] ?? ''
+      const write = writes[index]
+      if (write === undefined) continue
+
+      const value = write(Reflect.get(packet, name))
+      if (value !== undefined) target[name] = value
+    }
+  }
+
+  /**
+   * Adds one field's steps
+   * @param entry the field and its name
+   * @param style how leaves look
+   * @param known shapes compiled so far
+   */
+  private compile(
+    entry: SchemaEntry,
+    style: TreeStyle,
+    known: Map<unknown, TreeShape<unknown>>,
+  ): void {
+    this.names.push(entry.name)
+    this.optional.push(
+      entry.field.kind === 'optional' || entry.field.kind === 'default',
+    )
+    this.inherited.push(entry.name in Object.prototype)
+    this.reads.push(TreeShape.reader(entry.field, style, known))
+    this.writes.push(TreeShape.writer(entry.field, style, known))
+  }
+
+  /**
+   * How a field is read, checked as it comes off the wire
+   * @param field what it holds
+   * @param style how leaves look
+   * @param known shapes compiled so far
+   */
+  private static reader(
+    field: FieldType<unknown>,
+    style: TreeStyle,
+    known: Map<unknown, TreeShape<unknown>>,
+  ): Read {
+    const read = TreeShape.plainReader(field, style, known)
+    if (TreeShape.holder(field)) {
+      if (field.rules.length === 0) return read
+
+      return (raw: unknown): unknown => {
+        const value = read(raw)
+        const reason = field.breach(value)
+        if (reason !== null) throw new DecoderError(reason)
+
+        return value
+      }
+    }
+
+    return (raw: unknown): unknown => {
+      const value = read(raw)
+      const reason = field.refusal(value)
+      if (reason !== null) throw new DecoderError(reason)
+
+      return value
+    }
+  }
+
+  /**
+   * How a field is read, before its rules are checked
+   * @param field what it holds
+   * @param style how leaves look
+   * @param known shapes compiled so far
+   */
+  private static plainReader(
+    field: FieldType<unknown>,
+    style: TreeStyle,
+    known: Map<unknown, TreeShape<unknown>>,
+  ): Read {
+    if (field instanceof NumberField) {
+      return style.text ? TreeShape.decimalText : TreeShape.number
+    }
+
+    if (field instanceof BigIntField) {
+      return style.text ? TreeShape.wholeText : TreeShape.bigint
+    }
+
+    if (field instanceof BooleanField) {
+      return style.text ? TreeShape.flagText : TreeShape.same
+    }
+
+    if (field instanceof TextField || field instanceof ChoiceField) {
+      return TreeShape.same
+    }
+
+    if (field instanceof BytesField) {
+      return style.bytes ? TreeShape.same : TreeShape.base64(field)
+    }
+
+    if (field instanceof ListField) {
+      return TreeShape.listReader(field, style, known)
+    }
+
+    if (field instanceof OptionalField) {
+      const inner = TreeShape.reader(field.inner, style, known)
+      return (raw: unknown): unknown =>
+        raw === null || raw === undefined ? null : inner(raw)
+    }
+
+    if (field instanceof NestedField) {
+      const shape = TreeShape.of<unknown>(field.type, style, known)
+      return (raw: unknown): unknown => shape.read(raw)
+    }
+
+    if (field instanceof CustomField && field.options.parse !== undefined) {
+      return field.options.parse
+    }
+
+    if (field instanceof LiteralField) {
+      const value: unknown = field.value
+      const text = String(value)
+      return style.text
+        ? (raw: unknown): unknown => (raw === text ? value : raw)
+        : TreeShape.same
+    }
+
+    if (TupleField.is(field)) {
+      return TreeShape.tupleReader(field, style, known)
+    }
+
+    if (field instanceof MapField) {
+      return TreeShape.mapReader(field, style, known)
+    }
+
+    if (field instanceof UnionField) {
+      return style.text
+        ? TreeShape.tagReader(field, style, known)
+        : TreeShape.unionReader(field, style, known)
+    }
+
+    if (field instanceof JsonField) {
+      return style.text ? TreeShape.jsonText : TreeShape.same
+    }
+
+    if (FallbackField.is(field)) {
+      const inner = TreeShape.reader(field.inner, style, known)
+      return (raw: unknown): unknown =>
+        raw === undefined ? field.fresh() : inner(raw)
+    }
+
+    if (TransformField.is(field)) {
+      return TreeShape.transformReader(field, style, known)
+    }
+
+    throw new Error('Field has no text form')
+  }
+
+  /**
+   * How a field is written, after its rules are checked
+   * @param field what it holds
+   * @param style how leaves look
+   * @param known shapes compiled so far
+   */
+  private static writer(
+    field: FieldType<unknown>,
+    style: TreeStyle,
+    known: Map<unknown, TreeShape<unknown>>,
+  ): Write {
+    if (TransformField.is(field)) {
+      return TreeShape.transformWriter(field, style, known)
+    }
+
+    const write = TreeShape.plainWriter(field, style, known)
+    if (field.kind === 'nested' || field.kind === 'union') {
+      return (value: unknown): unknown => {
+        const reason = field.breach(value)
+        if (reason !== null) throw new EncoderError(reason)
+
+        return write(value)
+      }
+    }
+
+    return (value: unknown): unknown => {
+      const reason = field.refusal(value)
+      if (reason !== null) throw new EncoderError(reason)
+
+      return write(value)
+    }
+  }
+
+  /**
+   * How a field is written, once its value is known to fit
+   * @param field what it holds
+   * @param style how leaves look
+   * @param known shapes compiled so far
+   */
+  private static plainWriter(
+    field: FieldType<unknown>,
+    style: TreeStyle,
+    known: Map<unknown, TreeShape<unknown>>,
+  ): Write {
+    if (field instanceof NumberField || field instanceof BooleanField) {
+      return style.text ? TreeShape.print : TreeShape.same
+    }
+
+    if (field instanceof BigIntField) {
+      return style.text || !style.bigints ? TreeShape.print : TreeShape.same
+    }
+
+    if (field instanceof TextField || field instanceof ChoiceField) {
+      return TreeShape.same
+    }
+
+    if (field instanceof BytesField) {
+      return style.bytes ? TreeShape.same : TreeShape.encodeBase64
+    }
+
+    if (field instanceof ListField) {
+      const item = TreeShape.plainWriter(field.item, style, known)
+      return (value: unknown): unknown[] =>
+        (value as readonly unknown[]).map(item)
+    }
+
+    if (field instanceof OptionalField) {
+      const inner = TreeShape.plainWriter(field.inner, style, known)
+      return (value: unknown): unknown =>
+        value === null ? undefined : inner(value)
+    }
+
+    if (field instanceof NestedField) {
+      const shape = TreeShape.of<unknown>(field.type, style, known)
+      return (value: unknown): Record<string, unknown> => {
+        const target: Record<string, unknown> = {}
+
+        shape.write(value as object, target)
+        return target
+      }
+    }
+
+    if (field instanceof CustomField && field.options.serialize !== undefined) {
+      return field.options.serialize
+    }
+
+    if (field instanceof LiteralField) {
+      return style.text ? TreeShape.print : TreeShape.same
+    }
+
+    if (TupleField.is(field)) {
+      const items = field.items.map((item: FieldType<unknown>): Write =>
+        TreeShape.plainWriter(item, style, known),
+      )
+      return (value: unknown): unknown[] =>
+        (value as readonly unknown[]).map(
+          (each: unknown, index: number): unknown => items[index]?.(each),
+        )
+    }
+
+    if (field instanceof MapField) {
+      return TreeShape.mapWriter(field, style, known)
+    }
+
+    if (field instanceof UnionField) {
+      return TreeShape.unionWriter(field, style, known)
+    }
+
+    if (field instanceof JsonField) {
+      return style.text
+        ? (value: unknown): string => JSON.stringify(value)
+        : TreeShape.same
+    }
+
+    if (FallbackField.is(field)) {
+      return TreeShape.plainWriter(field.inner, style, known)
+    }
+
+    if (TransformField.is(field)) {
+      const inner = TreeShape.plainWriter(field.inner, style, known)
+      const encode = field.encode
+      return (value: unknown): unknown => inner(encode(value))
+    }
+
+    throw new Error('Field has no text form')
+  }
+
+  /**
+   * Whether a field holds others, each checked on its own as it's read
+   * @param field any field
+   */
+  private static holder(field: FieldType<unknown>): boolean {
+    switch (field.kind) {
+      case 'list':
+      case 'tuple':
+      case 'map':
+      case 'union':
+      case 'optional':
+      case 'nested':
+      case 'default':
+      case 'transform':
+        return true
+      default:
+        return false
+    }
+  }
+
+  /**
+   * Reads the wire value, then turns it into the packet's
+   * @param field what it holds
+   * @param style how leaves look
+   * @param known shapes compiled so far
+   */
+  private static transformReader(
+    field: TransformField<unknown, unknown>,
+    style: TreeStyle,
+    known: Map<unknown, TreeShape<unknown>>,
+  ): Read {
+    const inner = TreeShape.reader(field.inner, style, known)
+    const decode = field.decode
+
+    return (raw: unknown): unknown => {
+      const wire = inner(raw)
+
+      let value: unknown
+      try {
+        value = decode(wire)
+      } catch (cause) {
+        throw new DecoderError('Field is invalid', { cause })
+      }
+
+      if (typeof field.wireOf(value) === 'string') {
+        throw new DecoderError('Field is invalid')
+      }
+
+      return value
+    }
+  }
+
+  /**
+   * Encodes a value once, checks both forms, then writes the wire form
+   * @param field what it holds
+   * @param style how leaves look
+   * @param known shapes compiled so far
+   */
+  private static transformWriter(
+    field: TransformField<unknown, unknown>,
+    style: TreeStyle,
+    known: Map<unknown, TreeShape<unknown>>,
+  ): Write {
+    const inner = TreeShape.plainWriter(field.inner, style, known)
+
+    return (value: unknown): unknown => {
+      const found = field.wireOf(value)
+      if (typeof found === 'string') throw new EncoderError(found)
+
+      const reason = field.breach(value)
+      if (reason !== null) throw new EncoderError(reason)
+
+      return inner(found.wire)
+    }
+  }
+
+  /**
+   * Reads a tuple of exactly its length
+   * @param field what it holds
+   * @param style how leaves look
+   * @param known shapes compiled so far
+   */
+  private static tupleReader(
+    field: TupleField<readonly unknown[]>,
+    style: TreeStyle,
+    known: Map<unknown, TreeShape<unknown>>,
+  ): Read {
+    const items = field.items.map((item: FieldType<unknown>): Read =>
+      TreeShape.reader(item, style, known),
+    )
+
+    return (raw: unknown): unknown[] => {
+      if (!Array.isArray(raw) || raw.length !== items.length) {
+        throw new DecoderError('Tuple is invalid')
+      }
+
+      return items.map((item: Read, index: number): unknown =>
+        item((raw as unknown[])[index]),
+      )
+    }
+  }
+
+  /**
+   * Reads a map from an object, or from key and value pairs on text wires
+   * @param field what it holds
+   * @param style how leaves look
+   * @param known shapes compiled so far
+   */
+  private static mapReader(
+    field: MapField<unknown, unknown>,
+    style: TreeStyle,
+    known: Map<unknown, TreeShape<unknown>>,
+  ): Read {
+    const key = TreeShape.reader(field.key, { ...style, text: true }, known)
+    const item = TreeShape.reader(field.value, style, known)
+    const min = field.min
+    const max = field.max ?? Number.MAX_SAFE_INTEGER
+
+    return (raw: unknown): Map<unknown, unknown> => {
+      const pairs = TreeShape.pairs(raw, style)
+      if (pairs.length < min) throw new DecoderError('Map is too short')
+      if (pairs.length > max) throw new DecoderError('Map is too long')
+
+      const entries = new Map<unknown, unknown>()
+      for (const [rawKey, rawValue] of pairs) {
+        if (rawKey === '__proto__') throw new DecoderError('Key is invalid')
+
+        const each = key(rawKey)
+        if (entries.has(each)) throw new DecoderError('Key is repeated')
+
+        entries.set(each, item(rawValue))
+      }
+
+      return entries
+    }
+  }
+
+  /**
+   * A raw map's keys and values
+   * @param raw an object, or a list of pairs on text wires
+   * @param style how leaves look
+   */
+  private static pairs(
+    raw: unknown,
+    style: TreeStyle,
+  ): readonly (readonly [unknown, unknown])[] {
+    if (!style.text) {
+      if (!TreeShape.plain(raw)) throw new DecoderError('Map is invalid')
+
+      return Object.keys(raw).map(
+        (key: string): readonly [unknown, unknown] => [key, raw[key]],
+      )
+    }
+
+    if (!Array.isArray(raw)) throw new DecoderError('Map is invalid')
+
+    return (raw as unknown[]).map(
+      (pair: unknown): readonly [unknown, unknown] => {
+        if (!Array.isArray(pair) || pair.length !== 2) {
+          throw new DecoderError('Map is invalid')
+        }
+
+        return [pair[0] as unknown, pair[1] as unknown]
+      },
+    )
+  }
+
+  /**
+   * Writes a map as an object, or as key and value pairs on text wires
+   * @param field what it holds
+   * @param style how leaves look
+   * @param known shapes compiled so far
+   */
+  private static mapWriter(
+    field: MapField<unknown, unknown>,
+    style: TreeStyle,
+    known: Map<unknown, TreeShape<unknown>>,
+  ): Write {
+    const key = TreeShape.plainWriter(
+      field.key,
+      { ...style, text: true },
+      known,
+    )
+    const item = TreeShape.plainWriter(field.value, style, known)
+
+    if (style.text) {
+      return (value: unknown): unknown[][] =>
+        [...(value as ReadonlyMap<unknown, unknown>)].map(
+          ([each, entry]: [unknown, unknown]): unknown[] => [
+            key(each),
+            item(entry),
+          ],
+        )
+    }
+
+    return (value: unknown): Record<string, unknown> => {
+      const target: Record<string, unknown> = {}
+      for (const [each, entry] of value as ReadonlyMap<unknown, unknown>) {
+        target[String(key(each))] = item(entry)
+      }
+
+      return target
+    }
+  }
+
+  /**
+   * Reads a union whose value says which member it is
+   * @param field what it holds
+   * @param style how leaves look
+   * @param known shapes compiled so far
+   */
+  private static tagReader(
+    field: UnionField<unknown>,
+    style: TreeStyle,
+    known: Map<unknown, TreeShape<unknown>>,
+  ): Read {
+    const members = field.members.map((member: FieldType<unknown>): Read =>
+      TreeShape.reader(member, style, known),
+    )
+
+    return (raw: unknown): unknown => {
+      const member = raw instanceof TreeTag ? members[raw.index] : undefined
+      if (member === undefined || !(raw instanceof TreeTag)) {
+        throw new DecoderError('Union is invalid')
+      }
+
+      return member(raw.value)
+    }
+  }
+
+  /**
+   * Reads a union by the shape of its value
+   * @param field what it holds
+   * @param style how leaves look
+   * @param known shapes compiled so far
+   */
+  private static unionReader(
+    field: UnionField<unknown>,
+    style: TreeStyle,
+    known: Map<unknown, TreeShape<unknown>>,
+  ): Read {
+    const lists: Read[] = []
+    const objects: FieldType<unknown>[] = []
+    const scalars: FieldType<unknown>[] = []
+
+    for (const member of field.members) {
+      const kind = TransformField.wire(member).kind
+      if (kind === 'nested' || kind === 'map') {
+        objects.push(member)
+        continue
+      }
+
+      if (kind === 'list' || kind === 'tuple') {
+        lists.push(TreeShape.reader(member, style, known))
+      } else {
+        scalars.push(member)
+      }
+    }
+
+    if (lists.length > 1) throw new Error('Union is ambiguous')
+
+    const list = lists[0] ?? null
+    const object = TreeShape.objectReader(objects, style, known)
+    const scalar = TreeShape.scalarReader(scalars, style, known)
+
+    return (raw: unknown): unknown => {
+      if (Array.isArray(raw)) {
+        if (list === null) throw new DecoderError('Value matches no member')
+        return list(raw)
+      }
+
+      if (TreeShape.plain(raw)) {
+        if (object === null) throw new DecoderError('Value matches no member')
+        return object(raw)
+      }
+
+      return scalar(raw)
+    }
+  }
+
+  /**
+   * Reads whichever scalar member takes a value first, looking literals and choices up directly
+   * @param members the members that aren't lists or objects
+   * @param style how leaves look
+   * @param known shapes compiled so far
+   */
+  private static scalarReader(
+    members: readonly FieldType<unknown>[],
+    style: TreeStyle,
+    known: Map<unknown, TreeShape<unknown>>,
+  ): Read {
+    const probes = members.map((member: FieldType<unknown>): Probe =>
+      TreeShape.probe(member, style, known),
+    )
+    const keyed = new Map<unknown, Probe>()
+    const open: Probe[] = []
+
+    for (let index = 0; index < members.length; index++) {
+      const member = members[index]
+      const probe = probes[index]
+      if (member === undefined || probe === undefined) continue
+
+      const values = TreeShape.values(member)
+      if (values === null) {
+        open.push(probe)
+        continue
+      }
+
+      for (const value of values) {
+        const first = probes.find(
+          (each: Probe): boolean => each(value) !== TreeShape.miss,
+        )
+        if (first !== undefined && !keyed.has(value)) keyed.set(value, first)
+      }
+    }
+
+    return (raw: unknown): unknown => {
+      const direct = keyed.get(raw)
+      const value =
+        direct === undefined ? TreeShape.first(open, raw) : direct(raw)
+      if (value === TreeShape.miss) {
+        throw new DecoderError('Value matches no member')
+      }
+
+      return value
+    }
+  }
+
+  /**
+   * The value the first probe reads, or a miss
+   * @param probes members in order
+   * @param raw what the wire carried
+   */
+  private static first(probes: readonly Probe[], raw: unknown): unknown {
+    for (const probe of probes) {
+      const value = probe(raw)
+      if (value !== TreeShape.miss) return value
+    }
+
+    return TreeShape.miss
+  }
+
+  /**
+   * Every value a literal or choice member can hold, or null for others
+   * @param member a scalar union member
+   */
+  private static values(member: FieldType<unknown>): readonly unknown[] | null {
+    if (member instanceof LiteralField) return [member.value as unknown]
+    if (ChoiceField.is(member)) return member.names
+
+    return null
+  }
+
+  /**
+   * Tries a value as one member, checking it without throwing where it can
+   * @param member a scalar union member
+   * @param style how leaves look
+   * @param known shapes compiled so far
+   */
+  private static probe(
+    member: FieldType<unknown>,
+    style: TreeStyle,
+    known: Map<unknown, TreeShape<unknown>>,
+  ): Probe {
+    if (
+      member.kind === 'transform' ||
+      member.kind === 'custom' ||
+      member instanceof BytesField
+    ) {
+      const read = TreeShape.reader(member, style, known)
+      return (raw: unknown): unknown => {
+        try {
+          return read(raw)
+        } catch (error) {
+          if (error instanceof DecoderError) return TreeShape.miss
+          throw error
+        }
+      }
+    }
+
+    const plain = TreeShape.plainReader(member, style, known)
+    return (raw: unknown): unknown => {
+      const value = plain(raw)
+      return member.refusal(value) === null ? value : TreeShape.miss
+    }
+  }
+
+  /**
+   * Reads whichever object member a raw object is, or null for none
+   * @param members the members held as objects
+   * @param style how leaves look
+   * @param known shapes compiled so far
+   */
+  private static objectReader(
+    members: readonly FieldType<unknown>[],
+    style: TreeStyle,
+    known: Map<unknown, TreeShape<unknown>>,
+  ): Read | null {
+    const only = members.length === 1 ? members[0] : undefined
+    if (only !== undefined) return TreeShape.reader(only, style, known)
+    if (members.length === 0) return null
+
+    const nested = members.filter(
+      (member: FieldType<unknown>): member is NestedField<unknown> =>
+        member instanceof NestedField,
+    )
+    if (nested.length !== members.length) throw new Error('Union is ambiguous')
+
+    const tag = TreeShape.discriminator(nested)
+    if (tag === null) throw new Error('Union is ambiguous')
+
+    const readers = new Map<unknown, Read>()
+    for (const [value, member] of tag.members) {
+      readers.set(value, TreeShape.reader(member, style, known))
+    }
+
+    return (raw: unknown): unknown => {
+      const read = readers.get((raw as Record<string, unknown>)[tag.key])
+      if (read === undefined) throw new DecoderError('Value matches no member')
+
+      return read(raw)
+    }
+  }
+
+  /**
+   * A literal field every packet has under one name with its own value, or null
+   * @param members packets a union can be
+   */
+  private static discriminator(
+    members: readonly NestedField<unknown>[],
+  ): Discriminator | null {
+    const first = members[0]
+    if (first === undefined) return null
+
+    for (const entry of first.type.schema.entries) {
+      if (!(entry.field instanceof LiteralField)) continue
+
+      const found = new Map<unknown, NestedField<unknown>>()
+      for (const member of members) {
+        const field = member.type.schema.entries.find(
+          (each: SchemaEntry): boolean => each.name === entry.name,
+        )?.field
+        if (!(field instanceof LiteralField)) break
+
+        found.set(field.value, member)
+      }
+
+      if (found.size === members.length) {
+        return { key: entry.name, members: found }
+      }
+    }
+
+    return null
+  }
+
+  /**
+   * Writes the member a value fits, tagged on text wires
+   * @param field what it holds
+   * @param style how leaves look
+   * @param known shapes compiled so far
+   */
+  private static unionWriter(
+    field: UnionField<unknown>,
+    style: TreeStyle,
+    known: Map<unknown, TreeShape<unknown>>,
+  ): Write {
+    const members = field.members.map((member: FieldType<unknown>): Write =>
+      TreeShape.plainWriter(member, style, known),
+    )
+
+    return (value: unknown): unknown => {
+      const index = field.pick(value)
+      const member = members[index]
+      if (member === undefined) {
+        throw new EncoderError('Value matches no member')
+      }
+
+      return style.text ? TreeTag.of(index, member(value)) : member(value)
+    }
+  }
+
+  /**
+   * Reads base64 text, refusing text too long for the field before decoding it
+   * @param field the bytes field
+   */
+  private static base64(field: BytesField): Read {
+    const longest =
+      field.max === null
+        ? Number.MAX_SAFE_INTEGER
+        : 4 * Math.ceil(field.max / 3)
+
+    return (raw: unknown): unknown => {
+      if (typeof raw !== 'string') return raw
+      if (raw.length > longest) throw new DecoderError('Bytes are too long')
+
+      try {
+        return Uint8Array.fromBase64(raw)
+      } catch (cause) {
+        throw new DecoderError('Bytes are invalid', { cause })
+      }
+    }
+  }
+
+  /**
+   * Reads a list, refusing a bad count before any item
+   * @param field the list
+   * @param style how leaves look
+   * @param known shapes compiled so far
+   */
+  private static listReader(
+    field: ListField<unknown>,
+    style: TreeStyle,
+    known: Map<unknown, TreeShape<unknown>>,
+  ): Read {
+    const item = TreeShape.reader(field.item, style, known)
+    const min = field.min
+    const max = field.max ?? Number.MAX_SAFE_INTEGER
+
+    return (raw: unknown): unknown[] => {
+      if (!Array.isArray(raw)) throw new DecoderError('List is invalid')
+      if (raw.length < min) throw new DecoderError('List is too short')
+      if (raw.length > max) throw new DecoderError('List is too long')
+
+      return (raw as unknown[]).map(item)
+    }
+  }
+}
+
+export { TreeTag } from './tag/index.ts'
