@@ -103,7 +103,6 @@ export {
   MemoryLimitStore,
   RateLimit,
   RedisLimitStore,
-  requires,
 } from './guard/index.ts'
 export type {
   Guard,

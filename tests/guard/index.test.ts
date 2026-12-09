@@ -15,7 +15,6 @@ import {
   RedisLimitStore,
   Session,
   on,
-  requires,
   when,
   type LimitStore,
   type RedisLimitClient,
@@ -742,7 +741,7 @@ test('enforces version and feature requirements with requires on methods and cla
      * @param packet chat line
      */
     @on<Chat>(Chat)
-    @requires({
+    @Guards.requires({
       /**
        * Minimum version
        */
@@ -758,7 +757,7 @@ test('enforces version and feature requirements with requires on methods and cla
      * @param packet voice frame
      */
     @on<Voice>(Voice)
-    @requires({
+    @Guards.requires({
       /**
        * Minimum version
        */
@@ -795,7 +794,7 @@ test('enforces version and feature requirements with requires on methods and cla
    * Class-level requires for replay support
    * @class
    */
-  @requires({
+  @anonymous.requires({
     /**
      * Required feature
      */
@@ -922,11 +921,11 @@ test('enforces version and feature requirements with requires on methods and cla
   expect<number[]>(modernReplays.ids).toEqual([9])
   expect<string[]>(modernRoutes.refused).toEqual(['Voice requires upgrade'])
 
-  expect<() => unknown>((): unknown => requires({})).toThrow(
+  expect<() => unknown>((): unknown => Guards.requires({})).toThrow(
     'Requirement is missing',
   )
   expect<() => unknown>((): unknown =>
-    requires({
+    Guards.requires({
       /**
        * Zero is invalid
        */
@@ -934,7 +933,7 @@ test('enforces version and feature requirements with requires on methods and cla
     }),
   ).toThrow('Version is invalid')
   expect<() => unknown>((): unknown =>
-    requires({
+    Guards.requires({
       /**
        * Empty feature is invalid
        */
@@ -942,7 +941,7 @@ test('enforces version and feature requirements with requires on methods and cla
     }),
   ).toThrow('Feature is invalid')
   expect<() => unknown>((): unknown =>
-    requires({
+    Guards.requires({
       /**
        * Empty feature entry is invalid
        */
@@ -950,7 +949,7 @@ test('enforces version and feature requirements with requires on methods and cla
     }),
   ).toThrow('Feature is invalid')
   expect<() => unknown>((): unknown =>
-    requires({
+    Guards.requires({
       /**
        * Valid version
        */

@@ -1,5 +1,5 @@
 import type { Session } from '../../dispatch/session/index.ts'
-import { Guards, type Guard, type GuardDecorator } from '../table/index.ts'
+import type { Guard } from '../table/index.ts'
 
 /**
  * Version or feature terms a route demands before running
@@ -30,7 +30,7 @@ export type RequiresOptions = {
  * Builds version and feature guards for routes and handler classes
  * @class
  */
-class Requirement {
+export class Requirement {
   /**
    * Default refusal reason for an old or unnegotiated version
    */
@@ -149,10 +149,3 @@ class Requirement {
     return null
   }
 }
-
-/**
- * Turns packets away from a route or class unless the handshake agreed on the required version and features
- * @param options minimum version and required features
- */
-export const requires = (options: RequiresOptions): GuardDecorator =>
-  Guards.shared.decorator<unknown>(Guards.fixed(Requirement.check(options)))

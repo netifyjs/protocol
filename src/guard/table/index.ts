@@ -4,6 +4,7 @@ import {
   type LimitOptions,
   type LimitWindow,
 } from '../limit/index.ts'
+import { Requirement, type RequiresOptions } from '../requires/index.ts'
 
 /**
  * Why a packet is turned away, or null to let it through
@@ -123,6 +124,16 @@ export class Guards {
   }
 
   /**
+   * Turns packets away unless the handshake agreed on the given version and features
+   * @param options minimum version and required features
+   */
+  public static requires(options: RequiresOptions): GuardDecorator {
+    return Guards.shared.decorator<unknown>(
+      Guards.fixed(Requirement.check(options)),
+    )
+  }
+
+  /**
    * Every guard a method was decorated with
    * @param method any value found on a handler
    */
@@ -194,4 +205,11 @@ export class GuardScope<U = unknown> {
     options: LimitOptions<P, U> = {},
   ): GuardDecorator<P> =>
     this.table.decorator<P>(RateLimit.plan<P, U>(count, per, options))
+
+  /**
+   * Turns packets away unless the handshake agreed on the given version and features
+   * @param options minimum version and required features
+   */
+  public readonly requires = (options: RequiresOptions): GuardDecorator =>
+    this.table.decorator<unknown>(Guards.fixed(Requirement.check(options)))
 }
