@@ -1,6 +1,8 @@
 import { describe, expect, test } from 'bun:test'
 
 import {
+  AttributeKey,
+  ByteBuf,
   Channel,
   InboundHandlerAdapter,
   type HandlerContext,
@@ -8,13 +10,17 @@ import {
 } from '@netifyjs/netify'
 
 import {
+  type BinaryCodec,
+  BinaryProtocol,
+  Field,
   Opened,
+  Packet,
   PacketDispatcher,
+  Session,
   keyed,
   on,
   when,
   type MiddlewareContext,
-  type Session,
 } from '../../../src/index.ts'
 import { Notes } from '../../fixtures/tally/index.ts'
 
@@ -466,5 +472,128 @@ describe('PacketDispatcher', (): void => {
       'm1:after:2',
     ])
     expect<string[]>(catcher.errors).toEqual([])
+  })
+
+  test('stores per-session attributes lazily and batches sendMany into one flush', async (): Promise<void> => {
+    /**
+     * Small test packet carrying a number
+     * @class
+     */
+    class Tick extends Packet.of({ value: Field.uint16() }) {}
+
+    /**
+     * Transport counting each flush write call
+     * @class
+     */
+    class CountingTransport implements Transport {
+      /**
+       * Made up peer address
+       */
+      public readonly remoteAddress: string = '127.0.0.1'
+
+      /**
+       * Made up peer port
+       */
+      public readonly remotePort: number = 1
+
+      /**
+       * Chunks passed to transport.write
+       */
+      public readonly writes: Uint8Array[]
+
+      /**
+       * Starts empty
+       */
+      public constructor() {
+        this.writes = []
+      }
+
+      /**
+       * Records every written slice
+       * @param bytes outbound chunk
+       */
+      public write(bytes: Uint8Array): number {
+        this.writes.push(bytes.slice())
+        return bytes.length
+      }
+
+      /**
+       * Nothing to end
+       */
+      public end(): void {
+        return
+      }
+
+      /**
+       * Can pause reads
+       */
+      public pause(): boolean {
+        return true
+      }
+
+      /**
+       * Nothing to resume
+       */
+      public resume(): void {
+        return
+      }
+    }
+
+    const protocol = BinaryProtocol.of({
+      /**
+       * Two-byte frame length
+       */
+      length: 2,
+      /**
+       * One-byte opcode
+       */
+      opcode: 1,
+    }).add<Tick>(1, Tick)
+    const transport = new CountingTransport()
+    const channel = new Channel(transport, {
+      /**
+       * Keeps logs out of test output
+       */
+      logger: new Notes(),
+    })
+    channel.pipeline.addLast<BinaryCodec>('codec', protocol.codec())
+    channel.activate()
+
+    const session = Session.of<unknown>(channel)
+    const tokenKey = new AttributeKey<string>('token')
+    expect<string | null>(session.attributes.get<string>(tokenKey)).toBeNull()
+    session.attributes.set<string>(tokenKey, 'abc')
+    expect<string | null>(session.attributes.get<string>(tokenKey)).toBe('abc')
+    expect<boolean>(channel.attributes.has<string>(tokenKey)).toBe(false)
+
+    session.sendMany([])
+    await channel.flushed()
+    expect<number>(transport.writes.length).toBe(0)
+
+    session.sendMany([Tick.of({ value: 10 })])
+    await channel.flushed()
+    expect<number>(transport.writes.length).toBe(1)
+
+    session.sendMany([
+      Tick.of({ value: 20 }),
+      Tick.of({ value: 30 }),
+      Tick.of({ value: 40 }),
+    ])
+    await channel.flushed()
+    expect<number>(transport.writes.length).toBe(2)
+
+    const batch = transport.writes[1]
+    if (batch === undefined) throw new Error('Batch write is missing')
+
+    const buffer = ByteBuf.wrap(batch)
+    const decoded: number[] = []
+    while (buffer.readableBytes > 0) {
+      const next = protocol.decode(buffer) as Tick | null
+      if (next === null) break
+
+      decoded.push(next.value)
+    }
+
+    expect<number[]>(decoded).toEqual([20, 30, 40])
   })
 })

@@ -29,19 +29,34 @@ export type Guard = (session: Session, packet: unknown) => Verdict
 export type GuardPlan = (label: string, slot?: number) => Guard
 
 /**
- * Decorator that puts a guard in front of a handler
+ * Constructor of any handler class
  */
-export type GuardDecorator<P> = <
-  T extends object,
-  S extends Session,
-  Q extends P,
->(
-  method: (this: T, session: S, packet: Q) => unknown,
-  context: ClassMethodDecoratorContext<T>,
-) => void
+export type GuardTarget = abstract new (...args: never[]) => object
 
 /**
- * Remembers which guards sit in front of which methods
+ * Decorator that puts a guard in front of a handler method or class
+ */
+export type GuardDecorator<P = unknown> = {
+  /**
+   * Puts a guard in front of a handler method
+   * @param method decorated handler method
+   * @param context method decorator metadata
+   */
+  <T extends object, S extends Session, Q extends P>(
+    method: (this: T, session: S, packet: Q) => unknown,
+    context: ClassMethodDecoratorContext<T>,
+  ): void
+
+  /**
+   * Puts a guard in front of every packet route on a handler class
+   * @param target decorated handler class
+   * @param context class decorator metadata
+   */
+  <T extends GuardTarget>(target: T, context: ClassDecoratorContext<T>): void
+}
+
+/**
+ * Remembers which guards sit in front of which methods and classes
  * @class
  */
 export class Guards {
@@ -56,10 +71,16 @@ export class Guards {
   private readonly table: Map<unknown, GuardPlan[]>
 
   /**
+   * Guard plans by handler class, in the order they're written
+   */
+  private readonly classes: Map<unknown, GuardPlan[]>
+
+  /**
    * Starts with nothing guarded
    */
   private constructor() {
     this.table = new Map<unknown, GuardPlan[]>()
+    this.classes = new Map<unknown, GuardPlan[]>()
   }
 
   /**
@@ -79,25 +100,37 @@ export class Guards {
   }
 
   /**
-   * Builds a decorator that puts one guard in front of a method
+   * Every guard a handler class was decorated with
+   * @param target handler class constructor
+   */
+  public classPlans(target: unknown): readonly GuardPlan[] {
+    return this.classes.get(target) ?? []
+  }
+
+  /**
+   * Builds a decorator that puts one guard in front of a method or class
    * @param plan builds the guard for each handler
    */
-  public decorator<P>(plan: GuardPlan): GuardDecorator<P> {
-    return <T extends object, S extends Session, Q extends P>(
-      method: (this: T, session: S, packet: Q) => unknown,
+  public decorator<P = unknown>(plan: GuardPlan): GuardDecorator<P> {
+    const apply = (
+      target: unknown,
+      context: ClassMethodDecoratorContext | ClassDecoratorContext,
     ): void => {
-      const plans = this.table.get(method) ?? []
+      const store = context.kind === 'class' ? this.classes : this.table
+      const plans = store.get(target) ?? []
       plans.unshift(plan)
-      this.table.set(method, plans)
+      store.set(target, plans)
     }
+
+    return apply as GuardDecorator<P>
   }
 }
 
 /**
- * Puts a check of your own in front of a handler
+ * Puts a check of your own in front of a handler or class
  * @param check why a packet is turned away, or null
  */
-export const guard = <P, U = unknown>(
+export const guard = <P = unknown, U = unknown>(
   check: GuardCheck<P, U>,
 ): GuardDecorator<P> => Guards.shared.decorator<P>(Guards.fixed(check as Guard))
 

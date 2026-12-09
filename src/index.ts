@@ -104,12 +104,14 @@ export {
   RedisLimitStore,
   guard,
   limit,
+  requires,
 } from './guard/index.ts'
 export type {
   Guard,
   GuardCheck,
   GuardDecorator,
   GuardPlan,
+  GuardTarget,
   Handler,
   LimitOptions,
   LimitStore,
@@ -117,6 +119,7 @@ export type {
   RedisLimitClient,
   RedisLimitFailure,
   RedisLimitStoreOptions,
+  RequiresOptions,
   Verdict,
 } from './guard/index.ts'
 export { Arrive, Handoff, Landing, Move } from './handoff/index.ts'
@@ -125,8 +128,15 @@ export { Handshake, Hello, Refused, Welcome } from './handshake/index.ts'
 export type { HandshakeOptions } from './handshake/index.ts'
 export { InvalidPolicy } from './invalid/index.ts'
 export type { InvalidAction, InvalidOptions } from './invalid/index.ts'
+export { PacketRooms } from './rooms/index.ts'
+export type { PacketRoomsOptions, RoomSendOptions } from './rooms/index.ts'
 export { Rpc, RpcReply, RpcRequest } from './rpc/index.ts'
 export type { AskOptions, RpcOptions } from './rpc/index.ts'
+export { ProtocolTest } from './testing/index.ts'
+export type {
+  ProtocolTestOptions,
+  ProtocolTestTransport,
+} from './testing/index.ts'
 export { ReliableCodec } from './reliable/index.ts'
 export type { PacketLanes } from './reliable/index.ts'
 export { JsonProtocol } from './json/index.ts'

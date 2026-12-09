@@ -31,6 +31,36 @@ import { Routes, type Keyed, type Route } from '../route/index.ts'
 import { Session } from '../session/index.ts'
 
 /**
+ * One discovered route method awaiting registration
+ */
+type DiscoveredRoute = {
+  /**
+   * Method name on the handler instance
+   */
+  readonly name: string
+
+  /**
+   * Route metadata attached to the method
+   */
+  readonly route: Route
+}
+
+/**
+ * One class-level guard plan paired with its owner label
+ */
+type ClassGuardPlan = {
+  /**
+   * Class name used as the base rate limit label
+   */
+  readonly label: string
+
+  /**
+   * Factory building the guard instance
+   */
+  readonly plan: GuardPlan
+}
+
+/**
  * A handler method tied to its instance, with its guards in front
  */
 type Bound = Handler
@@ -148,9 +178,13 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
    */
   public add<T extends object>(handler: T): this {
     const seen = new Set<string>()
+    const prototypes: object[] = []
+    const discovered: DiscoveredRoute[] = []
+    let packetRoutes = 0
     let prototype: unknown = Object.getPrototypeOf(handler)
 
     while (typeof prototype === 'object' && prototype !== null) {
+      prototypes.push(prototype)
       for (const name of Object.getOwnPropertyNames(prototype)) {
         if (seen.has(name)) continue
 
@@ -167,11 +201,35 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
           continue
         }
 
+        if (route.event && Guards.shared.plans(route.method).length > 0) {
+          throw new Error('Event cannot be guarded')
+        }
+
         seen.add(name)
-        this.register(handler, name, route)
+        discovered.push({ name, route })
+        if (!route.event) packetRoutes += 1
       }
 
       prototype = Object.getPrototypeOf(prototype)
+    }
+
+    const classPlans = this.collectClassPlans(prototypes, handler)
+    if (classPlans.length > 0 && packetRoutes === 0) {
+      throw new Error('Guard needs a route')
+    }
+
+    const classGuards: Guard[] = []
+    for (const entry of classPlans) {
+      classGuards.push(this.buildGuard(entry.plan, entry.label))
+    }
+
+    for (const entry of discovered) {
+      this.register(
+        handler,
+        entry.name,
+        entry.route,
+        entry.route.event ? [] : classGuards,
+      )
     }
 
     return this
@@ -1254,12 +1312,62 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   }
 
   /**
+   * Collects class-level guard plans from base classes down to the concrete class
+   * @param prototypes prototype chain from derived to base
+   * @param handler instance being registered
+   */
+  private collectClassPlans(
+    prototypes: readonly object[],
+    handler: object,
+  ): ClassGuardPlan[] {
+    const collected: ClassGuardPlan[] = []
+    for (let index = prototypes.length - 1; index >= 0; index--) {
+      const current = prototypes[index]
+      if (current === undefined) continue
+
+      const descriptor = Object.getOwnPropertyDescriptor(current, 'constructor')
+      const target: unknown = descriptor?.value
+      if (typeof target !== 'function') continue
+
+      const plans = Guards.shared.classPlans(target)
+      if (plans.length === 0) continue
+
+      const label =
+        target.name.length > 0 ? target.name : handler.constructor.name
+      for (const plan of plans) {
+        collected.push({ label, plan })
+      }
+    }
+
+    return collected
+  }
+
+  /**
+   * Instantiates one guard plan with a unique label and session meter slot
+   * @param plan factory building the guard
+   * @param base owner name for rate limit keys
+   */
+  private buildGuard(plan: GuardPlan, base: string): Guard {
+    if (plan.length === 0) return plan(base)
+
+    const seen = this.labels.get(base) ?? 0
+    this.labels.set(base, seen + 1)
+    return plan(seen === 0 ? base : `${base}#${String(seen)}`, this.slots++)
+  }
+
+  /**
    * Files one method under its packet class and key
    * @param handler the instance it runs on
    * @param name the method's name, looked up on the instance
    * @param route what the method answers to
+   * @param classGuards class-level guards prepended for packet routes
    */
-  private register(handler: object, name: string, route: Route): void {
+  private register(
+    handler: object,
+    name: string,
+    route: Route,
+    classGuards: readonly Guard[],
+  ): void {
     const method: unknown = Reflect.get(handler, name)
     const target: Route['method'] =
       typeof method === 'function' ? (method as Route['method']) : route.method
@@ -1272,16 +1380,14 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     }
 
     const base = `${handler.constructor.name}.${name}`
-    const bound = GuardChain.wrap(
-      call,
-      plans.map((plan: GuardPlan): Guard => {
-        if (plan.length === 0) return plan(base)
-
-        const seen = this.labels.get(base) ?? 0
-        this.labels.set(base, seen + 1)
-        return plan(seen === 0 ? base : `${base}#${String(seen)}`, this.slots++)
-      }),
+    const methodGuards = plans.map((plan: GuardPlan): Guard =>
+      this.buildGuard(plan, base),
     )
+    const guards =
+      classGuards.length === 0
+        ? methodGuards
+        : [...classGuards, ...methodGuards]
+    const bound = GuardChain.wrap(call, guards)
     this.lastType = null
     this.lastKeys = null
     this.lastTyped = null

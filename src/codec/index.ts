@@ -162,6 +162,29 @@ export abstract class PacketCodec<O = unknown>
    * @param message anything heading out
    */
   public sendDirect(channel: Channel, message: unknown): boolean {
+    return this.encodeDirect(channel, message, true)
+  }
+
+  /**
+   * Stages a packet straight into the socket slab without flushing, false if fallback is needed
+   * @param channel connection to write onto
+   * @param message anything heading out
+   */
+  public stageDirect(channel: Channel, message: unknown): boolean {
+    return this.encodeDirect(channel, message, false)
+  }
+
+  /**
+   * Writes a packet straight into the socket slab, optionally flushing afterwards
+   * @param channel connection to write onto
+   * @param message anything heading out
+   * @param flush whether to flush the outbound buffer immediately
+   */
+  private encodeDirect(
+    channel: Channel,
+    message: unknown,
+    flush: boolean,
+  ): boolean {
     const writer = this.direct
     if (writer === null) return false
 
@@ -193,8 +216,7 @@ export abstract class PacketCodec<O = unknown>
     }
 
     if (taken < 0) return false
-
-    channel.flushDirect()
+    if (flush) channel.flushDirect()
     return true
   }
 

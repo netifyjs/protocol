@@ -5,6 +5,7 @@ import { EmbeddedChannel } from '@netifyjs/netify'
 import {
   Blocked,
   Field,
+  Hello,
   JsonProtocol,
   MemoryLimitStore,
   Opened,
@@ -15,6 +16,7 @@ import {
   guard,
   limit,
   on,
+  requires,
   when,
   type LimitStore,
   type RedisLimitClient,
@@ -511,4 +513,443 @@ test('enforces weighted rate limits on session meters, memory store and Redis st
         onError: 'bogus' as 'deny',
       }),
   ).toThrow('Limit error policy is invalid')
+})
+
+test('applies class-level guards and shared limits in inheritance order on packet routes', (): void => {
+  const trace: string[] = []
+
+  /**
+   * Second packet type sharing a controller budget
+   * @class
+   */
+  class Action extends Packet.of({ kind: Field.string({ max: 16 }) }) {}
+
+  /**
+   * Base controller with a shared rate limit and login guard
+   * @class
+   */
+  @guard<unknown, string>((session: Session<string>): string | null => {
+    trace.push('base')
+    return session.user === null ? 'Login is needed' : null
+  })
+  @limit<unknown, string>(2, 500)
+  class BaseController {
+    /**
+     * Notes each accepted route call
+     */
+    public readonly handled: string[]
+
+    /**
+     * Notes each blocked packet with its reason
+     */
+    public readonly refused: string[]
+
+    /**
+     * Counts Opened events
+     */
+    public openedCount: number
+
+    /**
+     * Starts empty
+     */
+    public constructor() {
+      this.handled = []
+      this.refused = []
+      this.openedCount = 0
+    }
+
+    /**
+     * Event listener left unguarded by class decorators
+     */
+    @when<Opened>(Opened)
+    public opened(): void {
+      this.openedCount += 1
+    }
+
+    /**
+     * Captures blocked packets
+     * @param session who sent it
+     * @param event blocked details
+     */
+    @when<Blocked>(Blocked)
+    public blocked(session: Session<string>, event: Blocked): void {
+      this.refused.push(event.reason)
+    }
+
+    /**
+     * Handles chat packets under the shared class budget
+     * @param session who sent it
+     * @param packet chat line
+     */
+    @on<Chat>(Chat)
+    public chat(session: Session<string>, packet: Chat): void {
+      this.handled.push(`chat:${packet.text}`)
+    }
+  }
+
+  /**
+   * Subclass adding another class guard and a method guard
+   * @class
+   */
+  @guard<unknown, string>((session: Session<string>): string | null => {
+    trace.push('sub')
+    return session.user === 'banned' ? 'User is banned' : null
+  })
+  class SubController extends BaseController {
+    /**
+     * Handles actions with a method guard after class guards
+     * @param session who sent it
+     * @param packet requested action
+     */
+    @on<Action>(Action)
+    @guard<Action, string>(
+      (_session: Session<string>, packet: Action): string | null => {
+        trace.push('method')
+        return packet.kind === 'forbidden' ? 'Action is forbidden' : null
+      },
+    )
+    public action(session: Session<string>, packet: Action): void {
+      this.handled.push(`action:${packet.kind}`)
+    }
+  }
+
+  const wired = JsonProtocol.of()
+    .add<Chat>('chat', Chat)
+    .add<Action>('action', Action)
+  const encode = (packet: object): Uint8Array =>
+    wired.encode(packet) ?? new Uint8Array()
+
+  const controller = new SubController()
+  const channel = EmbeddedChannel.of(
+    wired.codec(),
+    PacketDispatcher.of<string>().add<SubController>(controller),
+  )
+
+  expect<number>(controller.openedCount).toBe(1)
+
+  channel.writeInbound(encode(Action.of({ kind: 'jump' })))
+  expect<string[]>(controller.refused).toEqual(['Login is needed'])
+  expect<string[]>(trace).toEqual(['base'])
+
+  Session.of<string>(channel).user = 'ada'
+  trace.length = 0
+
+  channel.writeInbound(
+    encode(Chat.of({ room: 1, text: 'one' })),
+    encode(Action.of({ kind: 'jump' })),
+    encode(Chat.of({ room: 1, text: 'over' })),
+  )
+
+  expect<string[]>(controller.handled).toEqual(['chat:one', 'action:jump'])
+  expect<string[]>(controller.refused).toEqual([
+    'Login is needed',
+    'Rate is limited',
+  ])
+  expect<string[]>(trace).toEqual([
+    'base',
+    'sub',
+    'base',
+    'sub',
+    'method',
+    'base',
+  ])
+
+  /**
+   * Guarded class with only an event listener and no packet routes
+   * @class
+   */
+  @guard((): string | null => null)
+  class EventsOnly {
+    /**
+     * Event listener alone cannot satisfy a class guard
+     */
+    @when<Opened>(Opened)
+    public opened(): void {
+      return
+    }
+  }
+
+  /**
+   * Rate-limited class with no routed methods
+   * @class
+   */
+  @limit(1, 'second')
+  class EmptyGuarded {
+    /**
+     * Plain helper method without a route
+     */
+    public helper(): void {
+      return
+    }
+  }
+
+  expect<() => void>((): void => {
+    PacketDispatcher.of<unknown>().add<EventsOnly>(new EventsOnly())
+  }).toThrow('Guard needs a route')
+  expect<() => void>((): void => {
+    PacketDispatcher.of<unknown>().add<EmptyGuarded>(new EmptyGuarded())
+  }).toThrow('Guard needs a route')
+})
+
+test('enforces version and feature requirements with requires on methods and classes', (): void => {
+  /**
+   * Voice packet needing both version 2 and voice plus opus features
+   * @class
+   */
+  class Voice extends Packet.of({ data: Field.string({ max: 16 }) }) {}
+
+  /**
+   * Replay packet gated by a class-level requirement
+   * @class
+   */
+  class Replay extends Packet.of({ id: Field.uint32() }) {}
+
+  /**
+   * Method-level requires on version and features
+   * @class
+   */
+  class VoiceRoutes {
+    /**
+     * Accepted packets
+     */
+    public readonly heard: string[]
+
+    /**
+     * Blocked reasons
+     */
+    public readonly refused: string[]
+
+    /**
+     * Starts empty
+     */
+    public constructor() {
+      this.heard = []
+      this.refused = []
+    }
+
+    /**
+     * Requires version 2
+     * @param session connection
+     * @param packet chat line
+     */
+    @on<Chat>(Chat)
+    @requires({
+      /**
+       * Minimum version
+       */
+      version: 2,
+    })
+    public chat(session: Session, packet: Chat): void {
+      this.heard.push(`chat:${packet.text}`)
+    }
+
+    /**
+     * Requires voice and opus features with a custom reason
+     * @param session connection
+     * @param packet voice frame
+     */
+    @on<Voice>(Voice)
+    @requires({
+      /**
+       * Minimum version
+       */
+      version: 2,
+      /**
+       * Primary feature
+       */
+      feature: 'voice',
+      /**
+       * Extra features
+       */
+      features: ['opus'],
+      /**
+       * Custom refusal message
+       */
+      reason: 'Voice requires upgrade',
+    })
+    public voice(session: Session, packet: Voice): void {
+      this.heard.push(`voice:${packet.data}`)
+    }
+
+    /**
+     * Captures blocked packets
+     * @param session connection
+     * @param event blocked details
+     */
+    @when<Blocked>(Blocked)
+    public blocked(session: Session, event: Blocked): void {
+      this.refused.push(event.reason)
+    }
+  }
+
+  /**
+   * Class-level requires for replay support
+   * @class
+   */
+  @requires({
+    /**
+     * Required feature
+     */
+    feature: 'replay',
+  })
+  class ReplayRoutes {
+    /**
+     * Accepted replay ids
+     */
+    public readonly ids: number[]
+
+    /**
+     * Starts empty
+     */
+    public constructor() {
+      this.ids = []
+    }
+
+    /**
+     * Records a replay id
+     * @param session connection
+     * @param packet replay request
+     */
+    @on<Replay>(Replay)
+    public replay(session: Session, packet: Replay): void {
+      this.ids.push(packet.id)
+    }
+  }
+
+  const serverProtocol = JsonProtocol.of({
+    /**
+     * Server role
+     */
+    role: 'server',
+  })
+    .add<Chat>('chat', Chat)
+    .add<Voice>('voice', Voice)
+    .add<Replay>('replay', Replay)
+    .versioned({
+      /**
+       * Newest supported version
+       */
+      version: 3,
+      /**
+       * Oldest supported version
+       */
+      oldest: 1,
+      /**
+       * Supported server features
+       */
+      features: ['voice', 'opus', 'replay'],
+    })
+
+  const clientProtocol = JsonProtocol.of({
+    /**
+     * Client role for encoding Hello
+     */
+    role: 'client',
+  })
+    .add<Chat>('chat', Chat)
+    .add<Voice>('voice', Voice)
+    .add<Replay>('replay', Replay)
+    .versioned({
+      /**
+       * Client version
+       */
+      version: 3,
+      /**
+       * Oldest version
+       */
+      oldest: 1,
+      /**
+       * Client features
+       */
+      features: ['voice', 'opus', 'replay'],
+    })
+
+  const encodeClient = (packet: object): Uint8Array =>
+    clientProtocol.encode(packet) ?? new Uint8Array()
+
+  const oldRoutes = new VoiceRoutes()
+  const oldReplays = new ReplayRoutes()
+  const oldChannel = EmbeddedChannel.of(
+    serverProtocol.codec(),
+    PacketDispatcher.of<unknown>()
+      .add<VoiceRoutes>(oldRoutes)
+      .add<ReplayRoutes>(oldReplays),
+  )
+  oldChannel.writeInbound(
+    encodeClient(Hello.of({ newest: 1, oldest: 1, features: [] })),
+    encodeClient(Chat.of({ room: 1, text: 'v1' })),
+    encodeClient(Voice.of({ data: 'a' })),
+    encodeClient(Replay.of({ id: 7 })),
+  )
+
+  expect<string[]>(oldRoutes.heard).toEqual([])
+  expect<number[]>(oldReplays.ids).toEqual([])
+  expect<string[]>(oldRoutes.refused).toEqual([
+    'Version is too old',
+    'Voice requires upgrade',
+    'Feature is missing',
+  ])
+
+  const modernRoutes = new VoiceRoutes()
+  const modernReplays = new ReplayRoutes()
+  const modernChannel = EmbeddedChannel.of(
+    serverProtocol.codec(),
+    PacketDispatcher.of<unknown>()
+      .add<VoiceRoutes>(modernRoutes)
+      .add<ReplayRoutes>(modernReplays),
+  )
+  modernChannel.writeInbound(
+    encodeClient(
+      Hello.of({ newest: 2, oldest: 2, features: ['voice', 'replay'] }),
+    ),
+    encodeClient(Chat.of({ room: 1, text: 'v2' })),
+    encodeClient(Voice.of({ data: 'no-opus' })),
+    encodeClient(Replay.of({ id: 9 })),
+  )
+
+  expect<boolean>(Session.of<unknown>(modernChannel).has('voice')).toBe(true)
+  expect<boolean>(Session.of<unknown>(modernChannel).has('opus')).toBe(false)
+  expect<string[]>(modernRoutes.heard).toEqual(['chat:v2'])
+  expect<number[]>(modernReplays.ids).toEqual([9])
+  expect<string[]>(modernRoutes.refused).toEqual(['Voice requires upgrade'])
+
+  expect<() => unknown>((): unknown => requires({})).toThrow(
+    'Requirement is missing',
+  )
+  expect<() => unknown>((): unknown =>
+    requires({
+      /**
+       * Zero is invalid
+       */
+      version: 0,
+    }),
+  ).toThrow('Version is invalid')
+  expect<() => unknown>((): unknown =>
+    requires({
+      /**
+       * Empty feature is invalid
+       */
+      feature: '',
+    }),
+  ).toThrow('Feature is invalid')
+  expect<() => unknown>((): unknown =>
+    requires({
+      /**
+       * Empty feature entry is invalid
+       */
+      features: ['ok', ''],
+    }),
+  ).toThrow('Feature is invalid')
+  expect<() => unknown>((): unknown =>
+    requires({
+      /**
+       * Valid version
+       */
+      version: 1,
+      /**
+       * Empty reason is invalid
+       */
+      reason: '',
+    }),
+  ).toThrow('Reason is invalid')
 })

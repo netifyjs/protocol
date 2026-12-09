@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from 'bun:test'
 
 import {
+  AttributeKey,
   InboundHandlerAdapter,
   PeerDisconnected,
   ReliableBootstrap,
@@ -463,4 +464,67 @@ test('serializes arriving reliable UDP packets behind async Opened listeners', a
     'chat:first',
     'chat:second',
   ])
+})
+
+test('isolates session attributes per reliable UDP peer and delivers sendMany batches', async (): Promise<void> => {
+  const tagKey = new AttributeKey<string>('tag')
+  const seenTags: string[] = []
+  let nextPeer = 1
+
+  /**
+   * Tags each peer session independently and replies with sendMany
+   * @class
+   */
+  class PeerEcho {
+    /**
+     * Assigns a distinct per-session attribute to each peer
+     * @param session connected peer session
+     */
+    @when<Opened>(Opened)
+    public opened(session: Session): void {
+      session.attributes.set<string>(tagKey, `peer-${String(nextPeer++)}`)
+    }
+
+    /**
+     * Replies with two chat packets via sendMany
+     * @param session peer that sent the packet
+     * @param packet incoming chat line
+     */
+    @on<Chat>(Chat)
+    public chat(session: Session, packet: Chat): void {
+      const tag = session.attributes.get<string>(tagKey) ?? 'missing'
+      seenTags.push(`${tag}:${packet.text}`)
+      session.sendMany([
+        Chat.of({ room: packet.room, text: `${tag}:1` }),
+        Chat.of({ room: packet.room, text: `${tag}:2` }),
+      ])
+    }
+  }
+
+  const server = await new ReliableBootstrap()
+    .handler((channel: DatagramChannel): void => {
+      channel.pipeline
+        .addLast<ReliableCodec>('codec', protocol.reliable(lanes))
+        .addLast<PacketDispatcher>(
+          'dispatcher',
+          PacketDispatcher.of<unknown>().add<PeerEcho>(new PeerEcho()),
+        )
+    })
+    .bind({ hostname })
+  channels.push(server.channel)
+
+  const port = server.channel.localAddress.port
+  const alpha = await Player.join(port)
+  const beta = await Player.join(port)
+  await Bun.sleep(20)
+
+  alpha.server.send(Chat.of({ room: 1, text: 'a' }))
+  beta.server.send(Chat.of({ room: 1, text: 'b' }))
+  while (alpha.inbox.packets.length < 2 || beta.inbox.packets.length < 2) {
+    await Bun.sleep(5)
+  }
+
+  expect<string[]>(seenTags.toSorted()).toEqual(['peer-1:a', 'peer-2:b'])
+  expect<string[]>(alpha.inbox.packets).toEqual(['peer-1:1', 'peer-1:2'])
+  expect<string[]>(beta.inbox.packets).toEqual(['peer-2:1', 'peer-2:2'])
 })

@@ -1,5 +1,6 @@
 import {
   AttributeKey,
+  AttributeMap,
   ByteBuf,
   DecoderError,
   RingQueue,
@@ -204,6 +205,11 @@ export class Session<U = unknown> {
   private directVersion: number
 
   /**
+   * Per-session attribute map allocated on first access, or null
+   */
+  private bag: AttributeMap | null
+
+  /**
    * Starts with nobody logged in
    * @param channel the channel underneath
    * @param peer the reliable UDP peer, or null
@@ -246,6 +252,7 @@ export class Session<U = unknown> {
     this.invalidHits = 0
     this.directCodec = null
     this.directVersion = -1
+    this.bag = null
     this.ending = peer === null ? null : Promise.withResolvers<undefined>()
     this.closed =
       this.ending?.promise ??
@@ -344,6 +351,27 @@ export class Session<U = unknown> {
   }
 
   /**
+   * Whether both ends agreed on a feature
+   * @param feature feature name to check
+   */
+  public has(feature: string): boolean {
+    return this.extras.has(feature)
+  }
+
+  /**
+   * Per-session state shared across handlers and guards
+   */
+  public get attributes(): AttributeMap {
+    let bag = this.bag
+    if (bag === null) {
+      bag = new AttributeMap()
+      this.bag = bag
+    }
+
+    return bag
+  }
+
+  /**
    * Whether the handshake still has to finish
    */
   public get waiting(): boolean {
@@ -423,19 +451,69 @@ export class Session<U = unknown> {
       return
     }
 
+    const codec = this.resolveDirectCodec()
+    if (codec?.sendDirect(this.channel, packet) === true) return
+
+    this.channel.writeAndFlush(packet)
+  }
+
+  /**
+   * Sends a batch of packets, flushing streams once at the end
+   * @param packets ordered packets to encode and deliver
+   */
+  public sendMany(packets: readonly object[]): void {
+    const length = packets.length
+    if (length === 0) return
+
+    if (length === 1) {
+      const first = packets[0]
+      if (first !== undefined) this.send(first)
+      return
+    }
+
+    const link = this.link
+    if (link !== null) {
+      for (let index = 0; index < length; index++) {
+        const packet = packets[index]
+        if (packet !== undefined) link.deliver(this, packet, null)
+      }
+
+      return
+    }
+
+    const codec = this.resolveDirectCodec()
+    for (let index = 0; index < length; index++) {
+      const packet = packets[index]
+      if (packet !== undefined) this.writeOnly(packet, codec)
+    }
+
+    this.channel.flush()
+  }
+
+  /**
+   * Resolves the cached sole outbound codec for direct staging, or null
+   */
+  private resolveDirectCodec(): PacketCodec | null {
     const channel = this.channel
     const version = channel.pipeline.version
-    let codec = this.directCodec
     if (version !== this.directVersion) {
       const attached = PacketCodec.on(channel)
-      codec = attached?.soleOutbound === true ? attached : null
-      this.directCodec = codec
+      this.directCodec = attached?.soleOutbound === true ? attached : null
       this.directVersion = version
     }
 
-    if (codec?.sendDirect(channel, packet) === true) return
+    return this.directCodec
+  }
 
-    channel.writeAndFlush(packet)
+  /**
+   * Stages one packet onto the channel without flushing
+   * @param packet anything the protocol knows how to encode
+   * @param codec sole outbound codec for direct staging, or null
+   */
+  private writeOnly(packet: unknown, codec: PacketCodec | null): void {
+    if (codec?.stageDirect(this.channel, packet) === true) return
+
+    this.channel.write(packet)
   }
 
   /**

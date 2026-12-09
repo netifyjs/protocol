@@ -10,11 +10,14 @@ export type {
   RedisLimitFailure,
   RedisLimitStoreOptions,
 } from './redis/index.ts'
+export { requires } from './requires/index.ts'
+export type { RequiresOptions } from './requires/index.ts'
 export { Guards, guard, limit } from './table/index.ts'
 export type {
   Guard,
   GuardCheck,
   GuardDecorator,
   GuardPlan,
+  GuardTarget,
   Verdict,
 } from './table/index.ts'
