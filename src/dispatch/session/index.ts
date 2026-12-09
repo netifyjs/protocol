@@ -9,7 +9,9 @@ import {
 } from '@netifyjs/netify'
 
 import { PacketCodec } from '../../codec/index.ts'
+import { Arrive, Move } from '../../handoff/packets/index.ts'
 import type { Handoff } from '../../handoff/terms/index.ts'
+import { Hello, Refused, Welcome } from '../../handshake/packets/index.ts'
 import type { Handshake } from '../../handshake/terms/index.ts'
 import type { Protocol } from '../../protocol/index.ts'
 import { RpcReply, RpcRequest } from '../../rpc/packets/index.ts'
@@ -192,6 +194,16 @@ export class Session<U = unknown> {
   private invalidHits: number
 
   /**
+   * Cached sole outbound codec for stream staging, or null
+   */
+  private directCodec: PacketCodec | null
+
+  /**
+   * Pipeline version the cached codec belongs to
+   */
+  private directVersion: number
+
+  /**
    * Starts with nobody logged in
    * @param channel the channel underneath
    * @param peer the reliable UDP peer, or null
@@ -232,6 +244,8 @@ export class Session<U = unknown> {
     this.pendingRpc = null
     this.rpcCloseWired = false
     this.invalidHits = 0
+    this.directCodec = null
+    this.directVersion = -1
     this.ending = peer === null ? null : Promise.withResolvers<undefined>()
     this.closed =
       this.ending?.promise ??
@@ -352,6 +366,7 @@ export class Session<U = unknown> {
     this.agreed = version
     this.extras = new Set<string>(features)
     this.gated = this.claiming || this.leaving
+    if (this.link === null) PacketCodec.on(this.channel)?.markReady()
   }
 
   /**
@@ -403,8 +418,24 @@ export class Session<U = unknown> {
    * @param packet anything the protocol knows how to encode
    */
   public send(packet: unknown): void {
-    if (this.link === null) this.channel.writeAndFlush(packet)
-    else this.link.deliver(this, packet, null)
+    if (this.link !== null) {
+      this.link.deliver(this, packet, null)
+      return
+    }
+
+    const channel = this.channel
+    const version = channel.pipeline.version
+    let codec = this.directCodec
+    if (version !== this.directVersion) {
+      const attached = PacketCodec.on(channel)
+      codec = attached?.soleOutbound === true ? attached : null
+      this.directCodec = codec
+      this.directVersion = version
+    }
+
+    if (codec?.sendDirect(channel, packet) === true) return
+
+    channel.writeAndFlush(packet)
   }
 
   /**
@@ -413,6 +444,10 @@ export class Session<U = unknown> {
    * @param options per-call timeout and abort signal
    */
   public ask<R>(packet: object, options: AskOptions = {}): Promise<R> {
+    if (this.address !== null && this.peer === null) {
+      return Promise.reject(new Error('RPC is not supported on plain UDP'))
+    }
+
     const protocol = this.protocol
     const terms = protocol?.calls ?? null
     if (protocol === null || terms === null) {
@@ -443,7 +478,7 @@ export class Session<U = unknown> {
 
     let body: Uint8Array | null
     try {
-      body = protocol.encode(packet)
+      body = protocol.encodeInner(packet)
     } catch (cause) {
       return Promise.reject(
         cause instanceof Error
@@ -454,6 +489,13 @@ export class Session<U = unknown> {
 
     if (body === null) {
       return Promise.reject(new Error('Packet is unknown'))
+    }
+
+    if (
+      (terms.maxBody !== null && body.length > terms.maxBody) ||
+      body.length > 0xffffffff
+    ) {
+      return Promise.reject(new Error('Request is too large'))
     }
 
     const pending = existing ?? new Map<number, PendingCall>()
@@ -528,7 +570,16 @@ export class Session<U = unknown> {
       },
     })
 
-    this.send(RpcRequest.of({ id, body }))
+    try {
+      this.send(RpcRequest.of({ id, body }))
+    } catch (cause) {
+      pending.delete(id)
+      cleanup()
+      return Promise.reject(
+        cause instanceof Error ? cause : new Error('Send failed', { cause }),
+      )
+    }
+
     return deferred.promise
   }
 
@@ -560,8 +611,9 @@ export class Session<U = unknown> {
     const buffer = ByteBuf.wrap(reply.body)
     let decoded: object | null
     try {
-      decoded = protocol.decode(buffer)
+      decoded = protocol.decodeInner(buffer)
     } catch (cause) {
+      protocol.clearFailurePolicy()
       entry.reject(
         cause instanceof DecoderError
           ? cause
@@ -574,7 +626,12 @@ export class Session<U = unknown> {
       decoded === null ||
       buffer.readableBytes > 0 ||
       decoded instanceof RpcRequest ||
-      decoded instanceof RpcReply
+      decoded instanceof RpcReply ||
+      decoded instanceof Hello ||
+      decoded instanceof Welcome ||
+      decoded instanceof Refused ||
+      decoded instanceof Move ||
+      decoded instanceof Arrive
     ) {
       entry.reject(new Error('Reply is invalid'))
       return

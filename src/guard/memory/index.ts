@@ -209,7 +209,17 @@ export class MemoryLimitStore implements LimitStore {
    * @param cost units consumed by this packet, 1 by default
    */
   public take(key: string, count: number, window: number, cost = 1): boolean {
-    if (!Number.isFinite(cost) || cost <= 0 || cost > count) return false
+    if (
+      !Number.isFinite(count) ||
+      count <= 0 ||
+      !Number.isFinite(window) ||
+      window <= 0 ||
+      !Number.isFinite(cost) ||
+      cost <= 0 ||
+      cost > count
+    ) {
+      return false
+    }
 
     const now = Clock.now()
     if (now - this.swept >= MemoryLimitStore.sweepEvery) this.sweep(now)

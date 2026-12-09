@@ -74,14 +74,19 @@ export class TextCodec extends PacketCodec<object> {
         if (packet !== null) this.push(out, packet, start)
       } catch (error) {
         if (!(error instanceof DecoderError) || input.readerIndex === start) {
+          this.protocol.clearFailurePolicy()
           throw error
         }
 
-        const raw = input.array.slice(
+        this.handleStreamInvalid(
+          error,
+          input.array,
           input.arrayOffset + start,
           input.arrayOffset + end,
+          start,
+          out,
+          false,
         )
-        this.handleStreamInvalid(error, raw, start, out, false)
       }
     }
   }

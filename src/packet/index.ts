@@ -1,13 +1,42 @@
 import { Compiled } from '../compiled/index.ts'
+import { FallbackField } from '../field/fallback/index.ts'
 import type { Rule } from '../field/rule/index.ts'
 import { InvalidPolicy, type InvalidOptions } from '../invalid/index.ts'
 import {
   Schema,
   type Fields,
   type Input,
+  type SchemaEntry,
   type SchemaType,
   type Values,
 } from '../schema/index.ts'
+
+/**
+ * Result of validating raw values and building a packet
+ */
+export type PacketAttempt<P> =
+  | {
+      /**
+       * Whether validation succeeded
+       */
+      readonly ok: true
+
+      /**
+       * Built packet instance
+       */
+      readonly packet: P
+    }
+  | {
+      /**
+       * Whether validation succeeded
+       */
+      readonly ok: false
+
+      /**
+       * First validation failure message
+       */
+      readonly reason: string
+    }
 
 /**
  * Settings for a whole packet
@@ -53,6 +82,18 @@ export type PacketClass<F extends Fields> = {
     this: new (values: Input<F>) => P,
     values: Readonly<Record<string, unknown>>,
   ): P
+
+  /**
+   * First validation refusal for raw input, or null
+   * @param values candidate field values
+   */
+  validate(values: unknown): string | null
+
+  /**
+   * Validates raw input and builds one on success
+   * @param values candidate field values
+   */
+  tryOf<P>(this: new (values: Input<F>) => P, values: unknown): PacketAttempt<P>
 }
 
 /**
@@ -222,6 +263,9 @@ export class Packet {
         : InvalidPolicy.validate(options.invalid)
     const schema = Schema.of(fields, rules as readonly Rule<never>[], invalid)
     const fill = schema.fill
+    const defaults = schema.entries.filter((entry: SchemaEntry): boolean =>
+      FallbackField.is(entry.field),
+    )
 
     const defined = class Defined {
       /**
@@ -257,8 +301,89 @@ export class Packet {
       ): P {
         return new this(values)
       }
+
+      /**
+       * First validation refusal for raw input, or null
+       * @param values candidate field values
+       */
+      public static validate(values: unknown): string | null {
+        if (
+          typeof values !== 'object' ||
+          values === null ||
+          Array.isArray(values)
+        ) {
+          return 'Packet is invalid'
+        }
+
+        if (defaults.length === 0) return schema.refusal(values)
+
+        const record = values as Readonly<Record<string, unknown>>
+        let needsFill = false
+        for (const entry of defaults) {
+          if (Reflect.get(record, entry.name) === undefined) {
+            needsFill = true
+            break
+          }
+        }
+
+        if (!needsFill) return schema.refusal(values)
+
+        const candidate: Record<string, unknown> = {}
+        fill(candidate, record)
+        return schema.refusal(candidate)
+      }
+
+      /**
+       * Validates raw input and builds one on success
+       * @param values candidate field values
+       */
+      public static tryOf<P>(
+        this: new (values: Readonly<Record<string, unknown>>) => P,
+        values: unknown,
+      ): PacketAttempt<P> {
+        const reason = Defined.validate(values)
+        if (reason !== null) return Packet.refused(reason)
+
+        return Packet.accepted<P>(
+          new this(values as Readonly<Record<string, unknown>>),
+        )
+      }
     }
     Packet.bases.add(defined)
     return defined as unknown as PacketClass<F>
+  }
+
+  /**
+   * Wraps a built packet as a successful attempt
+   * @param packet validated packet instance
+   */
+  private static accepted<P>(packet: P): PacketAttempt<P> {
+    return {
+      /**
+       * Validation passed
+       */
+      ok: true,
+      /**
+       * Built packet instance
+       */
+      packet,
+    }
+  }
+
+  /**
+   * Wraps a validation failure as a refused attempt
+   * @param reason first validation refusal
+   */
+  private static refused(reason: string): PacketAttempt<never> {
+    return {
+      /**
+       * Validation failed
+       */
+      ok: false,
+      /**
+       * First validation refusal
+       */
+      reason,
+    }
   }
 }

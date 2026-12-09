@@ -69,14 +69,19 @@ export class BinaryCodec extends PacketCodec<object> {
         this.push(out, packet, start)
       } catch (error) {
         if (!(error instanceof DecoderError) || input.readerIndex === start) {
+          this.protocol.clearFailurePolicy()
           throw error
         }
 
-        const raw = input.array.slice(
+        this.handleStreamInvalid(
+          error,
+          input.array,
           input.arrayOffset + start,
           input.arrayOffset + input.readerIndex,
+          start,
+          out,
+          true,
         )
-        this.handleStreamInvalid(error, raw, start, out, true)
       }
     }
   }

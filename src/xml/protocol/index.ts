@@ -349,6 +349,11 @@ export class XmlProtocol extends TextProtocol {
   private lastTyped: Entry | null
 
   /**
+   * Entry found by the last direct measure, or null
+   */
+  private measuredEntry: Entry | null
+
+  /**
    * Reusable scratch buffer for direct encode calls
    */
   private scratch: Uint8Array
@@ -375,6 +380,7 @@ export class XmlProtocol extends TextProtocol {
     this.lastFastNamed = null
     this.lastType = null
     this.lastTyped = null
+    this.measuredEntry = null
     this.scratch = new Uint8Array(512)
     this.bypassFor = null
   }
@@ -540,9 +546,13 @@ export class XmlProtocol extends TextProtocol {
     const fast = entry?.fastBytes ?? null
     if (fast !== null) {
       const room = fast.bound(packet as object)
-      if (room >= 0 && room <= 3 * this.maxFrameLength + 64) return room
+      if (room >= 0 && room <= 3 * this.maxFrameLength + 64) {
+        this.measuredEntry = entry
+        return room
+      }
     }
 
+    this.measuredEntry = null
     return super.measure(packet)
   }
 
@@ -557,7 +567,8 @@ export class XmlProtocol extends TextProtocol {
     target: Uint8Array,
     offset: number,
   ): number {
-    const entry = this.entryForWrite(packet)
+    const entry = this.measuredEntry
+    this.measuredEntry = null
     const fast = entry?.fastBytes ?? null
     if (fast !== null) {
       const written = fast.write(packet as object, target, offset)
@@ -665,6 +676,18 @@ export class XmlProtocol extends TextProtocol {
 
       const root = document[name]
       if (entry === null || root === undefined) break
+
+      if (entry.invalid !== null) {
+        try {
+          if (entry.read !== null) return entry.read(root)
+
+          return entry.shape.readPlain(entry.xml.read(root))
+        } catch (error) {
+          this.markFailurePolicy(entry.invalid)
+          throw error
+        }
+      }
+
       if (entry.read !== null) return entry.read(root)
 
       return entry.shape.readPlain(entry.xml.read(root))
@@ -1361,7 +1384,7 @@ export class XmlProtocol extends TextProtocol {
       const max = String(field.max)
       if (!field.whole) {
         return {
-          fixed: 24,
+          fixed: 25,
           bound: [],
           write: [
             `if (typeof ${value} !== 'number' || !Number.isFinite(${value}) || ${value} < ${min} || ${value} > ${max}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Number is invalid')`,
@@ -1402,7 +1425,7 @@ export class XmlProtocol extends TextProtocol {
     if (field instanceof QuantizedField) {
       bindWriteField()
       return {
-        fixed: 24,
+        fixed: 25,
         bound: [],
         write: [
           `if (typeof ${value} !== 'number' || !Number.isFinite(${value})) throw new Failure(${fieldName}.refusal(${value}) ?? 'Number is invalid')`,
@@ -1443,7 +1466,7 @@ export class XmlProtocol extends TextProtocol {
           `if (${checks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Text is invalid')`,
           `const sl_${tag} = ${value}.length`,
           `if (sl_${tag} > 0) {`,
-          `if (sl_${tag} <= 48) {`,
+          `if (sl_${tag} <= 256) {`,
           `const as_${tag} = at`,
           `let ac_${tag} = true`,
           `for (let i_${tag} = 0; i_${tag} < sl_${tag}; i_${tag}++) {`,

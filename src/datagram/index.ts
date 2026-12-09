@@ -98,6 +98,7 @@ export class DatagramCodec extends DuplexHandlerAdapter implements SessionLink {
     try {
       packet = DatagramCodec.packet(this.protocol, message.content)
     } catch (error) {
+      this.protocol.clearFailurePolicy()
       if (!(error instanceof DecoderError)) throw error
 
       this.refusals += 1

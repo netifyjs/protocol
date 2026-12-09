@@ -110,6 +110,13 @@ export abstract class Protocol {
   }
 
   /**
+   * Clears any packet override captured during a prior failed decode
+   */
+  public clearFailurePolicy(): void {
+    this.failedOverride = null
+  }
+
+  /**
    * Marks that at least one registered packet defines an invalid-packet override
    * @param override per-packet invalid options, or null
    */
@@ -211,11 +218,27 @@ export abstract class Protocol {
   public abstract encode(packet: unknown): Uint8Array | null
 
   /**
+   * The bytes a packet takes inside an RPC envelope, or null for anything else
+   * @param packet what's being sent
+   */
+  public encodeInner(packet: unknown): Uint8Array | null {
+    return this.encode(packet)
+  }
+
+  /**
    * The next whole packet in the buffer, or null, needed for UDP
    * @param input bytes so far
    */
   public decode(input: ByteBuf): object | null {
     throw new Error('Protocol has no decode', { cause: input })
+  }
+
+  /**
+   * Decodes one packet from an RPC envelope body, or null
+   * @param input envelope payload bytes
+   */
+  public decodeInner(input: ByteBuf): object | null {
+    return this.decode(input)
   }
 
   /**

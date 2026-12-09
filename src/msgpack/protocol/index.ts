@@ -553,6 +553,7 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
    * @param input bytes so far
    */
   public override decode(input: ByteBuf): object | null {
+    this.clearFailurePolicy()
     const available = input.readableBytes
     const lengthSize = this.lengthSize
     if (available < lengthSize) return null
@@ -601,6 +602,7 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
    * @param end index just past the packet
    */
   private readRange(bytes: Uint8Array, start: number, end: number): object {
+    this.clearFailurePolicy()
     const fast = this.tryFastRead(bytes, start, end)
     if (fast !== null) return fast
 
@@ -610,6 +612,15 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
     const name = raw[this.key]
     const entry = typeof name === 'string' ? this.names.get(name) : undefined
     if (entry === undefined) throw new DecoderError('Packet is unknown')
+
+    if (entry.invalid !== null) {
+      try {
+        return entry.shape.readPlain(raw, this.key)
+      } catch (error) {
+        this.markFailurePolicy(entry.invalid)
+        throw error
+      }
+    }
 
     return entry.shape.readPlain(raw, this.key)
   }
@@ -821,7 +832,14 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
       return 'Frame length is invalid'
     }
 
-    if (key.length === 0 || key === '__proto__') return 'Key is invalid'
+    if (
+      key.length === 0 ||
+      key === '__proto__' ||
+      key === 'constructor' ||
+      key === 'prototype'
+    ) {
+      return 'Key is invalid'
+    }
     if (!['reject', 'strip'].includes(unknownFields)) {
       return 'Unknown fields policy is invalid'
     }

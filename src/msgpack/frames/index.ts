@@ -66,12 +66,19 @@ export class MessagePackFrameCodec extends PacketCodec<object> {
           decoded = this.packets.read(content.array.subarray(from, from + size))
         } catch (error) {
           if (!this.protocol.handlesInvalid) {
+            this.protocol.clearFailurePolicy()
             this.fail(context, error)
             return
           }
 
-          const raw = content.array.slice(from, from + size)
-          const fatal = this.handleMessageInvalid(context, error, raw, false)
+          const fatal = this.handleMessageInvalid(
+            context,
+            error,
+            content.array,
+            from,
+            from + size,
+            false,
+          )
           if (fatal !== null) this.fail(context, fatal)
           return
         }
@@ -146,6 +153,14 @@ export class MessagePackFrameCodec extends PacketCodec<object> {
    * @param message anything heading out
    */
   public override write(context: HandlerContext, message: unknown): void {
+    if (
+      message instanceof BinaryWebSocketFrame ||
+      message instanceof TextWebSocketFrame
+    ) {
+      context.write(message)
+      return
+    }
+
     let bytes: Uint8Array | null
     try {
       bytes = this.packets.message(message)
@@ -185,10 +200,20 @@ export class MessagePackFrameCodec extends PacketCodec<object> {
     try {
       this.push(out, this.unpack(input), start)
     } catch (error) {
-      if (!(error instanceof DecoderError)) throw error
+      if (!(error instanceof DecoderError)) {
+        this.protocol.clearFailurePolicy()
+        throw error
+      }
 
-      const raw = input.array.slice(from, from + size)
-      this.handleStreamInvalid(error, raw, start, out, false)
+      this.handleStreamInvalid(
+        error,
+        input.array,
+        from,
+        from + size,
+        start,
+        out,
+        false,
+      )
     }
   }
 

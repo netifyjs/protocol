@@ -325,7 +325,9 @@ export class MessagePackShape<P = object> {
     value: string,
   ): number {
     const length = value.length
-    if (length < 0x20) {
+    if (length < 0x40) {
+      const header = length < 0x20 ? 1 : 2
+      const start = at + header
       let ascii = true
       for (let index = 0; index < length; index++) {
         const code = value.charCodeAt(index)
@@ -334,12 +336,18 @@ export class MessagePackShape<P = object> {
           break
         }
 
-        target[at + 1 + index] = code
+        target[start + index] = code
       }
 
       if (ascii) {
-        target[at] = 0xa0 | length
-        return at + 1 + length
+        if (header === 1) {
+          target[at] = 0xa0 | length
+        } else {
+          target[at] = 0xd9
+          target[at + 1] = length
+        }
+
+        return start + length
       }
     }
 
@@ -789,13 +797,11 @@ export class MessagePackShape<P = object> {
     const schema = type.schema
     const entries = schema.entries
     const context: EncodeContext = {
-      parameters: ['schema', 'Failure', 'Shape', 'Buf', 'head', 'sb', 'sv'],
+      parameters: ['schema', 'Failure', 'Shape', 'sb', 'sv'],
       values: [
         schema,
         EncoderError,
         MessagePackShape,
-        ByteBuf,
-        head,
         MessagePackShape.scratchBytes,
         MessagePackShape.scratchView,
       ],
@@ -814,7 +820,7 @@ export class MessagePackShape<P = object> {
             'if (reason !== null) throw new Failure(reason)',
           ]
         : []
-    const writes: string[] = [...MessagePackShape.emitCopy('head', head.length)]
+    const writes: string[] = [...MessagePackShape.emitCopy(head, context)]
 
     for (let index = 0; index < entries.length; index++) {
       const entry = entries[index]
@@ -836,10 +842,7 @@ export class MessagePackShape<P = object> {
         const keyBuffer = keyBytes[index]
         if (keyBuffer === undefined) return null
 
-        const keyName = `k${String(index)}`
-        context.parameters.push(keyName)
-        context.values.push(keyBuffer)
-        writes.push(...MessagePackShape.emitCopy(keyName, keyBuffer.length))
+        writes.push(...MessagePackShape.emitCopy(keyBuffer, context))
       }
 
       writes.push(step.write)
@@ -968,12 +971,11 @@ export class MessagePackShape<P = object> {
     if (field instanceof LiteralField) {
       const litVar = `lv_${String(context.nextConst++)}`
       const litBytes = new MessagePackWriter().write(field.value).slice()
-      const bytesVar = `lb_${String(context.nextConst++)}`
-      context.parameters.push(litVar, bytesVar)
-      context.values.push(field.value, litBytes)
+      context.parameters.push(litVar)
+      context.values.push(field.value)
       return {
         check: `if (${value} !== ${litVar}) throw new Failure('Value is unexpected')`,
-        write: MessagePackShape.emitCopy(bytesVar, litBytes.length).join('\n'),
+        write: MessagePackShape.emitCopy(litBytes, context).join('\n'),
       }
     }
 
@@ -1204,10 +1206,6 @@ export class MessagePackShape<P = object> {
           const encodedKey = MessagePackShape.encodeKey(entry.name)
           if (encodedKey === null) return null
 
-          const keyVar = `nk_${String(context.nextConst++)}`
-          context.parameters.push(keyVar)
-          context.values.push(encodedKey)
-
           const subKey = Compiled.key(entry.name)
           const subVar = `nv_${String(helperId)}_${String(index)}`
           const step = MessagePackShape.emitEncodeValue(
@@ -1223,7 +1221,7 @@ export class MessagePackShape<P = object> {
 
           nestedWrites.push(
             `const ${subVar} = packet[${subKey}]`,
-            ...MessagePackShape.emitCopy(keyVar, encodedKey.length),
+            ...MessagePackShape.emitCopy(encodedKey, context),
             step.write,
           )
         }
@@ -1707,31 +1705,28 @@ export class MessagePackShape<P = object> {
   }
 
   /**
-   * Statements copying a constant byte array into target at at
-   * @param variable bound Uint8Array variable name
-   * @param length byte count
+   * Statements writing constant bytes into target at at, inlining short runs
+   * @param bytes constant byte sequence
+   * @param context compilation state
    */
-  private static emitCopy(variable: string, length: number): string[] {
-    if (length >= 24) {
-      return [`target.set(${variable}, at)`, `at += ${String(length)}`]
+  private static emitCopy(bytes: Uint8Array, context: EncodeContext): string[] {
+    const length = bytes.length
+    if (length === 0) return []
+
+    if (length > 24) {
+      const name = `c${String(context.nextConst++)}`
+      context.parameters.push(name)
+      context.values.push(bytes)
+      return [`target.set(${name}, at)`, `at += ${String(length)}`]
     }
 
-    if (length <= 8) {
-      const lines: string[] = []
-      for (let index = 0; index < length; index++) {
-        lines.push(
-          `target[at + ${String(index)}] = ${variable}[${String(index)}]`,
-        )
-      }
-
-      lines.push(`at += ${String(length)}`)
-      return lines
+    const lines: string[] = []
+    for (let index = 0; index < length; index++) {
+      lines.push(`target[at + ${String(index)}] = ${String(bytes[index] ?? 0)}`)
     }
 
-    return [
-      `Buf.copyBytes(${variable}, 0, target, at, ${String(length)})`,
-      `at += ${String(length)}`,
-    ]
+    lines.push(`at += ${String(length)}`)
+    return lines
   }
 
   /**

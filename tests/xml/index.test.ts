@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test'
 
-import { ByteBuf } from '@netifyjs/netify'
+import { ByteBuf, EmbeddedChannel } from '@netifyjs/netify'
 
-import { Field, Packet, XmlProtocol } from '../../src/index.ts'
+import { Field, Packet, Session, XmlProtocol } from '../../src/index.ts'
 import {
   Chat,
   Sample,
@@ -149,4 +149,44 @@ test('compiles extended XML fields and rejects deep XML and bad JSON fields', ()
   expect<() => unknown>((): unknown =>
     protocol.message('<wrap><data>[[[1]]]</data></wrap>'),
   ).toThrow('Value is too deep')
+
+  /**
+   * Packet carrying a 25-char float64, quantised float and medium ASCII text
+   * @class
+   */
+  class Precise extends Packet.of({
+    value: Field.float64(),
+    quant: Field.quantized({
+      /**
+       * Lower bound
+       */
+      min: -1,
+      /**
+       * Upper bound
+       */
+      max: 1,
+      /**
+       * Sixteen bit precision
+       */
+      bits: 16,
+    }),
+    text: Field.string({ max: 300 }),
+  }) {}
+
+  const preciseProtocol = XmlProtocol.of().add<Precise>('precise', Precise)
+  const sender = EmbeddedChannel.of(preciseProtocol.codec())
+  const receiver = EmbeddedChannel.of(preciseProtocol.codec())
+  const input = Precise.of({
+    value: -0.0000012345678901234567,
+    quant: -0.0000012345678901234567,
+    text: 'b'.repeat(120),
+  })
+  Session.of<unknown>(sender).send(input)
+  const staged = sender.readOutbound()
+  expect<boolean>(staged !== null).toBe(true)
+  if (staged !== null) receiver.writeInbound(staged)
+
+  const received = receiver.readInbound<Precise>()
+  expect<number | undefined>(received?.value).toBe(-0.0000012345678901234567)
+  expect<string | undefined>(received?.text).toBe('b'.repeat(120))
 })

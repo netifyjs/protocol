@@ -1,3 +1,5 @@
+import { zstdDecompressSync } from 'node:zlib'
+
 import {
   ByteBuf,
   DecoderError,
@@ -494,6 +496,39 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
   }
 
   /**
+   * Encodes an inner RPC packet without adding a second compression layer
+   * @param packet what's being sent
+   */
+  public override encodeInner(packet: unknown): Uint8Array | null {
+    if (this.compression === null) return this.encode(packet)
+
+    const entry = this.entryOf(packet)
+    if (entry === null) return null
+
+    const writer = this.writer
+    const lengthSize = this.lengthSize
+    const prefixSize = lengthSize + 1
+
+    writer.start(prefixSize + this.opcodeSize)
+    entry.shape.write(packet as object, writer)
+    writer.put(prefixSize, this.opcodeSize, entry.opcode)
+
+    const rawLength = writer.length - prefixSize
+    if (rawLength > this.compression.maxDecompressedBytes) {
+      throw new EncoderError('Packet is too large')
+    }
+
+    const frameSize = 1 + rawLength
+    if (frameSize > this.maxFrameLength) {
+      throw new EncoderError('Packet is too large')
+    }
+
+    writer.put(0, lengthSize, frameSize)
+    writer.put(lengthSize, 1, 0)
+    return writer.copy()
+  }
+
+  /**
    * Writes packets straight into the socket's outbound bytes, or null
    */
   public override straight(): DirectWriter | null {
@@ -545,8 +580,9 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
    * @param input bytes so far
    */
   public override decode(input: ByteBuf): object | null {
+    this.clearFailurePolicy()
     if (this.compression !== null) {
-      return this.decodeCompressed(input, this.compression)
+      return this.decodeCompressed(input, this.compression, true)
     }
 
     const available = input.readableBytes
@@ -619,6 +655,17 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
   }
 
   /**
+   * Decodes one RPC envelope body while rejecting nested compression
+   * @param input envelope payload bytes
+   */
+  public override decodeInner(input: ByteBuf): object | null {
+    if (this.compression === null) return this.decode(input)
+
+    this.clearFailurePolicy()
+    return this.decodeCompressed(input, this.compression, false)
+  }
+
+  /**
    * Encodes a packet with a leading compression flag and optional Zstd compression
    * @param entry packet registration
    * @param packet what's being sent
@@ -682,10 +729,12 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
    * Decodes one framed packet carrying a leading compression flag
    * @param input bytes so far
    * @param config compression settings
+   * @param allowCompressed whether compressed payloads are accepted
    */
   private decodeCompressed(
     input: ByteBuf,
     config: CompressionConfig,
+    allowCompressed: boolean,
   ): object | null {
     const available = input.readableBytes
     const lengthSize = this.lengthSize
@@ -750,6 +799,11 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
       throw new DecoderError('Compression flag is invalid')
     }
 
+    if (!allowCompressed) {
+      input.readerIndex = end
+      throw new DecoderError('Nested compression is not allowed')
+    }
+
     const compressedLength = size - 1
     input.readerIndex = end
     if (compressedLength === 0) throw new DecoderError('Frame is too short')
@@ -758,21 +812,70 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
       flagOffset + 1,
       flagOffset + 1 + compressedLength,
     )
-    const declared = BinaryProtocol.zstdContentSize(compressed)
-    if (declared !== null) {
-      if (declared > config.maxDecompressedBytes) {
-        throw new DecoderError('Decompressed frame is too large')
-      }
-
-      if (declared > compressedLength * config.maxCompressionRatio) {
-        throw new DecoderError('Compression ratio is too high')
-      }
+    if (
+      compressed.length >= 4 &&
+      ((compressed[0] ?? 0) & 0xf0) === 0x50 &&
+      compressed[1] === 0x2a &&
+      compressed[2] === 0x4d &&
+      compressed[3] === 0x18
+    ) {
+      throw new DecoderError('Compressed frame is invalid')
     }
 
+    if (
+      compressed.length < 4 ||
+      compressed[0] !== 0x28 ||
+      compressed[1] !== 0xb5 ||
+      compressed[2] !== 0x2f ||
+      compressed[3] !== 0xfd
+    ) {
+      throw new DecoderError('Decompression failed')
+    }
+
+    const declared = BinaryProtocol.zstdContentSize(compressed)
+    if (declared === null) {
+      throw new DecoderError('Compressed frame is invalid')
+    }
+
+    if (declared > config.maxDecompressedBytes) {
+      throw new DecoderError('Decompressed frame is too large')
+    }
+
+    const ratioLimit = compressedLength * config.maxCompressionRatio
+    if (declared > ratioLimit) {
+      throw new DecoderError('Compression ratio is too high')
+    }
+
+    if (declared < this.opcodeSize) {
+      throw new DecoderError('Frame is too short')
+    }
+
+    const maxOutputLength = Math.min(
+      config.maxDecompressedBytes,
+      Math.floor(ratioLimit),
+    )
     let decompressed: Uint8Array
     try {
-      decompressed = Bun.zstdDecompressSync(compressed)
+      decompressed = zstdDecompressSync(compressed, {
+        /**
+         * Hard cap on decompressed output bytes
+         */
+        maxOutputLength,
+      })
     } catch (cause) {
+      if (
+        typeof cause === 'object' &&
+        cause !== null &&
+        'code' in cause &&
+        cause.code === 'ERR_BUFFER_TOO_LARGE'
+      ) {
+        if (config.maxDecompressedBytes <= ratioLimit) {
+          throw new DecoderError('Decompressed frame is too large', { cause })
+        }
+
+        throw new DecoderError('Compression ratio is too high', { cause })
+      }
+
       throw new DecoderError('Decompression failed', { cause })
     }
 
@@ -780,7 +883,7 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
       throw new DecoderError('Decompressed frame is too large')
     }
 
-    if (decompressed.length > compressedLength * config.maxCompressionRatio) {
+    if (decompressed.length > ratioLimit) {
       throw new DecoderError('Compression ratio is too high')
     }
 
@@ -912,7 +1015,7 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
   }
 
   /**
-   * Reads the declared Zstd frame content size header without decompressing, or null
+   * Validates a single Zstd frame structure and reads its declared content size, or null
    * @param bytes compressed frame bytes
    */
   private static zstdContentSize(bytes: Uint8Array): number | null {
@@ -927,48 +1030,83 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
     }
 
     const descriptor = bytes[4] ?? 0
+    if ((descriptor & 0x08) !== 0) return null
+
     const fcsFlag = (descriptor >>> 6) & 0x03
     const singleSegment = (descriptor & 0x20) !== 0
+    const contentChecksum = (descriptor & 0x04) !== 0
     const dictFlag = descriptor & 0x03
     const dictBytes = dictFlag === 3 ? 4 : dictFlag
     const offset = 5 + (singleSegment ? 0 : 1) + dictBytes
 
+    let declared: number
+    let cursor: number
     if (fcsFlag === 0) {
       if (!singleSegment || offset + 1 > bytes.length) return null
-      return bytes[offset] ?? 0
-    }
 
-    if (fcsFlag === 1) {
+      declared = bytes[offset] ?? 0
+      cursor = offset + 1
+    } else if (fcsFlag === 1) {
       if (offset + 2 > bytes.length) return null
-      return ((bytes[offset] ?? 0) | ((bytes[offset + 1] ?? 0) << 8)) + 256
-    }
 
-    if (fcsFlag === 2) {
+      declared = ((bytes[offset] ?? 0) | ((bytes[offset + 1] ?? 0) << 8)) + 256
+      cursor = offset + 2
+    } else if (fcsFlag === 2) {
       if (offset + 4 > bytes.length) return null
-      return (
+
+      declared =
         ((bytes[offset] ?? 0) |
           ((bytes[offset + 1] ?? 0) << 8) |
           ((bytes[offset + 2] ?? 0) << 16) |
           ((bytes[offset + 3] ?? 0) << 24)) >>>
         0
-      )
+      cursor = offset + 4
+    } else {
+      if (offset + 8 > bytes.length) return null
+
+      const low =
+        ((bytes[offset] ?? 0) |
+          ((bytes[offset + 1] ?? 0) << 8) |
+          ((bytes[offset + 2] ?? 0) << 16) |
+          ((bytes[offset + 3] ?? 0) << 24)) >>>
+        0
+      const high =
+        ((bytes[offset + 4] ?? 0) |
+          ((bytes[offset + 5] ?? 0) << 8) |
+          ((bytes[offset + 6] ?? 0) << 16) |
+          ((bytes[offset + 7] ?? 0) << 24)) >>>
+        0
+      declared = high * 0x100000000 + low
+      cursor = offset + 8
     }
 
-    if (offset + 8 > bytes.length) return null
+    let lastBlock = false
+    while (!lastBlock) {
+      if (cursor + 3 > bytes.length) return null
 
-    const low =
-      ((bytes[offset] ?? 0) |
-        ((bytes[offset + 1] ?? 0) << 8) |
-        ((bytes[offset + 2] ?? 0) << 16) |
-        ((bytes[offset + 3] ?? 0) << 24)) >>>
-      0
-    const high =
-      ((bytes[offset + 4] ?? 0) |
-        ((bytes[offset + 5] ?? 0) << 8) |
-        ((bytes[offset + 6] ?? 0) << 16) |
-        ((bytes[offset + 7] ?? 0) << 24)) >>>
-      0
-    return high * 0x100000000 + low
+      const header =
+        (bytes[cursor] ?? 0) |
+        ((bytes[cursor + 1] ?? 0) << 8) |
+        ((bytes[cursor + 2] ?? 0) << 16)
+      cursor += 3
+      lastBlock = (header & 1) !== 0
+      const blockType = (header >>> 1) & 3
+      const blockSize = header >>> 3
+      if (blockType === 3) return null
+
+      const payloadSize = blockType === 1 ? 1 : blockSize
+      if (cursor + payloadSize > bytes.length) return null
+
+      cursor += payloadSize
+    }
+
+    if (contentChecksum) {
+      if (cursor + 4 > bytes.length) return null
+
+      cursor += 4
+    }
+
+    return cursor === bytes.length ? declared : null
   }
 
   /**

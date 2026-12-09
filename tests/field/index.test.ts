@@ -617,4 +617,23 @@ test('packs quantised floats into fixed widths across all four formats', (): voi
       }),
     ),
   ).toBe('Range is empty')
+
+  expect<string | null>(
+    failure((): unknown =>
+      Field.quantized({
+        /**
+         * Zero lower bound
+         */
+        min: 0,
+        /**
+         * Subnormal upper bound that underflows step to zero
+         */
+        max: 1e-315,
+        /**
+         * Thirty-two bit precision
+         */
+        bits: 32,
+      }),
+    ),
+  ).toBe('Range is too small')
 })

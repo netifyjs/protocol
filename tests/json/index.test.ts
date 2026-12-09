@@ -3,6 +3,7 @@ import { expect, test } from 'bun:test'
 import {
   ByteBuf,
   Channel,
+  EmbeddedChannel,
   WebSocketBootstrap,
   type WebSocketChannel,
 } from '@netifyjs/netify'
@@ -13,10 +14,10 @@ import {
   Opened,
   Packet,
   PacketDispatcher,
+  Session,
   on,
   when,
   type PacketGroup,
-  type Session,
   type TextCodec,
   type TextFrameCodec,
 } from '../../src/index.ts'
@@ -351,6 +352,14 @@ test('strips unknown JSON fields under strip mode and rejects duplicate and prot
 
   for (const dangerous of ['__proto__', 'constructor', 'prototype']) {
     expect<() => unknown>((): unknown =>
+      JsonProtocol.of({
+        /**
+         * Forbidden type tag key
+         */
+        key: dangerous,
+      }),
+    ).toThrow('Key is invalid')
+    expect<() => unknown>((): unknown =>
       stripping.message(
         `{"type":"env","name":"ada","${dangerous}":{},"detail":{"count":1}}`,
       ),
@@ -361,4 +370,44 @@ test('strips unknown JSON fields under strip mode and rejects duplicate and prot
       ),
     ).toThrow('Key is invalid')
   }
+
+  /**
+   * Packet carrying a 25-char float64, quantised value and medium ASCII text
+   * @class
+   */
+  class Precise extends Packet.of({
+    value: Field.float64(),
+    quant: Field.quantized({
+      /**
+       * Lower bound
+       */
+      min: -1,
+      /**
+       * Upper bound
+       */
+      max: 1,
+      /**
+       * Sixteen bit precision
+       */
+      bits: 16,
+    }),
+    text: Field.string({ max: 300 }),
+  }) {}
+
+  const preciseProtocol = JsonProtocol.of().add<Precise>('precise', Precise)
+  const sender = EmbeddedChannel.of(preciseProtocol.codec())
+  const receiver = EmbeddedChannel.of(preciseProtocol.codec())
+  const input = Precise.of({
+    value: -0.0000012345678901234567,
+    quant: -0.0000012345678901234567,
+    text: 'a'.repeat(120),
+  })
+  Session.of<unknown>(sender).send(input)
+  const staged = sender.readOutbound()
+  expect<boolean>(staged !== null).toBe(true)
+  if (staged !== null) receiver.writeInbound(staged)
+
+  const received = receiver.readInbound<Precise>()
+  expect<number | undefined>(received?.value).toBe(-0.0000012345678901234567)
+  expect<string | undefined>(received?.text).toBe('a'.repeat(120))
 })

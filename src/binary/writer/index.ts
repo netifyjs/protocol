@@ -187,7 +187,8 @@ export class PacketWriter {
    * @param value a small signed number
    */
   public int8(value: number): this {
-    this.buffer[this.room(1)] = value
+    const at = this.room(1)
+    this.buffer[at] = value
     return this
   }
 
@@ -196,7 +197,8 @@ export class PacketWriter {
    * @param value the byte
    */
   public uint8(value: number): this {
-    this.buffer[this.room(1)] = value
+    const at = this.room(1)
+    this.buffer[at] = value
     return this
   }
 
@@ -249,7 +251,8 @@ export class PacketWriter {
    * @param value the number
    */
   public int64(value: bigint): this {
-    this.data.setBigInt64(this.room(8), value, this.little)
+    const at = this.room(8)
+    this.data.setBigInt64(at, value, this.little)
     return this
   }
 
@@ -258,7 +261,8 @@ export class PacketWriter {
    * @param value the number
    */
   public uint64(value: bigint): this {
-    this.data.setBigUint64(this.room(8), value, this.little)
+    const at = this.room(8)
+    this.data.setBigUint64(at, value, this.little)
     return this
   }
 
@@ -267,7 +271,8 @@ export class PacketWriter {
    * @param value the number
    */
   public float32(value: number): this {
-    this.data.setFloat32(this.room(4), value, this.little)
+    const at = this.room(4)
+    this.data.setFloat32(at, value, this.little)
     return this
   }
 
@@ -276,7 +281,8 @@ export class PacketWriter {
    * @param value the number
    */
   public float64(value: number): this {
-    this.data.setFloat64(this.room(8), value, this.little)
+    const at = this.room(8)
+    this.data.setFloat64(at, value, this.little)
     return this
   }
 
@@ -286,7 +292,8 @@ export class PacketWriter {
    */
   public varUint(value: number): this {
     if (value >= 0 && value < 0x80 && (value | 0) === value) {
-      this.buffer[this.room(1)] = value
+      const at = this.room(1)
+      this.buffer[at] = value
       return this
     }
 
@@ -296,11 +303,13 @@ export class PacketWriter {
 
     let rest = value
     while (rest > 0x7f) {
-      this.buffer[this.room(1)] = (rest % 0x80) | 0x80
+      const at = this.room(1)
+      this.buffer[at] = (rest % 0x80) | 0x80
       rest = Math.floor(rest / 0x80)
     }
 
-    this.buffer[this.room(1)] = rest
+    const at = this.room(1)
+    this.buffer[at] = rest
     return this
   }
 
@@ -319,11 +328,13 @@ export class PacketWriter {
 
     let rest = value < 0 ? -BigInt(value) * 2n - 1n : BigInt(value) * 2n
     while (rest > 0x7fn) {
-      this.buffer[this.room(1)] = Number(rest & 0x7fn) | 0x80
+      const at = this.room(1)
+      this.buffer[at] = Number(rest & 0x7fn) | 0x80
       rest >>= 7n
     }
 
-    this.buffer[this.room(1)] = Number(rest)
+    const at = this.room(1)
+    this.buffer[at] = Number(rest)
     return this
   }
 

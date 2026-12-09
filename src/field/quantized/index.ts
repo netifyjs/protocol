@@ -69,6 +69,7 @@ export class QuantizedField extends FieldType<number> {
     super('quantized', rules)
 
     const quantizer = new Quantizer(options)
+    if (!(quantizer.precision > 0)) throw new RangeError('Range is too small')
 
     this.quantizer = quantizer
     this.min = options.min

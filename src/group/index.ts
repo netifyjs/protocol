@@ -31,6 +31,21 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
   private readonly peers: Set<Session<U>>
 
   /**
+   * Cached flat snapshot of stream sessions, or null
+   */
+  private streamList: Session<U>[] | null
+
+  /**
+   * Cached flat snapshot of framed message sessions, or null
+   */
+  private messageList: Session<U>[] | null
+
+  /**
+   * Cached flat snapshot of reliable UDP peer sessions, or null
+   */
+  private peerList: Session<U>[] | null
+
+  /**
    * @param protocol turns packets into bytes
    */
   private constructor(protocol: Protocol) {
@@ -38,6 +53,9 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
     this.streams = new ChannelGroup()
     this.messages = new ChannelGroup()
     this.peers = new Set<Session<U>>()
+    this.streamList = null
+    this.messageList = null
+    this.peerList = null
   }
 
   /**
@@ -59,9 +77,9 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
    * Walks the members
    */
   public *[Symbol.iterator](): Iterator<Session<U>> {
-    for (const channel of this.streams) yield Session.of<U>(channel)
-    for (const channel of this.messages) yield Session.of<U>(channel)
-    yield* this.peers
+    yield* this.streamSessions()
+    yield* this.messageSessions()
+    yield* this.peerSessions()
   }
 
   /**
@@ -73,16 +91,28 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
     if (session.address !== null) throw new Error('Session has no connection')
     if (session.peer !== null) {
       this.peers.add(session)
+      this.peerList = null
       void session.closed.then((): void => {
-        this.peers.delete(session)
+        if (this.peers.delete(session)) this.peerList = null
       })
       return this
     }
 
     const channel = session.channel
     const codec = PacketCodec.on(channel)
-    if (codec?.framed() === true) this.messages.add(channel)
-    else this.streams.add(channel)
+    if (codec?.framed() === true) {
+      this.messages.add(channel)
+      this.messageList = null
+      void channel.closed.then((): void => {
+        this.messageList = null
+      })
+    } else {
+      this.streams.add(channel)
+      this.streamList = null
+      void channel.closed.then((): void => {
+        this.streamList = null
+      })
+    }
 
     return this
   }
@@ -92,10 +122,25 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
    * @param session who leaves
    */
   public remove(session: Session<U>): boolean {
-    if (session.peer !== null) return this.peers.delete(session)
+    if (session.peer !== null) {
+      if (!this.peers.delete(session)) return false
+
+      this.peerList = null
+      return true
+    }
 
     const channel = session.channel
-    return this.streams.remove(channel) || this.messages.remove(channel)
+    if (this.streams.remove(channel)) {
+      this.streamList = null
+      return true
+    }
+
+    if (this.messages.remove(channel)) {
+      this.messageList = null
+      return true
+    }
+
+    return false
   }
 
   /**
@@ -210,10 +255,10 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
     }
 
     if (this.streams.size > 0) {
-      for (const channel of this.streams) {
-        if (!predicate(Session.of<U>(channel))) continue
+      for (const session of this.streamSessions()) {
+        if (!predicate(session)) continue
 
-        channel.send(encode())
+        session.channel.send(encode())
       }
     }
 
@@ -222,9 +267,10 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
       let lastFrame: unknown = null
       let frames: Map<unknown, unknown> | null = null
 
-      for (const channel of this.messages) {
-        if (!predicate(Session.of<U>(channel))) continue
+      for (const session of this.messageSessions()) {
+        if (!predicate(session)) continue
 
+        const channel = session.channel
         const encoded = encode()
         const codec = PacketCodec.on(channel)
         if (codec === null) {
@@ -259,7 +305,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
       let lastCodec: ReliableCodec | null = null
       let lastLane = 0
 
-      for (const session of this.peers) {
+      for (const session of this.peerSessions()) {
         if (!predicate(session)) continue
 
         const encoded = encode()
@@ -275,6 +321,42 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
         }
       }
     }
+  }
+
+  /**
+   * Flat snapshot of stream members, rebuilt after membership changes
+   */
+  private streamSessions(): readonly Session<U>[] {
+    if (this.streamList !== null) return this.streamList
+
+    const list: Session<U>[] = []
+    for (const channel of this.streams) list.push(Session.of<U>(channel))
+
+    this.streamList = list
+    return list
+  }
+
+  /**
+   * Flat snapshot of framed message members, rebuilt after membership changes
+   */
+  private messageSessions(): readonly Session<U>[] {
+    if (this.messageList !== null) return this.messageList
+
+    const list: Session<U>[] = []
+    for (const channel of this.messages) list.push(Session.of<U>(channel))
+
+    this.messageList = list
+    return list
+  }
+
+  /**
+   * Flat snapshot of reliable UDP peer members, rebuilt after membership changes
+   */
+  private peerSessions(): readonly Session<U>[] {
+    if (this.peerList !== null) return this.peerList
+
+    this.peerList = Array.from(this.peers)
+    return this.peerList
   }
 
   /**

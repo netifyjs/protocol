@@ -188,6 +188,7 @@ export abstract class TextProtocol extends Protocol {
    * @param end index just past the packet
    */
   public decodeBytes(bytes: Uint8Array, start: number, end: number): object {
+    this.clearFailurePolicy()
     const fast = this.parseBytes(bytes, start, end)
     if (fast !== null) return fast
 
@@ -296,6 +297,7 @@ export abstract class TextProtocol extends Protocol {
    * @param end where the delimiter sits
    */
   public take(input: ByteBuf, end: number): object | null {
+    this.clearFailurePolicy()
     const size = end - input.readerIndex
     if (size === 0) {
       input.skipBytes(1)
@@ -348,6 +350,7 @@ export abstract class TextProtocol extends Protocol {
    * @param text the packet without its delimiter
    */
   public message(text: string): object {
+    this.clearFailurePolicy()
     try {
       return this.parse(text)
     } catch (cause) {

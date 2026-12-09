@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 
-import { EmbeddedChannel } from '@netifyjs/netify'
+import { ByteBuf, EmbeddedChannel } from '@netifyjs/netify'
 
 import {
   BinaryProtocol,
@@ -9,11 +9,14 @@ import {
   Packet,
   PacketDispatcher,
   RpcReply,
+  RpcRequest,
   Session,
+  Welcome,
   guard,
   on,
   type MiddlewareContext,
   type Protocol,
+  type SessionLink,
 } from '../../src/index.ts'
 
 /**
@@ -366,4 +369,337 @@ test('rejects RPC requests on timeout, abort, maxPending and session close', asy
   expect<string>(secondError instanceof Error ? secondError.message : '').toBe(
     'Session closed',
   )
+})
+
+test('hardens RPC against plain UDP, send failures, error leakage, reserved replies and nested compression', async (): Promise<void> => {
+  const protocol = BinaryProtocol.of({
+    /**
+     * Two byte length
+     */
+    length: 2,
+    /**
+     * One byte opcode
+     */
+    opcode: 1,
+    /**
+     * Client role
+     */
+    role: 'client',
+  })
+    .add<Double>(1, Double)
+    .add<Doubled>(2, Doubled)
+    .versioned({
+      /**
+       * Protocol version
+       */
+      version: 1,
+    })
+    .rpc({
+      /**
+       * Small body limit for testing
+       */
+      maxBody: 32,
+    })
+
+  const udpChannel = EmbeddedChannel.of()
+  const throwingLink: SessionLink = {
+    /**
+     * Fails every send synchronously
+     */
+    deliver: (): void => {
+      throw new RangeError('Send queue is full')
+    },
+  }
+  const plainUdp = Session.sender<unknown>(
+    udpChannel,
+    {
+      /**
+       * Loopback address
+       */
+      hostname: '127.0.0.1',
+      /**
+       * Ephemeral port
+       */
+      port: 4000,
+    },
+    throwingLink,
+    protocol,
+  )
+  const udpError = await plainUdp
+    .ask<Doubled>(Double.of({ value: 1 }))
+    .catch((error: unknown): unknown => error)
+  expect<string>(udpError instanceof Error ? udpError.message : '').toBe(
+    'RPC is not supported on plain UDP',
+  )
+
+  const fakePeer = {
+    address: { hostname: '127.0.0.1', port: 4001 },
+    send: (): void => undefined,
+    close: (): void => undefined,
+  }
+  const peerSession = Session.peer<unknown>(
+    udpChannel,
+    fakePeer as never,
+    throwingLink,
+    null,
+    null,
+    protocol,
+  )
+  const controller = new AbortController()
+  const sendError = await peerSession
+    .ask<Doubled>(Double.of({ value: 2 }), {
+      /**
+       * Abort signal verifying cleanup on synchronous send failure
+       */
+      signal: controller.signal,
+    })
+    .catch((error: unknown): unknown => error)
+  expect<string>(sendError instanceof Error ? sendError.message : '').toBe(
+    'Send queue is full',
+  )
+
+  const silentClient = BinaryProtocol.of({
+    /**
+     * Two byte length
+     */
+    length: 2,
+    /**
+     * One byte opcode
+     */
+    opcode: 1,
+    /**
+     * Client role
+     */
+    role: 'client',
+  })
+    .add<Double>(1, Double)
+    .add<Doubled>(2, Doubled)
+    .rpc({
+      /**
+       * Tight body cap
+       */
+      maxBody: 4,
+    })
+  const silentServer = BinaryProtocol.of({
+    /**
+     * Two byte length
+     */
+    length: 2,
+    /**
+     * One byte opcode
+     */
+    opcode: 1,
+    /**
+     * Server role
+     */
+    role: 'server',
+  })
+    .add<Double>(1, Double)
+    .add<Doubled>(2, Doubled)
+    .rpc({
+      /**
+       * Hide raw handler errors from peers
+       */
+      exposeErrors: false,
+    })
+
+  const caught: unknown[] = []
+  const serverChannel = EmbeddedChannel.of(
+    silentServer.codec(),
+    PacketDispatcher.of<unknown>().add<Calculator>(new Calculator()),
+    {
+      /**
+       * Captures internal handler errors forwarded to the server pipeline
+       * @param _context handler context
+       * @param error internal failure
+       */
+      exceptionCaught: (_context: unknown, error: unknown): void => {
+        caught.push(error)
+      },
+    },
+  )
+  const clientChannel = EmbeddedChannel.of(
+    silentClient.codec(),
+    PacketDispatcher.of<unknown>(),
+  )
+  const caller = Session.of<unknown>(clientChannel)
+
+  const oversizeError = await caller
+    .ask<Doubled>(Double.of({ value: 1 }))
+    .catch((error: unknown): unknown => error)
+  expect<string>(
+    oversizeError instanceof Error ? oversizeError.message : '',
+  ).toBe('Request is too large')
+
+  const normalClient = BinaryProtocol.of({
+    /**
+     * Two byte length
+     */
+    length: 2,
+    /**
+     * One byte opcode
+     */
+    opcode: 1,
+    /**
+     * Client role
+     */
+    role: 'client',
+  })
+    .add<Double>(1, Double)
+    .add<Doubled>(2, Doubled)
+    .versioned({
+      /**
+       * Protocol version
+       */
+      version: 1,
+    })
+    .rpc()
+  const normalServer = BinaryProtocol.of({
+    /**
+     * Two byte length
+     */
+    length: 2,
+    /**
+     * One byte opcode
+     */
+    opcode: 1,
+    /**
+     * Server role
+     */
+    role: 'server',
+  })
+    .add<Double>(1, Double)
+    .add<Doubled>(2, Doubled)
+    .versioned({
+      /**
+       * Protocol version
+       */
+      version: 1,
+    })
+    .rpc()
+  const hiddenClient = EmbeddedChannel.of(
+    normalClient.codec(),
+    PacketDispatcher.of<unknown>(),
+  )
+  const hiddenSession = Session.of<unknown>(hiddenClient)
+  const welcomeWire =
+    normalServer.encode(Welcome.of({ version: 1, features: [] })) ??
+    new Uint8Array()
+  const pendingReserved = hiddenSession
+    .ask<Doubled>(Double.of({ value: 3 }))
+    .catch((error: unknown): unknown => error)
+  hiddenSession.settleRpc(
+    RpcReply.of({ id: 1, ok: true, body: welcomeWire, error: '' }),
+  )
+  const reservedError = await pendingReserved
+  expect<string>(
+    reservedError instanceof Error ? reservedError.message : '',
+  ).toBe('Reply is invalid')
+
+  const rawRequest = silentServer.encode(
+    RpcRequest.of({
+      id: 7,
+      body: silentServer.encode(Double.of({ value: -5 })) ?? new Uint8Array(),
+    }),
+  )
+  if (rawRequest !== null) serverChannel.writeInbound(rawRequest)
+  await serverChannel.settle()
+  const replyBytes = serverChannel.readOutbound()
+  expect<boolean>(replyBytes !== null).toBe(true)
+  expect<number>(caught.length).toBe(1)
+  if (replyBytes !== null) {
+    const decoded = silentServer.decode(ByteBuf.wrap(replyBytes)) as RpcReply
+    expect<boolean>(decoded.ok).toBe(false)
+    expect<string>(decoded.error).toBe('Request failed')
+  }
+
+  /**
+   * Large text packet for compressed RPC testing
+   * @class
+   */
+  class Echo extends Packet.of({ text: Field.string({ max: 2048 }) }) {}
+
+  /**
+   * Echoes text back over compressed RPC
+   * @class
+   */
+  class EchoService {
+    /**
+     * Returns the same text
+     * @param session caller session
+     * @param packet input text
+     */
+    @on<Echo>(Echo)
+    public echo(session: Session, packet: Echo): Echo {
+      return packet
+    }
+  }
+
+  const compressedOptions = {
+    /**
+     * Two byte length
+     */
+    length: 2 as const,
+    /**
+     * One byte opcode
+     */
+    opcode: 1 as const,
+    /**
+     * Enable Zstd compression
+     */
+    compression: {
+      /**
+       * Low threshold to exercise compression
+       */
+      threshold: 64,
+    },
+  }
+  const compClient = BinaryProtocol.of({
+    ...compressedOptions,
+    /**
+     * Client role
+     */
+    role: 'client',
+  })
+    .add<Echo>(1, Echo)
+    .rpc()
+  const compServer = BinaryProtocol.of({
+    ...compressedOptions,
+    /**
+     * Server role
+     */
+    role: 'server',
+  })
+    .add<Echo>(1, Echo)
+    .rpc()
+  const compServerChannel = EmbeddedChannel.of(
+    compServer.codec(),
+    PacketDispatcher.of<unknown>().add<EchoService>(new EchoService()),
+  )
+  const compClientChannel = EmbeddedChannel.of(
+    compClient.codec(),
+    PacketDispatcher.of<unknown>(),
+  )
+  const compCaller = Session.of<unknown>(compClientChannel)
+  const bigEcho = Echo.of({ text: 'compressed-rpc-'.repeat(20) })
+  const echoPromise = compCaller.ask<Echo>(bigEcho)
+  const up = compClientChannel.readOutbound()
+  if (up !== null) compServerChannel.writeInbound(up)
+  const down = compServerChannel.readOutbound()
+  if (down !== null) compClientChannel.writeInbound(down)
+  expect<Echo>(await echoPromise).toEqual(bigEcho)
+
+  const nestedCompressedBody = compClient.encode(bigEcho) ?? new Uint8Array()
+  expect<number | undefined>(nestedCompressedBody[2]).toBe(1)
+  const forged = compClient.encode(
+    RpcRequest.of({ id: 99, body: nestedCompressedBody }),
+  )
+  if (forged !== null) compServerChannel.writeInbound(forged)
+  const forgedReply = compServerChannel.readOutbound()
+  expect<boolean>(forgedReply !== null).toBe(true)
+  if (forgedReply !== null) {
+    const decoded = compClient.decode(ByteBuf.wrap(forgedReply)) as RpcReply
+    expect<boolean>(decoded.ok).toBe(false)
+    expect<string>(decoded.error).toBe('Nested compression is not allowed')
+  }
 })

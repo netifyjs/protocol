@@ -55,6 +55,16 @@ export abstract class PacketCodec<O = unknown>
   private invalidHits: number
 
   /**
+   * Pipeline context for this codec once attached, or null
+   */
+  private context: HandlerContext | null
+
+  /**
+   * Whether the connection is still waiting for handshake completion
+   */
+  private handshaking: boolean
+
+  /**
    * @param protocol the protocol that knows the wire format
    * @param options buffering limits
    */
@@ -68,6 +78,8 @@ export abstract class PacketCodec<O = unknown>
     this.starts = []
     this.produced = []
     this.invalidHits = 0
+    this.context = null
+    this.handshaking = protocol.handshake !== null
   }
 
   /**
@@ -83,6 +95,7 @@ export abstract class PacketCodec<O = unknown>
    * @param context its place in the pipeline
    */
   public handlerAdded(context: HandlerContext): void {
+    this.context = context
     context.channel.attributes.set<PacketCodec>(PacketCodec.key, this)
   }
 
@@ -91,12 +104,98 @@ export abstract class PacketCodec<O = unknown>
    * @param context its place in the pipeline
    */
   public override handlerRemoved(context: HandlerContext): void {
+    if (this.context === context) this.context = null
+
     const attributes = context.channel.attributes
     if (attributes.get<PacketCodec>(PacketCodec.key) === this) {
       attributes.delete<PacketCodec>(PacketCodec.key)
     }
 
     super.handlerRemoved(context)
+  }
+
+  /**
+   * Marks handshake completion
+   */
+  public markReady(): void {
+    this.handshaking = false
+  }
+
+  /**
+   * Whether this codec is the sole outbound handler and can stage writes straight to the socket
+   */
+  public get soleOutbound(): boolean {
+    const context = this.context
+    if (
+      context === null ||
+      this.direct === null ||
+      this.framed() ||
+      !context.writesToSocket ||
+      !context.flushesToSocket
+    ) {
+      return false
+    }
+
+    for (
+      let cursor = context.next;
+      cursor !== null && cursor.next !== null;
+      cursor = cursor.next
+    ) {
+      const handler = cursor.handler as {
+        readonly write?: unknown
+        readonly flush?: unknown
+      }
+      if (
+        typeof handler.write === 'function' ||
+        typeof handler.flush === 'function'
+      ) {
+        return false
+      }
+    }
+
+    return true
+  }
+
+  /**
+   * Stages a packet straight into the socket slab and flushes, false if fallback is needed
+   * @param channel connection to write onto
+   * @param message anything heading out
+   */
+  public sendDirect(channel: Channel, message: unknown): boolean {
+    const writer = this.direct
+    if (writer === null) return false
+
+    let room: number
+    try {
+      room = writer.measure(message)
+    } catch (cause) {
+      this.context?.fireExceptionCaught(
+        new EncoderError('Encoding failed', { cause }),
+      )
+      return true
+    }
+
+    if (room < 0) return false
+
+    const offset = channel.reserve(room)
+    if (offset < 0) return false
+
+    let taken = -1
+    try {
+      taken = writer.write(message, channel.stagingBuffer, offset)
+    } catch (cause) {
+      this.context?.fireExceptionCaught(
+        new EncoderError('Encoding failed', { cause }),
+      )
+      return true
+    } finally {
+      channel.commit(taken < 0 ? room : room - taken)
+    }
+
+    if (taken < 0) return false
+
+    channel.flushDirect()
+    return true
   }
 
   /**
@@ -168,25 +267,38 @@ export abstract class PacketCodec<O = unknown>
   /**
    * Applies the invalid-packet policy to a failed framed stream packet
    * @param error decode error raised for the frame
-   * @param raw copy of the offending frame payload bytes
+   * @param bytes backing array holding the offending frame
+   * @param from first byte of the offending frame
+   * @param to index just past the offending frame
    * @param start reader index where the frame began
    * @param out decoded output batch
    * @param framed whether a stream length header precedes the payload
    */
   protected handleStreamInvalid(
     error: DecoderError,
-    raw: Uint8Array,
+    bytes: Uint8Array,
+    from: number,
+    to: number,
     start: number,
     out: O[],
     framed: boolean,
   ): void {
-    const policy = this.protocol.policyFor(raw, framed)
+    if (this.handshaking) {
+      this.protocol.clearFailurePolicy()
+      throw error
+    }
+
+    const policy = this.protocol.policyFor(bytes.subarray(from, to), framed)
     if (policy.action === 'close') throw error
 
     this.invalidHits += 1
     const count = this.invalidHits
     if (policy.action === 'emit') {
-      this.push(out, Invalid.of(error, raw, count) as O, start)
+      this.push(
+        out,
+        Invalid.of(error, bytes.slice(from, to), count) as O,
+        start,
+      )
     }
 
     if (policy.maxPerSession > 0 && count >= policy.maxPerSession) {
@@ -198,26 +310,36 @@ export abstract class PacketCodec<O = unknown>
    * Applies the invalid-packet policy to a single WebSocket message, returning a fatal error or null
    * @param context the connection
    * @param error decode error raised for the message
-   * @param raw copy of the offending message payload bytes
+   * @param bytes backing array holding the offending message
+   * @param from first byte of the offending message
+   * @param to index just past the offending message
    * @param framed whether a stream length header precedes the payload
    */
   protected handleMessageInvalid(
     context: HandlerContext,
     error: unknown,
-    raw: Uint8Array,
+    bytes: Uint8Array,
+    from: number,
+    to: number,
     framed: boolean,
   ): DecoderError | null {
     if (!(error instanceof DecoderError)) {
+      this.protocol.clearFailurePolicy()
       return new DecoderError('Decoding failed', { cause: error })
     }
 
-    const policy = this.protocol.policyFor(raw, framed)
+    if (this.handshaking) {
+      this.protocol.clearFailurePolicy()
+      return error
+    }
+
+    const policy = this.protocol.policyFor(bytes.subarray(from, to), framed)
     if (policy.action === 'close') return error
 
     this.invalidHits += 1
     const count = this.invalidHits
     if (policy.action === 'emit') {
-      context.fireChannelRead(Invalid.of(error, raw, count))
+      context.fireChannelRead(Invalid.of(error, bytes.slice(from, to), count))
     }
 
     if (policy.maxPerSession > 0 && count >= policy.maxPerSession) {

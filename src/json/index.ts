@@ -348,6 +348,11 @@ export class JsonProtocol extends TextProtocol {
   private lastTyped: Entry | null
 
   /**
+   * Entry found by the last direct measure, or null
+   */
+  private measuredEntry: Entry | null
+
+  /**
    * Reusable scratch buffer for direct encode calls
    */
   private scratch: Uint8Array
@@ -386,6 +391,7 @@ export class JsonProtocol extends TextProtocol {
     this.lastFastNamed = null
     this.lastType = null
     this.lastTyped = null
+    this.measuredEntry = null
     this.scratch = new Uint8Array(512)
     this.bypassFor = null
   }
@@ -396,7 +402,12 @@ export class JsonProtocol extends TextProtocol {
    */
   public static of(options: JsonOptions = {}): JsonProtocol {
     const key = options.key ?? 'type'
-    if (key.length === 0 || key === '__proto__') {
+    if (
+      key.length === 0 ||
+      key === '__proto__' ||
+      key === 'constructor' ||
+      key === 'prototype'
+    ) {
       throw new Error('Key is invalid')
     }
 
@@ -562,9 +573,13 @@ export class JsonProtocol extends TextProtocol {
     const fast = entry?.fastBytes ?? null
     if (fast !== null) {
       const room = fast.bound(packet as object)
-      if (room >= 0 && room <= 3 * this.maxFrameLength + 64) return room
+      if (room >= 0 && room <= 3 * this.maxFrameLength + 64) {
+        this.measuredEntry = entry
+        return room
+      }
     }
 
+    this.measuredEntry = null
     return super.measure(packet)
   }
 
@@ -579,7 +594,8 @@ export class JsonProtocol extends TextProtocol {
     target: Uint8Array,
     offset: number,
   ): number {
-    const entry = this.entryForWrite(packet)
+    const entry = this.measuredEntry
+    this.measuredEntry = null
     const fast = entry?.fastBytes ?? null
     if (fast !== null) {
       const written = fast.write(packet as object, target, offset)
@@ -685,6 +701,15 @@ export class JsonProtocol extends TextProtocol {
 
     if (entry === null) throw new DecoderError('Packet is unknown')
 
+    if (entry.invalid !== null) {
+      try {
+        return entry.shape.readPlain(record, this.key)
+      } catch (error) {
+        this.markFailurePolicy(entry.invalid)
+        throw error
+      }
+    }
+
     return entry.shape.readPlain(record, this.key)
   }
 
@@ -695,6 +720,8 @@ export class JsonProtocol extends TextProtocol {
   protected override packetInvalid(raw: Uint8Array): InvalidOptions | null {
     try {
       const text = JsonProtocol.utf8Slice.call(raw, 0, raw.length).trim()
+      JsonField.scan(text, JsonProtocol.deepest, 'Packet is too deep')
+
       const parsed: unknown = JSON.parse(text)
       if (
         typeof parsed !== 'object' ||
@@ -1364,7 +1391,7 @@ export class JsonProtocol extends TextProtocol {
       const max = String(field.max)
       if (!field.whole) {
         return {
-          fixed: 24,
+          fixed: 25,
           bound: [],
           write: [
             `if (typeof ${value} !== 'number' || !Number.isFinite(${value}) || ${value} < ${min} || ${value} > ${max}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Number is invalid')`,
@@ -1405,7 +1432,7 @@ export class JsonProtocol extends TextProtocol {
     if (field instanceof QuantizedField) {
       bindWriteField()
       return {
-        fixed: 24,
+        fixed: 25,
         bound: [],
         write: [
           `if (typeof ${value} !== 'number' || !Number.isFinite(${value})) throw new Failure(${fieldName}.refusal(${value}) ?? 'Number is invalid')`,
@@ -1447,7 +1474,7 @@ export class JsonProtocol extends TextProtocol {
           'target[at++] = 0x22',
           `const sl_${tag} = ${value}.length`,
           `if (sl_${tag} > 0) {`,
-          `if (sl_${tag} <= 48) {`,
+          `if (sl_${tag} <= 256) {`,
           `const as_${tag} = at`,
           `let ac_${tag} = true`,
           `for (let i_${tag} = 0; i_${tag} < sl_${tag}; i_${tag}++) {`,

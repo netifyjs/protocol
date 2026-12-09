@@ -483,4 +483,36 @@ test('compresses large binary frames above threshold with Zstd and blocks zip bo
   expect<() => unknown>((): unknown =>
     protocol.decode(ByteBuf.wrap(oversizeFrame)),
   ).toThrow('Decompressed frame is too large')
+
+  const wrapCompressed = (payload: Uint8Array): Uint8Array => {
+    const bodySize = 1 + payload.length
+    const frame = new Uint8Array(2 + bodySize)
+    frame[0] = (bodySize >>> 8) & 0xff
+    frame[1] = bodySize & 0xff
+    frame[2] = 1
+    frame.set(payload, 3)
+    return frame
+  }
+
+  const missingFcs = new Uint8Array([
+    0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00, 0x09, 0x00, 0x00, 0x41,
+  ])
+  expect<() => unknown>((): unknown =>
+    protocol.decode(ByteBuf.wrap(wrapCompressed(missingFcs))),
+  ).toThrow('Compressed frame is invalid')
+
+  const skippable = new Uint8Array([
+    0x50, 0x2a, 0x4d, 0x18, 0x00, 0x00, 0x00, 0x00,
+  ])
+  expect<() => unknown>((): unknown =>
+    protocol.decode(ByteBuf.wrap(wrapCompressed(skippable))),
+  ).toThrow('Compressed frame is invalid')
+
+  const singleCompressed = Bun.zstdCompressSync(new Uint8Array([1, 0, 1, 0x61]))
+  const concatenated = new Uint8Array(singleCompressed.length * 2)
+  concatenated.set(singleCompressed, 0)
+  concatenated.set(singleCompressed, singleCompressed.length)
+  expect<() => unknown>((): unknown =>
+    protocol.decode(ByteBuf.wrap(wrapCompressed(concatenated))),
+  ).toThrow('Compressed frame is invalid')
 })

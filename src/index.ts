@@ -134,7 +134,11 @@ export type { JsonOptions } from './json/index.ts'
 export { MessagePackFrameCodec, MessagePackProtocol } from './msgpack/index.ts'
 export type { MessagePackOptions } from './msgpack/index.ts'
 export { Packet } from './packet/index.ts'
-export type { PacketClass, PacketOptions } from './packet/index.ts'
+export type {
+  PacketAttempt,
+  PacketClass,
+  PacketOptions,
+} from './packet/index.ts'
 export { NameTable } from './names/index.ts'
 export { type DirectWriter, Protocol } from './protocol/index.ts'
 export type { Role } from './protocol/index.ts'

@@ -458,4 +458,57 @@ test('enforces weighted rate limits on session meters, memory store and Redis st
   failRedis = true
   expect<boolean>(await redisStore.take('fb', 10, 60_000, 7)).toBe(true)
   expect<boolean>(await redisStore.take('fb', 10, 60_000, 4)).toBe(false)
+
+  const scriptCommands: string[][] = []
+  let loaded = false
+  const shaRedis: RedisLimitClient = {
+    /**
+     * Simulates NOSCRIPT on first EVALSHA and accepts EVAL fallback
+     * @param command Redis command
+     * @param args command arguments
+     */
+    send: (command: string, args: string[]): Promise<unknown> => {
+      scriptCommands.push([command, ...args])
+      if (command === 'EVALSHA' && !loaded) {
+        return Promise.reject(new Error('NOSCRIPT No matching script'))
+      }
+
+      if (command === 'EVAL') loaded = true
+      return Promise.resolve(1)
+    },
+  }
+  const shaStore = new RedisLimitStore({
+    /**
+     * Fake Redis with script cache
+     */
+    redis: shaRedis,
+  })
+  expect<boolean>(await shaStore.take('user', 10, 1000, 0.0001)).toBe(true)
+  expect<string | undefined>(scriptCommands[0]?.[0]).toBe('EVALSHA')
+  expect<string | undefined>(scriptCommands[1]?.[0]).toBe('EVAL')
+  expect<boolean>(
+    scriptCommands[1]?.[1]?.includes("string.format('%.6f', nextDue)") === true,
+  ).toBe(true)
+  expect<boolean>(
+    scriptCommands[1]?.[1]?.includes('math.max(0.001, interval * cost)') ===
+      true,
+  ).toBe(true)
+
+  expect<boolean>(await shaStore.take('user', 10, 1000, 1)).toBe(true)
+  expect<string | undefined>(scriptCommands[2]?.[0]).toBe('EVALSHA')
+  expect<boolean>(await shaStore.take('user', 0, 1000)).toBe(false)
+  expect<boolean>(await shaStore.take('user', 10, 0)).toBe(false)
+  expect<() => RedisLimitStore>(
+    (): RedisLimitStore =>
+      new RedisLimitStore({
+        /**
+         * Fake Redis client
+         */
+        redis: shaRedis,
+        /**
+         * Invalid error policy
+         */
+        onError: 'bogus' as 'deny',
+      }),
+  ).toThrow('Limit error policy is invalid')
 })

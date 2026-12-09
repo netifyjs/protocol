@@ -270,6 +270,10 @@ test('compiles extended MessagePack types including map16, str32, bigints, tuple
   const bigPacket = Sample.of({ ...values, text: bigString })
   const bigWire = wide.encode(bigPacket) ?? new Uint8Array()
   expect<unknown>(wide.decode(ByteBuf.wrap(bigWire))).toEqual(bigPacket)
+
+  const mediumAscii = Sample.of({ ...values, text: 'm'.repeat(48) })
+  const mediumWire = wide.encode(mediumAscii) ?? new Uint8Array()
+  expect<unknown>(wide.decode(ByteBuf.wrap(mediumWire))).toEqual(mediumAscii)
 })
 
 test('strips unknown MessagePack fields under strip mode and rejects duplicate and prototype keys', (): void => {
@@ -337,6 +341,15 @@ test('strips unknown MessagePack fields under strip mode and rejects duplicate a
   )
 
   for (const dangerous of ['__proto__', 'constructor', 'prototype']) {
+    expect<() => unknown>((): unknown =>
+      MessagePackProtocol.of({
+        /**
+         * Forbidden type tag key
+         */
+        key: dangerous,
+      }),
+    ).toThrow('Key is invalid')
+
     const encoder = new TextEncoder()
     const keyBytes = encoder.encode(dangerous)
     const body = new Uint8Array(

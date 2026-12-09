@@ -104,7 +104,12 @@ export class BinaryFrameCodec extends BinaryCodec {
    * @param message anything heading out
    */
   public override write(context: HandlerContext, message: unknown): void {
-    if (message instanceof ByteBuf || message instanceof Uint8Array) {
+    if (
+      message instanceof BinaryWebSocketFrame ||
+      message instanceof TextWebSocketFrame ||
+      message instanceof ByteBuf ||
+      message instanceof Uint8Array
+    ) {
       context.write(message)
       return
     }

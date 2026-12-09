@@ -1,6 +1,7 @@
 import {
   ByteBuf,
   DatagramChannel,
+  DecoderError,
   InboundHandlerAdapter,
   ReconnectingClient,
   WebSocketChannel,
@@ -211,7 +212,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
       if (session.moving) return
     }
 
-    if (message instanceof Invalid) {
+    if (message.constructor === Invalid) {
       this.emit(context, session, message)
       return
     }
@@ -351,7 +352,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
 
     if (session.moving && !(message instanceof Closed)) return
 
-    if (message instanceof Invalid) {
+    if (message.constructor === Invalid) {
       this.emit(context, session, message)
       return
     }
@@ -584,18 +585,27 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     request: RpcRequest,
   ): void {
     const protocol = session.protocol
-    if (protocol?.calls == null) {
+    const terms = protocol?.calls ?? null
+    if (protocol === null || terms === null) {
       this.replyError(session, request.id, 'Protocol has no RPC')
+      return
+    }
+
+    if (terms.maxBody !== null && request.body.length > terms.maxBody) {
+      this.replyError(session, request.id, 'Request is too large')
       return
     }
 
     const buffer = ByteBuf.wrap(request.body)
     let inner: object | null
     try {
-      inner = protocol.decode(buffer)
+      inner = protocol.decodeInner(buffer)
     } catch (error) {
-      this.replyError(
+      protocol.clearFailurePolicy()
+      this.recordInvalidRpc(
+        context,
         session,
+        protocol,
         request.id,
         error instanceof Error ? error.message : 'Packet is invalid',
       )
@@ -603,7 +613,13 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     }
 
     if (inner === null || buffer.readableBytes > 0) {
-      this.replyError(session, request.id, 'Packet is invalid')
+      this.recordInvalidRpc(
+        context,
+        session,
+        protocol,
+        request.id,
+        'Packet is invalid',
+      )
       return
     }
 
@@ -633,11 +649,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
           ? bound(session, inner)
           : this.runWithMiddleware(bound, session, inner)
     } catch (error) {
-      this.replyError(
-        session,
-        request.id,
-        error instanceof Error ? error.message : 'Handler failed',
-      )
+      this.failRpc(context, session, terms.exposeErrors, request.id, error)
       return
     }
 
@@ -647,11 +659,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
           this.finishRpc(context, session, protocol, request.id, value)
         },
         (error: unknown): void => {
-          this.replyError(
-            session,
-            request.id,
-            error instanceof Error ? error.message : 'Handler failed',
-          )
+          this.failRpc(context, session, terms.exposeErrors, request.id, error)
         },
       )
       this.hold(context, work, session)
@@ -691,8 +699,14 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
 
     let body: Uint8Array | null
     try {
-      body = protocol.encode(outcome)
+      body = protocol.encodeInner(outcome)
     } catch (error) {
+      if (protocol.calls?.exposeErrors === false) {
+        this.replyError(session, id, 'Request failed')
+        context.fireExceptionCaught(error)
+        return
+      }
+
       this.replyError(
         session,
         id,
@@ -710,6 +724,62 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   }
 
   /**
+   * Records a malformed RPC body strike
+   * @param context the connection
+   * @param session who sent the request
+   * @param protocol protocol carrying the invalid policy
+   * @param id correlation id from the request
+   * @param message failure description
+   */
+  private recordInvalidRpc(
+    context: HandlerContext,
+    session: Session,
+    protocol: Protocol,
+    id: number,
+    message: string,
+  ): void {
+    const count = session.recordInvalid()
+    this.replyError(session, id, message)
+
+    const limit = protocol.invalid.maxPerSession
+    if (limit > 0 && count >= limit) {
+      PacketDispatcher.hangUp(
+        context,
+        session,
+        new DecoderError('Too many invalid packets'),
+      )
+    }
+  }
+
+  /**
+   * Replies to a failed RPC handler according to the error exposure setting
+   * @param context the connection
+   * @param session who sent the request
+   * @param exposeErrors whether raw handler error text may be returned
+   * @param id correlation id from the request
+   * @param error what the handler threw
+   */
+  private failRpc(
+    context: HandlerContext,
+    session: Session,
+    exposeErrors: boolean,
+    id: number,
+    error: unknown,
+  ): void {
+    if (!exposeErrors) {
+      this.replyError(session, id, 'Request failed')
+      context.fireExceptionCaught(error)
+      return
+    }
+
+    this.replyError(
+      session,
+      id,
+      error instanceof Error ? error.message : 'Handler failed',
+    )
+  }
+
+  /**
    * Sends an RPC error reply truncated to the wire error limit
    * @param session who sent the request
    * @param id correlation id from the request
@@ -723,9 +793,23 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
         id,
         ok: false,
         body: PacketDispatcher.emptyBytes,
-        error: message.slice(0, 256),
+        error: PacketDispatcher.truncate(message, 256),
       }),
     )
+  }
+
+  /**
+   * Truncates a string without splitting a trailing UTF-16 surrogate pair
+   * @param text string to trim
+   * @param limit maximum UTF-16 code units
+   */
+  private static truncate(text: string, limit: number): string {
+    if (text.length <= limit) return text
+
+    const code = text.charCodeAt(limit - 1)
+    return code >= 0xd800 && code <= 0xdbff
+      ? text.slice(0, limit - 1)
+      : text.slice(0, limit)
   }
 
   /**

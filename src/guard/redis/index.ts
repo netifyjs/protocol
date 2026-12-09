@@ -56,19 +56,29 @@ export class RedisLimitStore implements LimitStore {
   public static readonly defaultPrefix: string = 'netify:limit'
 
   /**
+   * Valid failure policies for Redis errors
+   */
+  private static readonly failures: ReadonlySet<string> = new Set<string>([
+    'fallback',
+    'deny',
+    'allow',
+    'throw',
+  ])
+
+  /**
    * Atomic GCRA check using Redis server time and automatic expiry
    */
   private static readonly takeScript: string = `
 local t = redis.call('TIME')
-local now = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
+local now = tonumber(t[1]) * 1000 + tonumber(t[2]) / 1000
 local count = tonumber(ARGV[1])
 local window = tonumber(ARGV[2])
 local cost = tonumber(ARGV[3]) or 1
-if cost <= 0 or cost > count then
+if not count or count <= 0 or not window or window <= 0 or cost <= 0 or cost > count then
   return 0
 end
 local interval = window / count
-local emission = interval * cost
+local emission = math.max(0.001, interval * cost)
 local stored = tonumber(redis.call('GET', KEYS[1]))
 local due = stored or now
 local start = due > now and due or now
@@ -77,8 +87,15 @@ if start - now > window - emission + 0.001 then
 end
 local nextDue = start + emission
 local ttl = math.max(1, math.ceil(nextDue - now))
-redis.call('SET', KEYS[1], string.format('%.3f', nextDue), 'PX', ttl)
+redis.call('SET', KEYS[1], string.format('%.6f', nextDue), 'PX', ttl)
 return 1`
+
+  /**
+   * SHA1 digest of the Lua script for EVALSHA calls
+   */
+  private static readonly takeSha: string = new Bun.CryptoHasher('sha1')
+    .update(RedisLimitStore.takeScript)
+    .digest('hex')
 
   /**
    * Connection the commands run on
@@ -133,22 +150,81 @@ return 1`
     window: number,
     cost = 1,
   ): Promise<boolean> {
-    if (!Number.isFinite(cost) || cost <= 0 || cost > count) return false
+    if (
+      !Number.isFinite(count) ||
+      count <= 0 ||
+      !Number.isFinite(window) ||
+      window <= 0 ||
+      !Number.isFinite(cost) ||
+      cost <= 0 ||
+      cost > count
+    ) {
+      return false
+    }
 
+    const fullKey = `${this.prefix}:${key}`
+    const countText = String(count)
+    const windowText = String(window)
+    const costText = String(cost)
     try {
-      const result: unknown = await this.redis.send('EVAL', [
-        RedisLimitStore.takeScript,
-        '1',
-        `${this.prefix}:${key}`,
-        String(count),
-        String(window),
-        String(cost),
-      ])
+      const result: unknown = await this.runScript(
+        fullKey,
+        countText,
+        windowText,
+        costText,
+      )
       return result === 1 || result === '1'
     } catch (err) {
       this.logger?.warn({ err }, 'Redis limit check failed')
       return this.recover(key, count, window, cost, err)
     }
+  }
+
+  /**
+   * Executes the rate limit script with EVALSHA and falls back once on NOSCRIPT
+   * @param key full prefixed Redis key
+   * @param count stringified unit limit
+   * @param window stringified window in ms
+   * @param cost stringified unit cost
+   */
+  private async runScript(
+    key: string,
+    count: string,
+    window: string,
+    cost: string,
+  ): Promise<unknown> {
+    try {
+      return await this.redis.send('EVALSHA', [
+        RedisLimitStore.takeSha,
+        '1',
+        key,
+        count,
+        window,
+        cost,
+      ])
+    } catch (error) {
+      if (!RedisLimitStore.isNoScript(error)) throw error
+
+      return this.redis.send('EVAL', [
+        RedisLimitStore.takeScript,
+        '1',
+        key,
+        count,
+        window,
+        cost,
+      ])
+    }
+  }
+
+  /**
+   * Whether a Redis error indicates the cached SHA script is not loaded
+   * @param error rejection thrown by the Redis client
+   */
+  private static isNoScript(error: unknown): boolean {
+    if (error instanceof Error) return error.message.includes('NOSCRIPT')
+    if (typeof error === 'string') return error.includes('NOSCRIPT')
+
+    return false
   }
 
   /**
@@ -184,6 +260,13 @@ return 1`
     const prefix = options.prefix ?? RedisLimitStore.defaultPrefix
     if (prefix.length === 0 || /\s/.test(prefix)) {
       return 'Limit prefix is invalid'
+    }
+
+    if (
+      options.onError !== undefined &&
+      !RedisLimitStore.failures.has(options.onError)
+    ) {
+      return 'Limit error policy is invalid'
     }
 
     if (

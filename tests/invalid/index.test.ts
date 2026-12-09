@@ -349,4 +349,67 @@ test('supports emit, drop, per-packet overrides and maxPerSession without swallo
     await client.channel.close()
     await server.channel.close()
   }
+
+  const sharedJson = JsonProtocol.of()
+    .add<Message>('msg', Message)
+    .add<SoftMessage>('soft', SoftMessage)
+  expect<() => unknown>((): unknown =>
+    sharedJson.message('{"type":"soft","text":""}'),
+  ).toThrow('Text is too short')
+
+  const strictCollector = new Collector()
+  const strictChannel = EmbeddedChannel.of(
+    sharedJson.codec(),
+    PacketDispatcher.of<unknown>().add<Collector>(strictCollector),
+  )
+  expect<() => unknown>((): unknown =>
+    strictChannel.writeInbound(encoder.encode('{"type":"msg","text":""}\n')),
+  ).toThrow('Text is too short')
+  expect<number>(strictCollector.invalid.length).toBe(0)
+  expect<boolean>(strictChannel.isActive).toBe(false)
+
+  const deepChannel = EmbeddedChannel.of(
+    sharedJson.codec(),
+    PacketDispatcher.of<unknown>().add<Collector>(new Collector()),
+  )
+  const nestedBrackets = `${'['.repeat(400)}${']'.repeat(400)}\n`
+  expect<() => unknown>((): unknown =>
+    deepChannel.writeInbound(encoder.encode(nestedBrackets)),
+  ).toThrow('Packet is too deep')
+  expect<boolean>(deepChannel.isActive).toBe(false)
+
+  const versionedDrop = BinaryProtocol.of({
+    /**
+     * Two byte length
+     */
+    length: 2,
+    /**
+     * One byte opcode
+     */
+    opcode: 1,
+    /**
+     * Drop invalid frames after handshake
+     */
+    invalid: {
+      /**
+       * Drop bad packets
+       */
+      action: 'drop',
+    },
+  })
+    .add<Message>(1, Message)
+    .versioned({
+      /**
+       * Protocol version
+       */
+      version: 1,
+    })
+  const preHandshakeChannel = EmbeddedChannel.of(
+    versionedDrop.codec(),
+    PacketDispatcher.of<unknown>(),
+  )
+  expect<() => unknown>((): unknown =>
+    preHandshakeChannel.writeInbound(new Uint8Array([0, 3, 1, 0, 0])),
+  ).toThrow('Text is too short')
+  expect<boolean>(preHandshakeChannel.isActive).toBe(false)
 })

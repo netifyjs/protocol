@@ -159,29 +159,43 @@ export class ReliableCodec
     try {
       packet = DatagramCodec.packet(this.protocol, content)
     } catch (error) {
-      if (!(error instanceof DecoderError)) throw error
+      if (!(error instanceof DecoderError)) {
+        this.protocol.clearFailurePolicy()
+        throw error
+      }
 
       this.refusals += 1
       if (!this.protocol.handlesInvalid) {
+        this.protocol.clearFailurePolicy()
         message.peer.close()
         return
       }
 
-      const raw = content.array.slice(
-        content.arrayOffset + start,
-        content.arrayOffset + start + size,
+      const session = this.sessions.get(message.peer)
+      if (session === undefined || session.waiting) {
+        this.protocol.clearFailurePolicy()
+        message.peer.close()
+        return
+      }
+
+      const from = content.arrayOffset + start
+      const to = from + size
+      const policy = this.protocol.policyFor(
+        content.array.subarray(from, to),
+        true,
       )
-      const policy = this.protocol.policyFor(raw, true)
       if (policy.action === 'close') {
         message.peer.close()
         return
       }
 
-      const session = this.session<unknown>(context.channel, message.peer)
       const count = session.recordInvalid()
       if (policy.action === 'emit') {
         context.fireChannelRead(
-          Arrival.of(session, Invalid.of(error, raw, count)),
+          Arrival.of(
+            session,
+            Invalid.of(error, content.array.slice(from, to), count),
+          ),
         )
       }
 

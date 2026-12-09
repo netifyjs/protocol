@@ -1,0 +1,45 @@
+name: Fuzz
+
+on:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: protocol
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: protocol
+
+      - uses: actions/checkout@v4
+        with:
+          repository: netifyjs/netify
+          path: netify
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: protocol/.tool-versions
+
+      - name: Link Netify
+        working-directory: netify
+        run: bun link
+
+      - run: bun install --frozen-lockfile
+
+      - name: Run deep fuzz suite
+        env:
+          FUZZ_ITERATIONS: '50000'
+        run: bun test tests/fuzz/index.test.ts
