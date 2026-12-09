@@ -5,6 +5,7 @@ import { EmbeddedChannel } from '@netifyjs/netify'
 import {
   Blocked,
   Field,
+  Guards,
   Hello,
   JsonProtocol,
   MemoryLimitStore,
@@ -13,8 +14,6 @@ import {
   PacketDispatcher,
   RedisLimitStore,
   Session,
-  guard,
-  limit,
   on,
   requires,
   when,
@@ -62,6 +61,16 @@ class LateStore implements LimitStore {
 const store = new LateStore()
 
 /**
+ * Guards for anonymous sessions
+ */
+const anonymous = Guards.for()
+
+/**
+ * Guards for sessions identified by a string name
+ */
+const named = Guards.for<string>()
+
+/**
  * A chat room that notes what got through and what didn't
  * @class
  */
@@ -90,7 +99,7 @@ class Room {
    * @param packet the line
    */
   @on<Chat>(Chat)
-  @limit<Chat>(2, 200)
+  @Guards.limit<Chat>(2, 200)
   public chat(session: Session, packet: Chat): void {
     this.heard.push(packet.text)
   }
@@ -127,10 +136,10 @@ class Lounge extends Room {
    * @param packet the line
    */
   @on<Chat>(Chat)
-  @guard<Chat, string>((session: Session<string>): string | null =>
+  @named.guard<Chat>((session: Session<string>): string | null =>
     session.user === null ? 'Login is needed' : null,
   )
-  @limit<Chat, string>(5, 'minute', {
+  @named.limit<Chat>(5, 'minute', {
     /**
      * Counts each name
      * @param session who said it
@@ -306,13 +315,13 @@ test('scopes rate limit meter slots per dispatcher', (): void => {
 
 test('refuses guards that could never run', (): void => {
   expect<() => void>((): void => {
-    limit(0, 'second')
+    Guards.limit(0, 'second')
   }).toThrow('Limit count is invalid')
   expect<() => void>((): void => {
-    limit(1, -5)
+    Guards.limit(1, -5)
   }).toThrow('Limit window is invalid')
   expect<() => void>((): void => {
-    limit(1, 'second', { store: new MemoryLimitStore() })
+    Guards.limit(1, 'second', { store: new MemoryLimitStore() })
   }).toThrow('Limit with a store needs a key')
 
   /**
@@ -323,7 +332,7 @@ test('refuses guards that could never run', (): void => {
     /**
      * Never routed
      */
-    @limit(1, 'second')
+    @Guards.limit(1, 'second')
     public loose(): void {
       return
     }
@@ -338,7 +347,7 @@ test('refuses guards that could never run', (): void => {
      * Events can't be turned away
      */
     @when<Opened>(Opened)
-    @limit(1, 'second')
+    @Guards.limit(1, 'second')
     public opened(): void {
       return
     }
@@ -382,7 +391,7 @@ test('enforces weighted rate limits on session meters, memory store and Redis st
      * @param packet the chat line
      */
     @on<Chat>(Chat)
-    @limit<Chat>(10, 'second', {
+    @Guards.limit<Chat>(10, 'second', {
       /**
        * Weight equals the text length
        * @param packet the chat line
@@ -528,11 +537,11 @@ test('applies class-level guards and shared limits in inheritance order on packe
    * Base controller with a shared rate limit and login guard
    * @class
    */
-  @guard<unknown, string>((session: Session<string>): string | null => {
+  @named.guard((session: Session<string>): string | null => {
     trace.push('base')
     return session.user === null ? 'Login is needed' : null
   })
-  @limit<unknown, string>(2, 500)
+  @named.limit(2, 500)
   class BaseController {
     /**
      * Notes each accepted route call
@@ -591,7 +600,7 @@ test('applies class-level guards and shared limits in inheritance order on packe
    * Subclass adding another class guard and a method guard
    * @class
    */
-  @guard<unknown, string>((session: Session<string>): string | null => {
+  @named.guard((session: Session<string>): string | null => {
     trace.push('sub')
     return session.user === 'banned' ? 'User is banned' : null
   })
@@ -602,7 +611,7 @@ test('applies class-level guards and shared limits in inheritance order on packe
      * @param packet requested action
      */
     @on<Action>(Action)
-    @guard<Action, string>(
+    @named.guard<Action>(
       (_session: Session<string>, packet: Action): string | null => {
         trace.push('method')
         return packet.kind === 'forbidden' ? 'Action is forbidden' : null
@@ -658,7 +667,7 @@ test('applies class-level guards and shared limits in inheritance order on packe
    * Guarded class with only an event listener and no packet routes
    * @class
    */
-  @guard((): string | null => null)
+  @anonymous.guard((): string | null => null)
   class EventsOnly {
     /**
      * Event listener alone cannot satisfy a class guard
@@ -673,7 +682,7 @@ test('applies class-level guards and shared limits in inheritance order on packe
    * Rate-limited class with no routed methods
    * @class
    */
-  @limit(1, 'second')
+  @anonymous.limit(1, 'second')
   class EmptyGuarded {
     /**
      * Plain helper method without a route
@@ -952,4 +961,178 @@ test('enforces version and feature requirements with requires on methods and cla
       reason: '',
     }),
   ).toThrow('Reason is invalid')
+})
+
+test('Guards.for scopes guard and limit decorators to one user type', (): void => {
+  type Player = {
+    /**
+     * Player account name
+     */
+    readonly name: string
+  }
+
+  /**
+   * Emote packet sent by a player
+   * @class
+   */
+  class Emote extends Packet.of({
+    /**
+     * Emote identifier
+     */
+    kind: Field.string({ max: 16 }),
+  }) {}
+
+  const guards = Guards.for<Player>()
+  const { guard: playerGuard, limit: playerLimit } = Guards.for<Player>()
+
+  /**
+   * Turns away sessions without a logged in player
+   * @param session active connection
+   */
+  const loggedIn = (session: Session<Player>): string | null =>
+    session.user === null ? 'Login is needed' : null
+
+  /**
+   * Rejects shouty chat lines
+   * @param session active connection
+   * @param packet incoming chat message
+   */
+  const noShout = (session: Session<Player>, packet: Chat): string | null =>
+    packet.text.startsWith('!') && session.user?.name !== 'mod'
+      ? 'No shouting'
+      : null
+
+  /**
+   * Handler class using user-scoped class and method guards
+   * @class
+   */
+  @guards.guard(loggedIn)
+  @guards.limit(2, 'second', {
+    /**
+     * Counts per player name
+     * @param session active connection
+     */
+    key: (session: Session<Player>): string => session.user?.name ?? 'guest',
+  })
+  class Social {
+    /**
+     * Accepted lines and emotes
+     */
+    public readonly heard: string[]
+
+    /**
+     * Refusal reasons emitted by guards
+     */
+    public readonly refused: string[]
+
+    /**
+     * Starts empty
+     */
+    public constructor() {
+      this.heard = []
+      this.refused = []
+    }
+
+    /**
+     * Accepts a chat line
+     * @param session active connection
+     * @param packet incoming chat message
+     */
+    @on<Chat>(Chat)
+    @guards.guard<Chat>(noShout)
+    public chat(session: Session<Player>, packet: Chat): void {
+      this.heard.push(`${session.user?.name ?? ''}:${packet.text}`)
+    }
+
+    /**
+     * Accepts an emote
+     * @param session active connection
+     * @param packet incoming emote
+     */
+    @on<Emote>(Emote)
+    public emote(session: Session<Player>, packet: Emote): void {
+      this.heard.push(`${session.user?.name ?? ''}:${packet.kind}`)
+    }
+
+    /**
+     * Records blocked events
+     * @param _session active connection
+     * @param event why a packet was refused
+     */
+    @when<Blocked>(Blocked)
+    public blocked(_session: Session<Player>, event: Blocked): void {
+      this.refused.push(event.reason)
+    }
+  }
+
+  /**
+   * Handler class using destructured scoped decorators
+   * @class
+   */
+  @playerGuard(loggedIn)
+  @playerLimit(1, 'second')
+  class PingHandler {
+    /**
+     * Accepted ping count
+     */
+    public count: number
+
+    /**
+     * Starts at zero
+     */
+    public constructor() {
+      this.count = 0
+    }
+
+    /**
+     * Records a login packet
+     * @param session active connection
+     * @param packet login payload
+     */
+    @on<Login>(Login)
+    public ping(session: Session<Player>, packet: Login): void {
+      if (session.user !== null && packet.name.length > 0) this.count += 1
+    }
+  }
+
+  const social = new Social()
+  const pingHandler = new PingHandler()
+  const protocol = JsonProtocol.of()
+    .add<Chat>('chat', Chat)
+    .add<Emote>('emote', Emote)
+    .add<Login>('login', Login)
+  const channel = EmbeddedChannel.of(
+    protocol.codec(),
+    PacketDispatcher.of<Player>()
+      .add<Social>(social)
+      .add<PingHandler>(pingHandler),
+  )
+
+  const send = (packet: object): void => {
+    const out = EmbeddedChannel.of(protocol.codec())
+    out.writeOutbound(packet)
+    const frame = out.readOutbound()
+    if (frame !== null) channel.writeInbound(frame)
+  }
+
+  send(Chat.of({ room: 1, text: 'hi' }))
+  expect<string[]>(social.heard).toEqual([])
+  expect<string[]>(social.refused).toEqual(['Login is needed'])
+
+  Session.of<Player>(channel).user = { name: 'ada' }
+
+  send(Chat.of({ room: 1, text: '!loud' }))
+  send(Chat.of({ room: 1, text: 'hello' }))
+  send(Emote.of({ kind: 'wave' }))
+  send(Login.of({ name: 'a' }))
+  send(Login.of({ name: 'b' }))
+
+  expect<string[]>(social.heard).toEqual(['ada:hello'])
+  expect<string[]>(social.refused).toEqual([
+    'Login is needed',
+    'No shouting',
+    'Rate is limited',
+    'Rate is limited',
+  ])
+  expect<number>(pingHandler.count).toBe(1)
 })

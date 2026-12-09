@@ -5,6 +5,7 @@ import { ByteBuf, EmbeddedChannel } from '@netifyjs/netify'
 import {
   BinaryProtocol,
   Field,
+  Guards,
   JsonProtocol,
   Packet,
   PacketDispatcher,
@@ -12,7 +13,6 @@ import {
   RpcRequest,
   Session,
   Welcome,
-  guard,
   on,
   type MiddlewareContext,
   type Protocol,
@@ -48,7 +48,7 @@ class Calculator {
    * @param packet input number
    */
   @on<Double>(Double)
-  @guard<Double>((_session: Session, packet: Double): string | null =>
+  @Guards.guard<Double>((_session: Session, packet: Double): string | null =>
     packet.value === 0 ? 'Zero is refused' : null,
   )
   public async double(session: Session, packet: Double): Promise<Doubled> {

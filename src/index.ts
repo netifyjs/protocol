@@ -98,12 +98,11 @@ export type {
 export { PacketGroup } from './group/index.ts'
 export {
   GuardChain,
+  GuardScope,
   Guards,
   MemoryLimitStore,
   RateLimit,
   RedisLimitStore,
-  guard,
-  limit,
   requires,
 } from './guard/index.ts'
 export type {

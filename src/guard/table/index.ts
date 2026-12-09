@@ -92,6 +92,37 @@ export class Guards {
   }
 
   /**
+   * Creates guard and limit decorators bound to one session user type
+   */
+  public static for<U = unknown>(): GuardScope<U> {
+    return new GuardScope<U>(Guards.shared)
+  }
+
+  /**
+   * Puts a check of your own in front of a handler or class
+   * @param check why a packet is turned away, or null
+   */
+  public static guard<P = unknown, U = unknown>(
+    check: GuardCheck<P, U>,
+  ): GuardDecorator<P> {
+    return Guards.shared.decorator<P>(Guards.fixed(check as Guard))
+  }
+
+  /**
+   * Lets a set number of packets through to a handler or class in each window
+   * @param count most packets in a window
+   * @param per how long a window lasts
+   * @param options what's counted and where
+   */
+  public static limit<P = unknown, U = unknown>(
+    count: number,
+    per: LimitWindow,
+    options: LimitOptions<P, U> = {},
+  ): GuardDecorator<P> {
+    return Guards.shared.decorator<P>(RateLimit.plan<P, U>(count, per, options))
+  }
+
+  /**
    * Every guard a method was decorated with
    * @param method any value found on a handler
    */
@@ -127,22 +158,40 @@ export class Guards {
 }
 
 /**
- * Puts a check of your own in front of a handler or class
- * @param check why a packet is turned away, or null
+ * Guard and rate limit decorators scoped to one session user type
+ * @class
  */
-export const guard = <P = unknown, U = unknown>(
-  check: GuardCheck<P, U>,
-): GuardDecorator<P> => Guards.shared.decorator<P>(Guards.fixed(check as Guard))
+export class GuardScope<U = unknown> {
+  /**
+   * Table that stores each guard plan
+   */
+  private readonly table: Guards
 
-/**
- * Lets a set number of packets through to a handler in each window
- * @param count most packets in a window
- * @param per how long a window lasts
- * @param options what's counted and where
- */
-export const limit = <P = unknown, U = unknown>(
-  count: number,
-  per: LimitWindow,
-  options: LimitOptions<P, U> = {},
-): GuardDecorator<P> =>
-  Guards.shared.decorator<P>(RateLimit.plan<P, U>(count, per, options))
+  /**
+   * @param table shared guard table
+   */
+  public constructor(table: Guards) {
+    this.table = table
+  }
+
+  /**
+   * Puts a check of your own in front of a handler or class
+   * @param check why a packet is turned away, or null
+   */
+  public readonly guard = <P = unknown>(
+    check: GuardCheck<P, U>,
+  ): GuardDecorator<P> => this.table.decorator<P>(Guards.fixed(check as Guard))
+
+  /**
+   * Lets a set number of packets through to a handler or class in each window
+   * @param count most packets in a window
+   * @param per how long a window lasts
+   * @param options what's counted and where
+   */
+  public readonly limit = <P = unknown>(
+    count: number,
+    per: LimitWindow,
+    options: LimitOptions<P, U> = {},
+  ): GuardDecorator<P> =>
+    this.table.decorator<P>(RateLimit.plan<P, U>(count, per, options))
+}

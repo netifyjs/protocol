@@ -12,7 +12,7 @@ export type {
 } from './redis/index.ts'
 export { requires } from './requires/index.ts'
 export type { RequiresOptions } from './requires/index.ts'
-export { Guards, guard, limit } from './table/index.ts'
+export { GuardScope, Guards } from './table/index.ts'
 export type {
   Guard,
   GuardCheck,
