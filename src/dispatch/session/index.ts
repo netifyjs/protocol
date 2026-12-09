@@ -2,6 +2,7 @@ import {
   AttributeKey,
   ByteBuf,
   DecoderError,
+  RingQueue,
   type Channel,
   type PacketAddress,
   type ReliablePeer,
@@ -153,7 +154,7 @@ export class Session<U = unknown> {
   /**
    * Packets waiting behind an async handler on a peer session, or null
    */
-  private queued: unknown[] | null
+  private queued: RingQueue<unknown> | null
 
   /**
    * Sends for UDP sessions, or null for channels
@@ -657,7 +658,7 @@ export class Session<U = unknown> {
    * @param force bypasses the cap for a final close event
    */
   public enqueue(message: unknown, force = false): boolean {
-    const queue = this.queued ?? []
+    const queue = this.queued ?? new RingQueue<unknown>()
     if (!force && queue.length >= Session.queueLimit) return false
 
     queue.push(message)
