@@ -13,7 +13,7 @@ import {
 
 import { DatagramCodec } from '../datagram/index.ts'
 import { Arrival } from '../dispatch/arrival/index.ts'
-import { Closed, Opened } from '../dispatch/event/index.ts'
+import { Closed, Invalid, Opened } from '../dispatch/event/index.ts'
 import type { PacketType } from '../dispatch/route/index.ts'
 import { Session, type SessionLink } from '../dispatch/session/index.ts'
 import type { Protocol } from '../protocol/index.ts'
@@ -135,6 +135,7 @@ export class ReliableCodec
       this,
       this.protocol.handshake,
       this.protocol.handoff,
+      this.protocol,
     )
     this.sessions.set(peer, session)
     return session
@@ -151,14 +152,43 @@ export class ReliableCodec
       return
     }
 
+    const content = message.content
+    const start = content.readerIndex
+    const size = content.readableBytes
     let packet: object
     try {
-      packet = DatagramCodec.packet(this.protocol, message.content)
+      packet = DatagramCodec.packet(this.protocol, content)
     } catch (error) {
       if (!(error instanceof DecoderError)) throw error
 
       this.refusals += 1
-      message.peer.close()
+      if (!this.protocol.handlesInvalid) {
+        message.peer.close()
+        return
+      }
+
+      const raw = content.array.slice(
+        content.arrayOffset + start,
+        content.arrayOffset + start + size,
+      )
+      const policy = this.protocol.policyFor(raw, true)
+      if (policy.action === 'close') {
+        message.peer.close()
+        return
+      }
+
+      const session = this.session<unknown>(context.channel, message.peer)
+      const count = session.recordInvalid()
+      if (policy.action === 'emit') {
+        context.fireChannelRead(
+          Arrival.of(session, Invalid.of(error, raw, count)),
+        )
+      }
+
+      if (policy.maxPerSession > 0 && count >= policy.maxPerSession) {
+        message.peer.close()
+      }
+
       return
     }
 
@@ -193,6 +223,16 @@ export class ReliableCodec
   }
 
   /**
+   * Lane a packet goes out on
+   * @param packet what's sent
+   */
+  public laneOf(packet: unknown): number {
+    const type: unknown =
+      typeof packet === 'object' && packet !== null ? packet.constructor : null
+    return this.lanes.get(type) ?? this.lane
+  }
+
+  /**
    * Sends a packet to a session's peer on the packet's lane
    * @param session who it's for
    * @param packet what's sent
@@ -209,8 +249,6 @@ export class ReliableCodec
     const encoded = bytes ?? this.protocol.encode(packet)
     if (encoded === null) throw new EncoderError('Packet is unknown')
 
-    const type: unknown =
-      typeof packet === 'object' && packet !== null ? packet.constructor : null
-    peer.send(this.lanes.get(type) ?? this.lane, encoded)
+    peer.send(this.laneOf(packet), encoded)
   }
 }

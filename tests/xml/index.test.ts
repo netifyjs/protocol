@@ -92,3 +92,61 @@ test('refuses names and text XML can’t carry', (): void => {
     xml.encode(Chat.of({ room: 1, text: 'bell \u0007' })),
   ).toThrow('Text has characters XML cannot hold')
 })
+
+test('compiles extended XML fields and rejects deep XML and bad JSON fields', (): void => {
+  /**
+   * Inner coordinates
+   * @class
+   */
+  class Inner extends Packet.of({
+    dx: Field.int16(),
+    note: Field.optional<string>(Field.string({ max: 16 })),
+  }) {}
+
+  /**
+   * Packet exercising compiled XML byte paths
+   * @class
+   */
+  class Detailed extends Packet.of({
+    signed: Field.int32(),
+    ratio: Field.float64(),
+    mode: Field.choice<'red' | 'blue'>(['red', 'blue']),
+    opt: Field.optional<number>(Field.uint32()),
+    items: Field.list<number>(Field.int16(), { max: 8 }),
+    inner: Field.packet<Inner>(Inner),
+  }) {}
+
+  /**
+   * Holds a free-form JSON payload inside XML
+   * @class
+   */
+  class Wrap extends Packet.of({ data: Field.json({ depth: 2 }) }) {}
+
+  const protocol = XmlProtocol.of({ maxFrameLength: 4096 })
+    .add<Detailed>('detailed', Detailed)
+    .add<Wrap>('wrap', Wrap)
+  const packet = Detailed.of({
+    signed: -54321,
+    ratio: 2.25,
+    mode: 'blue',
+    opt: null,
+    items: [-3, 0, 1234],
+    inner: Inner.of({ dx: -9, note: 'hi' }),
+  })
+  const wire = protocol.encode(packet) ?? new Uint8Array()
+  expect<unknown>(protocol.decode(ByteBuf.wrap(wire))).toEqual(packet)
+
+  const body = protocol.encodeBody(packet) ?? new Uint8Array()
+  expect<unknown>(protocol.decodeBytes(body, 0, body.length)).toEqual(packet)
+
+  const deepXml = `${'<a>'.repeat(260)}${'</a>'.repeat(260)}`
+  expect<() => unknown>((): unknown => protocol.message(deepXml)).toThrow(
+    'Packet is too deep',
+  )
+  expect<() => unknown>((): unknown =>
+    protocol.message('<wrap><data>{"a":1,"a":2}</data></wrap>'),
+  ).toThrow('Field is duplicated')
+  expect<() => unknown>((): unknown =>
+    protocol.message('<wrap><data>[[[1]]]</data></wrap>'),
+  ).toThrow('Value is too deep')
+})

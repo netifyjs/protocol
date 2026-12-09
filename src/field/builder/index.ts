@@ -13,6 +13,7 @@ import { MapField, type MapOptions } from '../map/index.ts'
 import { NestedField } from '../nested/index.ts'
 import { NumberField, type NumberOptions } from '../number/index.ts'
 import { OptionalField } from '../optional/index.ts'
+import { QuantizedField, type QuantizedOptions } from '../quantized/index.ts'
 import { TextField, type TextOptions } from '../text/index.ts'
 import { TransformField, type TransformOptions } from '../transform/index.ts'
 import { TupleField } from '../tuple/index.ts'
@@ -92,6 +93,14 @@ export class Field {
    */
   public static float64(options: NumberOptions = {}): NumberField {
     return new NumberField('float64', options)
+  }
+
+  /**
+   * A float packed into an unsigned integer over a fixed range
+   * @param options range and bit precision
+   */
+  public static quantized(options: QuantizedOptions): QuantizedField {
+    return new QuantizedField(options)
   }
 
   /**

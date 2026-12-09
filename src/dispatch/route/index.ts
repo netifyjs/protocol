@@ -1,4 +1,4 @@
-import { Closed, Opened } from '../event/index.ts'
+import { Closed, Invalid, Opened } from '../event/index.ts'
 import type { Session } from '../session/index.ts'
 
 /**
@@ -28,7 +28,7 @@ export type RouteMethod = (
   this: object,
   session: Session,
   packet: unknown,
-) => void | Promise<void>
+) => unknown
 
 /**
  * What a decorated method answers to
@@ -59,7 +59,7 @@ export type Route = {
  * Decorator for a method that takes one kind of packet
  */
 export type RouteDecorator<P> = <T extends object, S extends Session>(
-  method: (this: T, session: S, packet: P) => void | Promise<void>,
+  method: (this: T, session: S, packet: P) => unknown,
   context: ClassMethodDecoratorContext<T>,
 ) => void
 
@@ -108,7 +108,7 @@ export class Routes {
     if (reason !== null) throw new Error(reason)
 
     return <T extends object, S extends Session>(
-      method: (this: T, session: S, packet: P) => void | Promise<void>,
+      method: (this: T, session: S, packet: P) => unknown,
     ): void => {
       this.table.set(method, {
         type,
@@ -125,7 +125,7 @@ export class Routes {
    * @param event whether it listens for an event
    */
   private static refusal(type: unknown, event: boolean): string | null {
-    if (!event && (type === Opened || type === Closed)) {
+    if (!event && (type === Opened || type === Closed || type === Invalid)) {
       return 'Event is routed with on'
     }
 

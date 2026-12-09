@@ -1,5 +1,7 @@
 import { AttributeKey, type ShardLink, type ShardMap } from '@netifyjs/netify'
 
+import type { LimitStore } from '../../guard/limit/index.ts'
+import { MemoryLimitStore } from '../../guard/memory/index.ts'
 import type { Role } from '../../protocol/index.ts'
 import { Landing } from '../landing/index.ts'
 import { Move } from '../packets/index.ts'
@@ -22,6 +24,11 @@ export type HandoffOptions = {
    * Host clients reach the other shards on, the one they used by default
    */
   readonly host?: string
+
+  /**
+   * Rate limit store for arrival claims, an in-process store by default
+   */
+  readonly store?: LimitStore
 }
 
 /**
@@ -39,7 +46,18 @@ export class Handoff {
   /**
    * Format of tokens produced by ShardLink.handoff
    */
-  private static readonly tokenFormat: RegExp = /^\d+\.[A-Za-z0-9-]+$/
+  private static readonly tokenFormat: RegExp =
+    /^(?:0|[1-9]\d{0,4})\.[A-Za-z0-9][A-Za-z0-9-]{0,57}$/
+
+  /**
+   * Most arrival claims one address can attempt per window
+   */
+  private static readonly arrivalLimit: number = 20
+
+  /**
+   * Window over which arrival attempts are counted, in ms
+   */
+  private static readonly arrivalWindow: number = 10_000
 
   /**
    * Which end this is
@@ -62,21 +80,29 @@ export class Handoff {
   private readonly host: string
 
   /**
+   * Per-address rate limiter for unauthenticated arrival claims
+   */
+  private readonly arrivals: LimitStore
+
+  /**
    * @param role which end this is
    * @param link the shard's link, or null
    * @param shards ports of every shard, or null
    * @param host host sent with each move
+   * @param store arrival rate limit store
    */
   private constructor(
     role: Role,
     link: ShardLink | null,
     shards: ShardMap | null,
     host: string,
+    store: LimitStore,
   ) {
     this.role = role
     this.link = link
     this.shards = shards
     this.host = host
+    this.arrivals = store
   }
 
   /**
@@ -93,6 +119,7 @@ export class Handoff {
       options.link ?? null,
       options.shards ?? null,
       options.host ?? '',
+      options.store ?? new MemoryLimitStore(),
     )
   }
 
@@ -115,6 +142,18 @@ export class Handoff {
   }
 
   /**
+   * Whether an address may attempt another arrival claim
+   * @param address remote address of the arriving connection
+   */
+  public allow(address: string): boolean | Promise<boolean> {
+    return this.arrivals.take(
+      Handoff.sourceKey(address),
+      Handoff.arrivalLimit,
+      Handoff.arrivalWindow,
+    )
+  }
+
+  /**
    * Picks up a player who handed in a token
    * @param token from their old shard
    */
@@ -125,32 +164,51 @@ export class Handoff {
       throw new Error('Only servers move players')
     }
 
-    if (!Handoff.tokenFormat.test(token)) return Landing.lost()
+    if (token.length > 64 || !Handoff.tokenFormat.test(token)) {
+      return Landing.lost()
+    }
 
     const dot = token.indexOf('.')
     const origin = Number(token.slice(0, dot))
+    if (!Number.isInteger(origin) || origin < 0 || origin >= shards.count) {
+      return Landing.lost()
+    }
+
     if (origin === link.id) {
       const state = await link.recall<unknown>(token)
       return state === null ? Landing.lost() : Landing.arrived(state)
     }
 
-    if (!Number.isInteger(origin) || origin < 0 || origin >= shards.count) {
-      return Landing.lost()
-    }
-
-    const back = Move.of({
-      host: this.host,
-      port: shards.portOf(origin),
-      token,
-    })
     try {
       const state = await link.claim<unknown>(token)
-      return state === null
-        ? Landing.bounced(back, null)
-        : Landing.arrived(state)
+      if (state !== null) return Landing.arrived(state)
+
+      return Landing.bounced(
+        Move.of({
+          host: this.host,
+          port: shards.portOf(origin),
+          token,
+        }),
+        null,
+      )
     } catch (cause) {
-      return Landing.bounced(back, cause)
+      return Landing.bounced(
+        Move.of({
+          host: this.host,
+          port: shards.portOf(origin),
+          token,
+        }),
+        cause,
+      )
     }
+  }
+
+  /**
+   * Normalises an address into an IPv4 host or IPv6 /64 bucket
+   * @param address remote address
+   */
+  private static sourceKey(address: string): string {
+    return MemoryLimitStore.sourceKey(address)
   }
 
   /**

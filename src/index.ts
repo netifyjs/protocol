@@ -5,13 +5,30 @@ export {
   PacketReader,
   PacketWriter,
 } from './binary/index.ts'
-export type { BinaryOptions, FrameReader } from './binary/index.ts'
+export type {
+  BinaryCompressionOptions,
+  BinaryOptions,
+  FrameReader,
+} from './binary/index.ts'
 export { PacketCodec } from './codec/index.ts'
 export { DatagramCodec } from './datagram/index.ts'
+export { SchemaDescriber } from './describe/index.ts'
+export type {
+  FieldDescription,
+  JsonSchema,
+  JsonSchemaObject,
+  MapEntryDescription,
+  PacketDescription,
+  ProtocolDescription,
+  ProtocolFormat,
+  RegisteredPacket,
+  SchemaDescription,
+} from './describe/index.ts'
 export {
   Arrival,
   Blocked,
   Closed,
+  Invalid,
   Moved,
   Opened,
   PacketDispatcher,
@@ -23,6 +40,8 @@ export {
 } from './dispatch/index.ts'
 export type {
   Keyed,
+  MiddlewareContext,
+  PacketMiddleware,
   PacketType,
   Route,
   RouteDecorator,
@@ -45,6 +64,7 @@ export {
   NestedField,
   NumberField,
   OptionalField,
+  QuantizedField,
   Rules,
   TextField,
   TransformField,
@@ -65,6 +85,7 @@ export type {
   NumberKind,
   NumberOptions,
   PrefixSize,
+  QuantizedOptions,
   Rule,
   RuleTest,
   StandardIssue,
@@ -80,6 +101,7 @@ export {
   Guards,
   MemoryLimitStore,
   RateLimit,
+  RedisLimitStore,
   guard,
   limit,
 } from './guard/index.ts'
@@ -92,12 +114,19 @@ export type {
   LimitOptions,
   LimitStore,
   LimitWindow,
+  RedisLimitClient,
+  RedisLimitFailure,
+  RedisLimitStoreOptions,
   Verdict,
 } from './guard/index.ts'
 export { Arrive, Handoff, Landing, Move } from './handoff/index.ts'
 export type { HandoffOptions } from './handoff/index.ts'
 export { Handshake, Hello, Refused, Welcome } from './handshake/index.ts'
 export type { HandshakeOptions } from './handshake/index.ts'
+export { InvalidPolicy } from './invalid/index.ts'
+export type { InvalidAction, InvalidOptions } from './invalid/index.ts'
+export { Rpc, RpcReply, RpcRequest } from './rpc/index.ts'
+export type { AskOptions, RpcOptions } from './rpc/index.ts'
 export { ReliableCodec } from './reliable/index.ts'
 export type { PacketLanes } from './reliable/index.ts'
 export { JsonProtocol } from './json/index.ts'
@@ -120,6 +149,6 @@ export type {
 export { TextCodec, TextFrameCodec, TextProtocol } from './text/index.ts'
 export type { Delimiter, TextFraming } from './text/index.ts'
 export { TreeShape, TreeTag } from './tree/index.ts'
-export type { TreeStyle } from './tree/index.ts'
+export type { TreeStyle, UnknownFields } from './tree/index.ts'
 export { XmlProtocol, XmlShape } from './xml/index.ts'
 export type { XmlOptions } from './xml/index.ts'

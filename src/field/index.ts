@@ -22,6 +22,8 @@ export { NestedField } from './nested/index.ts'
 export { NumberField } from './number/index.ts'
 export type { NumberKind, NumberOptions } from './number/index.ts'
 export { OptionalField } from './optional/index.ts'
+export { QuantizedField } from './quantized/index.ts'
+export type { QuantizedOptions } from './quantized/index.ts'
 export { Rules } from './rule/index.ts'
 export type {
   Rule,

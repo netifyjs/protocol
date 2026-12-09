@@ -114,6 +114,16 @@ test('hangs up on lines it shouldn’t take', async (): Promise<void> => {
       '{"type":"chat","__proto__":{},"room":7,"text":"x"}\n',
       'Field is unknown',
     ],
+    [
+      '{"type":"sample","type":"chat","room":7,"text":"x"}\n',
+      'Field is duplicated',
+    ],
+    ['{"type":"chat","room":7,"room":8,"text":"x"}\n', 'Field is duplicated'],
+    [
+      '{"type":"chat","room":7,"\\u0072oom":8,"text":"x"}\n',
+      'Field is duplicated',
+    ],
+    ['{"type":"sample","nested":{"room":1,"room":2}}\n', 'Field is duplicated'],
     ['{"type":"chat","room":7}\n', 'Field is missing'],
     ['{"type":"chat","room":"7","text":"x"}\n', 'Number is invalid'],
     ['{"type":"chat","room":70000,"text":"x"}\n', 'Number is out of range'],
@@ -232,4 +242,123 @@ test('speaks text messages over WebSocket and broadcasts to a group with a line 
 
   for (const socket of sockets) socket.close()
   await server.close()
+})
+
+test('compiles signed numbers, floats, choices, optionals, lists and nested packets and guards depth', (): void => {
+  /**
+   * Inner coordinates
+   * @class
+   */
+  class Inner extends Packet.of({
+    dx: Field.int16(),
+    note: Field.optional<string>(Field.string({ max: 16 })),
+  }) {}
+
+  /**
+   * Packet using all compiled JSON byte kinds
+   * @class
+   */
+  class Detailed extends Packet.of({
+    signed: Field.int32(),
+    big: Field.varint(),
+    ratio: Field.float64(),
+    mode: Field.choice<'fast' | 'slow'>(['fast', 'slow']),
+    opt: Field.optional<number>(Field.uint32()),
+    items: Field.list<number>(Field.int16(), { max: 8 }),
+    inner: Field.packet<Inner>(Inner),
+  }) {}
+
+  const protocol = JsonProtocol.of({ maxFrameLength: 4096 }).add<Detailed>(
+    'detailed',
+    Detailed,
+  )
+  const first = Detailed.of({
+    signed: -123456,
+    big: 9876543210,
+    ratio: -0.125,
+    mode: 'fast',
+    opt: 42000,
+    items: [-10, 0, 2000],
+    inner: Inner.of({ dx: -7, note: 'ok' }),
+  })
+  const second = Detailed.of({
+    signed: 0,
+    big: -42,
+    ratio: 3.5,
+    mode: 'slow',
+    opt: null,
+    items: [],
+    inner: Inner.of({ dx: 5, note: null }),
+  })
+
+  for (const packet of [first, second]) {
+    const wire = protocol.encode(packet) ?? new Uint8Array()
+    expect<unknown>(protocol.decode(ByteBuf.wrap(wire))).toEqual(packet)
+
+    const crlf = new Uint8Array(wire.length + 1)
+    crlf.set(wire.subarray(0, wire.length - 1), 0)
+    crlf[wire.length - 1] = 0x0d
+    crlf[wire.length] = 0x0a
+    expect<unknown>(protocol.decode(ByteBuf.wrap(crlf))).toEqual(packet)
+
+    const body = protocol.encodeBody(packet) ?? new Uint8Array()
+    expect<unknown>(protocol.decodeBytes(body, 0, body.length)).toEqual(packet)
+  }
+
+  const deep = `${'{"a":'.repeat(260)}1${'}'.repeat(260)}`
+  expect<() => unknown>((): unknown => protocol.message(deep)).toThrow(
+    'Packet is too deep',
+  )
+})
+
+test('strips unknown JSON fields under strip mode and rejects duplicate and prototype keys', (): void => {
+  /**
+   * Inner detail packet
+   * @class
+   */
+  class Detail extends Packet.of({ count: Field.uint16() }) {}
+
+  /**
+   * Outer packet holding a nested detail
+   * @class
+   */
+  class Envelope extends Packet.of({
+    name: Field.string({ max: 16 }),
+    detail: Field.packet<Detail>(Detail),
+  }) {}
+
+  const stripping = JsonProtocol.of({
+    /**
+     * Strip undeclared keys for forward compatibility
+     */
+    unknownFields: 'strip',
+  }).add<Envelope>('env', Envelope)
+
+  const known = Envelope.of({ name: 'ada', detail: Detail.of({ count: 3 }) })
+  const canonical = stripping.encode(known) ?? new Uint8Array()
+  expect<unknown>(stripping.decode(ByteBuf.wrap(canonical))).toEqual(known)
+
+  const forward = new TextEncoder().encode(
+    '{"type":"env","name":"ada","future":123,"detail":{"count":3,"extra":"ignored"}}\n',
+  )
+  expect<unknown>(stripping.decode(ByteBuf.wrap(forward))).toEqual(known)
+
+  expect<() => unknown>((): unknown =>
+    stripping.message(
+      '{"type":"env","name":"ada","name":"bo","detail":{"count":1}}',
+    ),
+  ).toThrow('Field is duplicated')
+
+  for (const dangerous of ['__proto__', 'constructor', 'prototype']) {
+    expect<() => unknown>((): unknown =>
+      stripping.message(
+        `{"type":"env","name":"ada","${dangerous}":{},"detail":{"count":1}}`,
+      ),
+    ).toThrow('Key is invalid')
+    expect<() => unknown>((): unknown =>
+      stripping.message(
+        `{"type":"env","name":"ada","detail":{"count":1,"${dangerous}":1}}`,
+      ),
+    ).toThrow('Key is invalid')
+  }
 })

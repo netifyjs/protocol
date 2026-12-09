@@ -15,6 +15,7 @@ import { MapField } from '../field/map/index.ts'
 import { NestedField } from '../field/nested/index.ts'
 import { NumberField } from '../field/number/index.ts'
 import { OptionalField } from '../field/optional/index.ts'
+import { QuantizedField } from '../field/quantized/index.ts'
 import { TextField } from '../field/text/index.ts'
 import { TransformField } from '../field/transform/index.ts'
 import { TupleField } from '../field/tuple/index.ts'
@@ -22,6 +23,11 @@ import { UnionField } from '../field/union/index.ts'
 import { Packet } from '../packet/index.ts'
 import type { SchemaEntry, SchemaType } from '../schema/index.ts'
 import { TreeTag } from './tag/index.ts'
+
+/**
+ * How unknown fields are handled during tree decoding
+ */
+export type UnknownFields = 'reject' | 'strip'
 
 /**
  * How leaves look in a format's plain values
@@ -41,6 +47,11 @@ export type TreeStyle = {
    * Bytes stay bytes the format already copied, instead of base64
    */
   readonly bytes: boolean
+
+  /**
+   * Policy for undeclared keys during decode, reject by default
+   */
+  readonly unknownFields?: UnknownFields
 }
 
 /**
@@ -123,9 +134,14 @@ export class TreeShape<P> {
   private static readonly deepest: number = 256
 
   /**
-   * Active nested packet depth
+   * Active nested packet depth during decode
    */
   private static depth = 0
+
+  /**
+   * Active nested packet depth during encode
+   */
+  private static writeDepth = 0
 
   /**
    * Writes a leaf as text
@@ -196,16 +212,19 @@ export class TreeShape<P> {
   }
 
   /**
-   * Parses JSON held as text
-   * @param raw what the wire carried
+   * Builds a reader for JSON held as text, enforcing depth and unique keys
+   * @param depth deepest nesting allowed
    */
-  private static readonly jsonText = (raw: unknown): unknown => {
-    if (typeof raw !== 'string') return raw
+  private static jsonReader(depth: number): Read {
+    return (raw: unknown): unknown => {
+      if (typeof raw !== 'string') return raw
 
-    try {
-      return JSON.parse(raw)
-    } catch (cause) {
-      throw new DecoderError('Field is invalid', { cause })
+      JsonField.scan(raw, depth, 'Value is too deep')
+      try {
+        return JSON.parse(raw)
+      } catch (cause) {
+        throw new DecoderError('Field is invalid', { cause })
+      }
     }
   }
 
@@ -350,6 +369,7 @@ export class TreeShape<P> {
         ? `const reason = schema.breach(packet)\nif (reason !== null) throw new ${failure}(reason)`
         : ''
 
+    const strip = style.unknownFields === 'strip'
     const steps = keys.map((key: string, index: number): string => {
       const at = String(index)
       const take =
@@ -370,6 +390,16 @@ export class TreeShape<P> {
           ? `const v${at} = r${at}(a${at})`
           : `const v${at} = ${fast} ? a${at} : r${at}(a${at})`
 
+      if (strip) {
+        const requiredCheck =
+          this.optional[index] === true
+            ? ''
+            : `if (a${at} === undefined) throw new Failure('Field is missing')\n`
+        return [`const a${at} = ${take}`, `${requiredCheck}${readLine}`].join(
+          '\n',
+        )
+      }
+
       return [
         `const a${at} = ${take}`,
         `if (a${at} !== undefined) { found += 1 }${missing}`,
@@ -382,14 +412,24 @@ export class TreeShape<P> {
         ? `type.from({ ${keys.map((key: string, index: number): string => `${key}: v${String(index)}`).join(', ')} })`
         : `new make(${keys.map((_: string, index: number): string => `v${String(index)}`).join(', ')})`
 
-    const bodyLines = [
-      'let found = skip !== null && raw[skip] !== undefined ? 1 : 0',
-      ...steps,
-      "if (Object.keys(raw).length !== found) throw new Failure('Field is unknown')",
-      `const packet = ${buildPacket}`,
-      check('Failure'),
-      'return packet',
-    ]
+    const bodyLines = strip
+      ? [
+          "if (Object.hasOwn(raw, '__proto__') || Object.hasOwn(raw, 'constructor') || Object.hasOwn(raw, 'prototype')) throw new Failure('Key is invalid')",
+          ...steps,
+          `const packet = ${buildPacket}`,
+          check('Failure'),
+          'return packet',
+        ]
+      : [
+          'let found = skip !== null && Object.hasOwn(raw, skip) && raw[skip] !== undefined ? 1 : 0',
+          ...steps,
+          'let total = 0',
+          'for (const ignored in raw) total += 1',
+          "if (total !== found) throw new Failure('Field is unknown')",
+          `const packet = ${buildPacket}`,
+          check('Failure'),
+          'return packet',
+        ]
     const readParams = [
       'type',
       'schema',
@@ -579,6 +619,18 @@ export class TreeShape<P> {
       return style.text ? TreeShape.decimalText : TreeShape.number
     }
 
+    if (field instanceof QuantizedField) {
+      const parse = style.text ? TreeShape.decimalText : TreeShape.number
+      return (raw: unknown): unknown => {
+        const parsed = parse(raw)
+        if (typeof parsed !== 'number' || !Number.isFinite(parsed)) {
+          return parsed
+        }
+
+        return field.quantize(parsed)
+      }
+    }
+
     if (field instanceof BigIntField) {
       return style.text ? TreeShape.wholeText : TreeShape.bigint
     }
@@ -648,7 +700,7 @@ export class TreeShape<P> {
     }
 
     if (field instanceof JsonField) {
-      return style.text ? TreeShape.jsonText : TreeShape.same
+      return style.text ? TreeShape.jsonReader(field.depth) : TreeShape.same
     }
 
     if (FallbackField.is(field)) {
@@ -680,7 +732,20 @@ export class TreeShape<P> {
     }
 
     const write = TreeShape.plainWriter(field, style, known)
-    if (field.kind === 'nested' || field.kind === 'union') {
+    if (field.kind === 'nested') {
+      return (value: unknown): unknown => {
+        if (typeof value !== 'object' || value === null) {
+          throw new EncoderError('Packet is invalid')
+        }
+
+        const reason = field.breach(value)
+        if (reason !== null) throw new EncoderError(reason)
+
+        return write(value)
+      }
+    }
+
+    if (field.kind === 'union') {
       return (value: unknown): unknown => {
         const reason = field.breach(value)
         if (reason !== null) throw new EncoderError(reason)
@@ -712,6 +777,12 @@ export class TreeShape<P> {
       return style.text ? TreeShape.print : TreeShape.same
     }
 
+    if (field instanceof QuantizedField) {
+      return style.text
+        ? (value: unknown): string => String(field.quantize(value as number))
+        : (value: unknown): number => field.quantize(value as number)
+    }
+
     if (field instanceof BigIntField) {
       return style.text || !style.bigints ? TreeShape.print : TreeShape.same
     }
@@ -739,10 +810,19 @@ export class TreeShape<P> {
     if (field instanceof NestedField) {
       const shape = TreeShape.of<unknown>(field.type, style, known)
       return (value: unknown): Record<string, unknown> => {
-        const target: Record<string, unknown> = {}
+        if (TreeShape.writeDepth >= TreeShape.deepest) {
+          throw new EncoderError('Value is too deep')
+        }
 
-        shape.write(value as object, target)
-        return target
+        TreeShape.writeDepth += 1
+        try {
+          const target: Record<string, unknown> = {}
+
+          shape.write(value as object, target)
+          return target
+        } finally {
+          TreeShape.writeDepth -= 1
+        }
       }
     }
 

@@ -1,12 +1,24 @@
 import { ByteBuf, EncoderError } from '@netifyjs/netify'
 
 import { Compiled } from '../../compiled/index.ts'
+import type { FieldType } from '../../field/base/index.ts'
+import { BigIntField } from '../../field/bigint/index.ts'
 import { BooleanField } from '../../field/boolean/index.ts'
 import { BytesField } from '../../field/bytes/index.ts'
+import { ChoiceField } from '../../field/choice/index.ts'
+import { FallbackField } from '../../field/fallback/index.ts'
+import { ListField } from '../../field/list/index.ts'
+import { LiteralField } from '../../field/literal/index.ts'
+import { MapField } from '../../field/map/index.ts'
+import { NestedField } from '../../field/nested/index.ts'
 import { NumberField } from '../../field/number/index.ts'
+import { OptionalField } from '../../field/optional/index.ts'
+import { QuantizedField } from '../../field/quantized/index.ts'
 import { TextField } from '../../field/text/index.ts'
+import { TupleField } from '../../field/tuple/index.ts'
 import { Packet } from '../../packet/index.ts'
 import type { SchemaType } from '../../schema/index.ts'
+import { MessagePackWriter } from '../writer/index.ts'
 
 /**
  * Bun's native UTF-8 encoder into a byte range
@@ -39,7 +51,7 @@ type Utf8Source = {
 }
 
 /**
- * Most bytes a packet's MessagePack body takes
+ * Most bytes a packet's MessagePack body takes, or -1
  */
 type Bound = (packet: object) => number
 
@@ -54,7 +66,110 @@ type Encode = (packet: object, target: Uint8Array, offset: number) => number
 type Decode<P> = (bytes: Uint8Array, start: number, end: number) => P | null
 
 /**
- * Compiled direct MessagePack codec for a primitive schema
+ * Shared state while compiling a MessagePack bound function
+ */
+type BoundContext = {
+  /**
+   * Bound function parameter names
+   */
+  readonly parameters: string[]
+
+  /**
+   * Bound function parameter values
+   */
+  readonly values: unknown[]
+
+  /**
+   * Inner helper declarations for nested schemas
+   */
+  readonly helpers: string[]
+
+  /**
+   * Helper function name by nested schema class
+   */
+  readonly helperNames: Map<unknown, string>
+
+  /**
+   * Counter for unique helper names
+   */
+  nextHelper: number
+}
+
+/**
+ * Shared state while compiling a MessagePack encoder function
+ */
+type EncodeContext = {
+  /**
+   * Encoder function parameter names
+   */
+  readonly parameters: string[]
+
+  /**
+   * Encoder function parameter values
+   */
+  readonly values: unknown[]
+
+  /**
+   * Inner helper declarations for nested schemas
+   */
+  readonly helpers: string[]
+
+  /**
+   * Check and write helper names by nested schema class
+   */
+  readonly helperNames: Map<
+    unknown,
+    { readonly check: string; readonly write: string }
+  >
+
+  /**
+   * Counter for unique helper names
+   */
+  nextHelper: number
+
+  /**
+   * Counter for unique pre-encoded constant names
+   */
+  nextConst: number
+}
+
+/**
+ * Shared state while compiling a MessagePack decoder function
+ */
+type DecodeContext = {
+  /**
+   * Decoder function parameter names
+   */
+  readonly parameters: string[]
+
+  /**
+   * Decoder function parameter values
+   */
+  readonly values: unknown[]
+
+  /**
+   * Inner helper declarations for nested schemas
+   */
+  readonly helpers: string[]
+
+  /**
+   * Helper function name by nested schema class
+   */
+  readonly helperNames: Map<unknown, string>
+
+  /**
+   * Counter for unique helper names
+   */
+  nextHelper: number
+
+  /**
+   * Counter for unique pre-encoded constant names
+   */
+  nextConst: number
+}
+
+/**
+ * Compiled direct MessagePack codec for supported schemas
  * @class
  */
 export class MessagePackShape<P = object> {
@@ -78,9 +193,26 @@ export class MessagePackShape<P = object> {
   private static readonly textEncoder: TextEncoder = new TextEncoder()
 
   /**
+   * Shared 8-byte scratch array for float and 64-bit conversions
+   */
+  private static readonly scratchBytes: Uint8Array = new Uint8Array(8)
+
+  /**
+   * DataView over the shared 8-byte scratch array
+   */
+  private static readonly scratchView: DataView = new DataView(
+    MessagePackShape.scratchBytes.buffer,
+  )
+
+  /**
    * Largest small copy made with new Uint8Array and copyBytes
    */
   private static readonly smallCopy: number = 192
+
+  /**
+   * Deepest nested packet allowed
+   */
+  private static readonly deepest: number = 256
 
   /**
    * Total entries in the wire map, packet tag included
@@ -106,7 +238,7 @@ export class MessagePackShape<P = object> {
    * @param entries total entries in the wire map
    * @param measurer computes an upper bound on the body size
    * @param encoder writes the body straight into a target array
-   * @param decoder fast-path decoder, or null
+   * @param decoder direct byte decoder, or null
    */
   private constructor(
     entries: number,
@@ -121,7 +253,7 @@ export class MessagePackShape<P = object> {
   }
 
   /**
-   * Compiles a direct MessagePack shape for a primitive schema, or null
+   * Compiles a direct MessagePack shape for supported schemas, or null
    * @param tag property naming the packet's type
    * @param name the packet's wire name
    * @param type the packet class
@@ -134,7 +266,7 @@ export class MessagePackShape<P = object> {
     const schema = type.schema
     const fields = schema.entries
     const total = 1 + fields.length
-    if (total > 15) return null
+    if (total > 0xffff) return null
 
     const tagBytes = MessagePackShape.encodeKey(tag)
     const nameBytes = MessagePackShape.encodeKey(name)
@@ -148,11 +280,11 @@ export class MessagePackShape<P = object> {
       keyBytes.push(encoded)
     }
 
-    const headParts: Uint8Array[] = [
-      Uint8Array.of(0x80 | total),
-      tagBytes,
-      nameBytes,
-    ]
+    const mapHeader =
+      total <= 15
+        ? Uint8Array.of(0x80 | total)
+        : Uint8Array.of(0xde, total >>> 8, total & 0xff)
+    const headParts: Uint8Array[] = [mapHeader, tagBytes, nameBytes]
     const firstKey = keyBytes[0]
     if (firstKey !== undefined) headParts.push(firstKey)
 
@@ -193,6 +325,24 @@ export class MessagePackShape<P = object> {
     value: string,
   ): number {
     const length = value.length
+    if (length < 0x20) {
+      let ascii = true
+      for (let index = 0; index < length; index++) {
+        const code = value.charCodeAt(index)
+        if (code >= 0x80) {
+          ascii = false
+          break
+        }
+
+        target[at + 1 + index] = code
+      }
+
+      if (ascii) {
+        target[at] = 0xa0 | length
+        return at + 1 + length
+      }
+    }
+
     const most = 3 * length
     const reserved =
       length < 0x20 ? 1 : length < 0x100 ? 2 : length < 0x10000 ? 3 : 5
@@ -286,7 +436,7 @@ export class MessagePackShape<P = object> {
   }
 
   /**
-   * Most bytes a packet's MessagePack body can take
+   * Most bytes a packet's MessagePack body can take, or -1
    * @param packet what's being sent
    */
   public bound(packet: object): number {
@@ -329,46 +479,300 @@ export class MessagePackShape<P = object> {
       fixed += keyBytes[index]?.length ?? 0
     }
 
-    const parts: string[] = [String(fixed)]
-    for (const entry of type.schema.entries) {
-      const field = entry.field
-      if (field.rules.length > 0) return null
+    const context: BoundContext = {
+      parameters: [],
+      values: [],
+      helpers: [],
+      helperNames: new Map<unknown, string>(),
+      nextHelper: 0,
+    }
+    const steps: string[] = []
+    const entries = type.schema.entries
 
-      const value = `packet[${Compiled.key(entry.name)}]`
-      if (field instanceof NumberField && field.whole) {
-        if (field.kind === 'varint' || field.kind === 'varuint') return null
-        fixed += 5
-        continue
+    for (let index = 0; index < entries.length; index++) {
+      const entry = entries[index]
+      if (entry === undefined) continue
+
+      const valueName = `v${String(index)}`
+      const step = MessagePackShape.emitBoundValue(
+        entry.field,
+        valueName,
+        String(index),
+        'size',
+        context,
+      )
+      if (step === null) return null
+
+      fixed += step.fixed
+      if (step.steps.length > 0) {
+        steps.push(`const ${valueName} = packet[${Compiled.key(entry.name)}]`)
+        steps.push(...step.steps)
       }
-
-      if (field instanceof BooleanField) {
-        fixed += 1
-        continue
-      }
-
-      if (field instanceof TextField && field.pattern === null) {
-        parts.push(
-          `(5 + (typeof ${value} === 'string' ? 3 * ${value}.length : 0))`,
-        )
-        continue
-      }
-
-      if (field instanceof BytesField) {
-        parts.push(
-          `(5 + (${value} instanceof Uint8Array ? ${value}.length : 0))`,
-        )
-        continue
-      }
-
-      return null
     }
 
-    parts[0] = String(fixed)
+    const preamble =
+      context.helpers.length > 0
+        ? [`let size = ${String(fixed)}`, 'let depth = 0', ...context.helpers]
+        : [`let size = ${String(fixed)}`]
     return Compiled.build<Bound>(
-      [],
-      [],
-      `return function bound(packet) {\nreturn ${parts.join(' + ')}\n}`,
+      context.parameters,
+      context.values,
+      [
+        'return function bound(packet) {',
+        ...preamble,
+        ...steps,
+        'return size',
+        '}',
+      ].join('\n'),
     )
+  }
+
+  /**
+   * Statements bounding one MessagePack field value, or null
+   * @param field what it holds
+   * @param value local variable holding the value
+   * @param tag suffix for helper variables
+   * @param sizeVar accumulator variable name
+   * @param context compilation state
+   */
+  private static emitBoundValue(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    sizeVar: string,
+    context: BoundContext,
+  ): { readonly fixed: number; readonly steps: string[] } | null {
+    if (field.rules.length > 0) return null
+
+    if (field instanceof NumberField) {
+      const bytes =
+        !field.whole || field.kind === 'varint' || field.kind === 'varuint'
+          ? 9
+          : 5
+      return { fixed: bytes, steps: [] }
+    }
+
+    if (field instanceof BigIntField) return { fixed: 9, steps: [] }
+    if (field instanceof QuantizedField) return { fixed: 9, steps: [] }
+    if (field instanceof BooleanField) return { fixed: 1, steps: [] }
+    if (field instanceof LiteralField) {
+      const encoded = new MessagePackWriter().write(field.value)
+      return { fixed: encoded.length, steps: [] }
+    }
+
+    if (ChoiceField.is(field)) {
+      let maxLength = 0
+      for (const name of field.names) {
+        const length = Buffer.byteLength(name)
+        if (length > maxLength) maxLength = length
+      }
+
+      return { fixed: 5 + maxLength, steps: [] }
+    }
+
+    if (FallbackField.is(field)) {
+      return MessagePackShape.emitBoundValue(
+        field.inner,
+        value,
+        `${tag}_d`,
+        sizeVar,
+        context,
+      )
+    }
+
+    if (field instanceof TextField && field.pattern === null) {
+      return {
+        fixed: 5,
+        steps: [
+          `if (typeof ${value} !== 'string') return -1`,
+          `${sizeVar} += 3 * ${value}.length`,
+        ],
+      }
+    }
+
+    if (field instanceof BytesField) {
+      return {
+        fixed: 5,
+        steps: [
+          `if (!(${value} instanceof Uint8Array)) return -1`,
+          `${sizeVar} += ${value}.length`,
+        ],
+      }
+    }
+
+    if (field instanceof OptionalField) {
+      const inner = MessagePackShape.emitBoundValue(
+        field.inner,
+        value,
+        `${tag}_o`,
+        sizeVar,
+        context,
+      )
+      if (inner === null) return null
+
+      return {
+        fixed: 0,
+        steps: [
+          `if (${value} === null) { ${sizeVar} += 1 } else {`,
+          `${sizeVar} += ${String(inner.fixed)}`,
+          ...inner.steps,
+          '}',
+        ],
+      }
+    }
+
+    if (field instanceof ListField) {
+      const itemVar = `li_${tag}`
+      const inner = MessagePackShape.emitBoundValue(
+        field.item,
+        itemVar,
+        `${tag}_l`,
+        sizeVar,
+        context,
+      )
+      if (inner === null) return null
+
+      const loop =
+        inner.steps.length === 0
+          ? [`${sizeVar} += ${value}.length * ${String(inner.fixed)}`]
+          : [
+              `${sizeVar} += ${value}.length * ${String(inner.fixed)}`,
+              `for (let bi_${tag} = 0; bi_${tag} < ${value}.length; bi_${tag}++) {`,
+              `const ${itemVar} = ${value}[bi_${tag}]`,
+              ...inner.steps,
+              '}',
+            ]
+      return {
+        fixed: 5,
+        steps: [`if (!Array.isArray(${value})) return -1`, ...loop],
+      }
+    }
+
+    if (TupleField.is(field)) {
+      let fixed = 5
+      const steps: string[] = [
+        `if (!Array.isArray(${value}) || ${value}.length !== ${String(field.items.length)}) return -1`,
+      ]
+      for (let index = 0; index < field.items.length; index++) {
+        const item = field.items[index]
+        if (item === undefined) continue
+
+        const itemVar = `ti_${tag}_${String(index)}`
+        const inner = MessagePackShape.emitBoundValue(
+          item,
+          itemVar,
+          `${tag}_t${String(index)}`,
+          sizeVar,
+          context,
+        )
+        if (inner === null) return null
+
+        fixed += inner.fixed
+        if (inner.steps.length > 0) {
+          steps.push(
+            `const ${itemVar} = ${value}[${String(index)}]`,
+            ...inner.steps,
+          )
+        }
+      }
+
+      return { fixed, steps }
+    }
+
+    if (field instanceof MapField) {
+      const keyVar = `mk_${tag}`
+      const itemVar = `mv_${tag}`
+      const keyStep = MessagePackShape.emitBoundValue(
+        field.key,
+        keyVar,
+        `${tag}_mk`,
+        sizeVar,
+        context,
+      )
+      if (keyStep === null) return null
+
+      const valStep = MessagePackShape.emitBoundValue(
+        field.value,
+        itemVar,
+        `${tag}_mv`,
+        sizeVar,
+        context,
+      )
+      if (valStep === null) return null
+
+      return {
+        fixed: 5,
+        steps: [
+          `if (!(${value} instanceof Map)) return -1`,
+          `for (const [${keyVar}, ${itemVar}] of ${value}) {`,
+          `${sizeVar} += 5 + (typeof ${keyVar} === 'string' ? 3 * ${keyVar}.length : 24) + ${String(valStep.fixed)}`,
+          ...valStep.steps,
+          '}',
+        ],
+      }
+    }
+
+    if (field instanceof NestedField) {
+      let helper = context.helperNames.get(field.type)
+      if (helper === undefined) {
+        const nestedSchema = field.type.schema
+        if (nestedSchema.entries.length > 0xffff) return null
+
+        const helperId = context.nextHelper++
+        helper = `bn_${String(helperId)}`
+        context.helperNames.set(field.type, helper)
+
+        let nestedFixed = nestedSchema.entries.length <= 15 ? 1 : 3
+        const nestedSteps: string[] = [
+          "if (typeof packet !== 'object' || packet === null) return -1",
+          `if (depth >= ${String(MessagePackShape.deepest)}) return -1`,
+          'depth += 1',
+        ]
+        for (let index = 0; index < nestedSchema.entries.length; index++) {
+          const entry = nestedSchema.entries[index]
+          if (entry === undefined) continue
+
+          const encodedKey = MessagePackShape.encodeKey(entry.name)
+          if (encodedKey === null) return null
+
+          nestedFixed += encodedKey.length
+          const subVar = `nv_${String(helperId)}_${String(index)}`
+          const step = MessagePackShape.emitBoundValue(
+            entry.field,
+            subVar,
+            `n${String(helperId)}_${String(index)}`,
+            'local',
+            context,
+          )
+          if (step === null) return null
+
+          nestedFixed += step.fixed
+          if (step.steps.length > 0) {
+            nestedSteps.push(
+              `const ${subVar} = packet[${Compiled.key(entry.name)}]`,
+              ...step.steps,
+            )
+          }
+        }
+
+        nestedSteps.splice(3, 0, `let local = ${String(nestedFixed)}`)
+        nestedSteps.push('depth -= 1', 'return local')
+        context.helpers.push(
+          [`function ${helper}(packet) {`, ...nestedSteps, '}'].join('\n'),
+        )
+      }
+
+      return {
+        fixed: 0,
+        steps: [
+          `const nb_${tag} = ${helper}(${value})`,
+          `if (nb_${tag} < 0) return -1`,
+          `${sizeVar} += nb_${tag}`,
+        ],
+      }
+    }
+
+    return null
   }
 
   /**
@@ -384,14 +788,25 @@ export class MessagePackShape<P = object> {
   ): Encode | null {
     const schema = type.schema
     const entries = schema.entries
-    const parameters: string[] = ['schema', 'Failure', 'Shape', 'Buf', 'head']
-    const values: unknown[] = [
-      schema,
-      EncoderError,
-      MessagePackShape,
-      ByteBuf,
-      head,
-    ]
+    const context: EncodeContext = {
+      parameters: ['schema', 'Failure', 'Shape', 'Buf', 'head', 'sb', 'sv'],
+      values: [
+        schema,
+        EncoderError,
+        MessagePackShape,
+        ByteBuf,
+        head,
+        MessagePackShape.scratchBytes,
+        MessagePackShape.scratchView,
+      ],
+      helpers: [],
+      helperNames: new Map<
+        unknown,
+        { readonly check: string; readonly write: string }
+      >(),
+      nextHelper: 0,
+      nextConst: 0,
+    }
     const checks: string[] =
       schema.rules.length > 0
         ? [
@@ -399,102 +814,49 @@ export class MessagePackShape<P = object> {
             'if (reason !== null) throw new Failure(reason)',
           ]
         : []
-    const writes: string[] = [
-      'let at = offset',
-      ...MessagePackShape.emitCopy('head', head.length),
-    ]
+    const writes: string[] = [...MessagePackShape.emitCopy('head', head.length)]
 
     for (let index = 0; index < entries.length; index++) {
       const entry = entries[index]
       if (entry === undefined) continue
 
-      const field = entry.field
-      if (field.rules.length > 0) return null
-
       const valueName = `v${String(index)}`
-      const fieldName = `f${String(index)}`
-      parameters.push(fieldName)
-      values.push(field)
+      const step = MessagePackShape.emitEncodeValue(
+        entry.field,
+        valueName,
+        String(index),
+        context,
+      )
+      if (step === null) return null
+
       checks.push(`const ${valueName} = packet[${Compiled.key(entry.name)}]`)
+      if (step.check.length > 0) checks.push(step.check)
 
       if (index > 0) {
         const keyBuffer = keyBytes[index]
         if (keyBuffer === undefined) return null
 
         const keyName = `k${String(index)}`
-        parameters.push(keyName)
-        values.push(keyBuffer)
+        context.parameters.push(keyName)
+        context.values.push(keyBuffer)
         writes.push(...MessagePackShape.emitCopy(keyName, keyBuffer.length))
       }
 
-      if (field instanceof NumberField && field.whole) {
-        if (field.kind === 'varint' || field.kind === 'varuint') return null
-
-        const min = String(field.min)
-        const max = String(field.max)
-        const check =
-          field.kind === 'uint32'
-            ? `typeof ${valueName} !== 'number' || (${valueName} >>> 0) !== ${valueName} || ${valueName} < ${min} || ${valueName} > ${max}`
-            : `typeof ${valueName} !== 'number' || (${valueName} | 0) !== ${valueName} || ${valueName} < ${min} || ${valueName} > ${max}`
-        checks.push(
-          `if (${check}) throw new Failure(${fieldName}.refusal(${valueName}) ?? 'Number is invalid')`,
-        )
-        writes.push(MessagePackShape.emitInt(field, valueName))
-        continue
-      }
-
-      if (field instanceof BooleanField) {
-        checks.push(
-          `if (typeof ${valueName} !== 'boolean') throw new Failure(${fieldName}.refusal(${valueName}) ?? 'Boolean is invalid')`,
-        )
-        writes.push(`target[at++] = ${valueName} ? 0xc3 : 0xc2`)
-        continue
-      }
-
-      if (field instanceof TextField && field.pattern === null) {
-        const textChecks = [`typeof ${valueName} !== 'string'`]
-        if (field.min > 0) {
-          textChecks.push(`${valueName}.length < ${String(field.min)}`)
-        }
-
-        if (field.max !== null) {
-          textChecks.push(`${valueName}.length > ${String(field.max)}`)
-        }
-
-        checks.push(
-          `if (${textChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${valueName}) ?? 'Text is invalid')`,
-        )
-        writes.push(`at = Shape.writeString(target, at, ${valueName})`)
-        continue
-      }
-
-      if (field instanceof BytesField) {
-        const byteChecks = [`!(${valueName} instanceof Uint8Array)`]
-        if (field.min > 0) {
-          byteChecks.push(`${valueName}.length < ${String(field.min)}`)
-        }
-
-        if (field.max !== null) {
-          byteChecks.push(`${valueName}.length > ${String(field.max)}`)
-        }
-
-        checks.push(
-          `if (${byteChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${valueName}) ?? 'Bytes are invalid')`,
-        )
-        writes.push(`at = Shape.writeBytes(target, at, ${valueName})`)
-        continue
-      }
-
-      return null
+      writes.push(step.write)
     }
 
     writes.push('return at - offset')
 
+    const preamble =
+      context.helpers.length > 0
+        ? ['let at = offset', 'let depth = 0', ...context.helpers]
+        : ['let at = offset']
     return Compiled.build<Encode>(
-      parameters,
-      values,
+      context.parameters,
+      context.values,
       [
         'return function write(packet, target, offset) {',
+        ...preamble,
         ...checks,
         ...writes,
         '}',
@@ -503,7 +865,387 @@ export class MessagePackShape<P = object> {
   }
 
   /**
-   * Compiles the fast-path direct decoder for fields in schema order, or null
+   * Statements validating and writing one MessagePack field value, or null
+   * @param field what it holds
+   * @param value local variable holding the value
+   * @param tag suffix for helper variables
+   * @param context compilation state
+   */
+  private static emitEncodeValue(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    context: EncodeContext,
+  ): { readonly check: string; readonly write: string } | null {
+    if (field.rules.length > 0) return null
+
+    const fieldName = `f_${tag}`
+    const bindField = (): void => {
+      context.parameters.push(fieldName)
+      context.values.push(field)
+    }
+
+    if (field instanceof NumberField && !field.whole) {
+      bindField()
+      const min = String(field.min)
+      const max = String(field.max)
+      return {
+        check: `if (typeof ${value} !== 'number' || !Number.isFinite(${value}) || ${value} < ${min} || ${value} > ${max}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Number is invalid')`,
+        write: [
+          'target[at++] = 0xcb',
+          `sv.setFloat64(0, ${value}, false)`,
+          'target[at] = sb[0]; target[at + 1] = sb[1]; target[at + 2] = sb[2]; target[at + 3] = sb[3]; target[at + 4] = sb[4]; target[at + 5] = sb[5]; target[at + 6] = sb[6]; target[at + 7] = sb[7]',
+          'at += 8',
+        ].join('\n'),
+      }
+    }
+
+    if (field instanceof NumberField && field.whole) {
+      bindField()
+      const min = String(field.min)
+      const max = String(field.max)
+      const check =
+        field.kind === 'uint32'
+          ? `typeof ${value} !== 'number' || (${value} >>> 0) !== ${value} || ${value} < ${min} || ${value} > ${max}`
+          : field.kind === 'varint' || field.kind === 'varuint'
+            ? `typeof ${value} !== 'number' || !Number.isInteger(${value}) || ${value} < ${min} || ${value} > ${max}`
+            : `typeof ${value} !== 'number' || (${value} | 0) !== ${value} || ${value} < ${min} || ${value} > ${max}`
+      return {
+        check: `if (${check}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Number is invalid')`,
+        write: MessagePackShape.emitInt(field, value),
+      }
+    }
+
+    if (field instanceof QuantizedField) {
+      bindField()
+      return {
+        check: `if (typeof ${value} !== 'number' || !Number.isFinite(${value})) throw new Failure(${fieldName}.refusal(${value}) ?? 'Number is invalid')`,
+        write: [
+          'target[at++] = 0xcb',
+          `sv.setFloat64(0, ${fieldName}.quantize(${value}), false)`,
+          'target[at] = sb[0]; target[at + 1] = sb[1]; target[at + 2] = sb[2]; target[at + 3] = sb[3]; target[at + 4] = sb[4]; target[at + 5] = sb[5]; target[at + 6] = sb[6]; target[at + 7] = sb[7]',
+          'at += 8',
+        ].join('\n'),
+      }
+    }
+
+    if (field instanceof BigIntField) {
+      bindField()
+      const min = `${String(field.min)}n`
+      const max = `${String(field.max)}n`
+      return {
+        check: `if (typeof ${value} !== 'bigint' || ${value} < ${min} || ${value} > ${max}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Number is invalid')`,
+        write: [
+          `if (${value} >= 0n) {`,
+          'target[at++] = 0xcf',
+          `sv.setBigUint64(0, ${value}, false)`,
+          '} else {',
+          'target[at++] = 0xd3',
+          `sv.setBigInt64(0, ${value}, false)`,
+          '}',
+          'target[at] = sb[0]; target[at + 1] = sb[1]; target[at + 2] = sb[2]; target[at + 3] = sb[3]; target[at + 4] = sb[4]; target[at + 5] = sb[5]; target[at + 6] = sb[6]; target[at + 7] = sb[7]',
+          'at += 8',
+        ].join('\n'),
+      }
+    }
+
+    if (field instanceof BooleanField) {
+      bindField()
+      return {
+        check: `if (typeof ${value} !== 'boolean') throw new Failure(${fieldName}.refusal(${value}) ?? 'Boolean is invalid')`,
+        write: `target[at++] = ${value} ? 0xc3 : 0xc2`,
+      }
+    }
+
+    if (ChoiceField.is(field)) {
+      bindField()
+      return {
+        check: `if (typeof ${value} !== 'string' || ${fieldName}.indexOf(${value}) < 0) throw new Failure('Choice is unknown')`,
+        write: `at = Shape.writeString(target, at, ${value})`,
+      }
+    }
+
+    if (field instanceof LiteralField) {
+      const litVar = `lv_${String(context.nextConst++)}`
+      const litBytes = new MessagePackWriter().write(field.value).slice()
+      const bytesVar = `lb_${String(context.nextConst++)}`
+      context.parameters.push(litVar, bytesVar)
+      context.values.push(field.value, litBytes)
+      return {
+        check: `if (${value} !== ${litVar}) throw new Failure('Value is unexpected')`,
+        write: MessagePackShape.emitCopy(bytesVar, litBytes.length).join('\n'),
+      }
+    }
+
+    if (FallbackField.is(field)) {
+      return MessagePackShape.emitEncodeValue(
+        field.inner,
+        value,
+        `${tag}_d`,
+        context,
+      )
+    }
+
+    if (field instanceof TextField && field.pattern === null) {
+      bindField()
+      const textChecks = [`typeof ${value} !== 'string'`]
+      if (field.min > 0) {
+        textChecks.push(`${value}.length < ${String(field.min)}`)
+      }
+
+      if (field.max !== null) {
+        textChecks.push(`${value}.length > ${String(field.max)}`)
+      }
+
+      return {
+        check: `if (${textChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Text is invalid')`,
+        write: `at = Shape.writeString(target, at, ${value})`,
+      }
+    }
+
+    if (field instanceof BytesField) {
+      bindField()
+      const byteChecks = [`!(${value} instanceof Uint8Array)`]
+      if (field.min > 0) {
+        byteChecks.push(`${value}.length < ${String(field.min)}`)
+      }
+
+      if (field.max !== null) {
+        byteChecks.push(`${value}.length > ${String(field.max)}`)
+      }
+
+      return {
+        check: `if (${byteChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Bytes are invalid')`,
+        write: `at = Shape.writeBytes(target, at, ${value})`,
+      }
+    }
+
+    if (field instanceof OptionalField) {
+      const inner = MessagePackShape.emitEncodeValue(
+        field.inner,
+        value,
+        `${tag}_o`,
+        context,
+      )
+      if (inner === null) return null
+
+      return {
+        check:
+          inner.check.length === 0
+            ? ''
+            : `if (${value} !== null) {\n${inner.check}\n}`,
+        write: `if (${value} === null) { target[at++] = 0xc0 } else {\n${inner.write}\n}`,
+      }
+    }
+
+    if (field instanceof ListField) {
+      const itemVar = `li_${tag}`
+      const inner = MessagePackShape.emitEncodeValue(
+        field.item,
+        itemVar,
+        `${tag}_l`,
+        context,
+      )
+      if (inner === null) return null
+
+      bindField()
+      const listChecks = [`!Array.isArray(${value})`]
+      if (field.min > 0) {
+        listChecks.push(`${value}.length < ${String(field.min)}`)
+      }
+
+      if (field.max !== null) {
+        listChecks.push(`${value}.length > ${String(field.max)}`)
+      }
+
+      return {
+        check: [
+          `if (${listChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'List is invalid')`,
+          `for (let ck_${tag} = 0; ck_${tag} < ${value}.length; ck_${tag}++) {`,
+          `const ${itemVar} = ${value}[ck_${tag}]`,
+          inner.check,
+          '}',
+        ].join('\n'),
+        write: [
+          `const ll_${tag} = ${value}.length`,
+          `if (ll_${tag} < 0x10) { target[at++] = 0x90 | ll_${tag} }`,
+          `else if (ll_${tag} < 0x10000) { target[at++] = 0xdc; target[at++] = ll_${tag} >>> 8; target[at++] = ll_${tag} }`,
+          `else { target[at++] = 0xdd; target[at++] = ll_${tag} >>> 24; target[at++] = ll_${tag} >>> 16; target[at++] = ll_${tag} >>> 8; target[at++] = ll_${tag} }`,
+          `for (let idx_${tag} = 0; idx_${tag} < ll_${tag}; idx_${tag}++) {`,
+          `const ${itemVar} = ${value}[idx_${tag}]`,
+          inner.write,
+          '}',
+        ].join('\n'),
+      }
+    }
+
+    if (TupleField.is(field)) {
+      const length = field.items.length
+      const checkLines: string[] = [
+        `if (!Array.isArray(${value}) || ${value}.length !== ${String(length)}) throw new Failure('Tuple is invalid')`,
+      ]
+      const writeLines: string[] =
+        length < 0x10
+          ? [`target[at++] = ${String(0x90 | length)}`]
+          : [
+              'target[at++] = 0xdc',
+              `target[at++] = ${String((length >>> 8) & 0xff)}`,
+              `target[at++] = ${String(length & 0xff)}`,
+            ]
+      for (let index = 0; index < length; index++) {
+        const item = field.items[index]
+        if (item === undefined) continue
+
+        const itemVar = `ti_${tag}_${String(index)}`
+        const inner = MessagePackShape.emitEncodeValue(
+          item,
+          itemVar,
+          `${tag}_t${String(index)}`,
+          context,
+        )
+        if (inner === null) return null
+
+        checkLines.push(`const ${itemVar} = ${value}[${String(index)}]`)
+        if (inner.check.length > 0) checkLines.push(inner.check)
+        writeLines.push(inner.write)
+      }
+
+      return { check: checkLines.join('\n'), write: writeLines.join('\n') }
+    }
+
+    if (field instanceof MapField) {
+      const keyVar = `mk_${tag}`
+      const itemVar = `mv_${tag}`
+      const keyStep = MessagePackShape.emitEncodeValue(
+        field.key,
+        keyVar,
+        `${tag}_mk`,
+        context,
+      )
+      if (keyStep === null) return null
+
+      const valStep = MessagePackShape.emitEncodeValue(
+        field.value,
+        itemVar,
+        `${tag}_mv`,
+        context,
+      )
+      if (valStep === null) return null
+
+      bindField()
+      const mapChecks = [`!(${value} instanceof Map)`]
+      if (field.min > 0) mapChecks.push(`${value}.size < ${String(field.min)}`)
+      if (field.max !== null) {
+        mapChecks.push(`${value}.size > ${String(field.max)}`)
+      }
+
+      return {
+        check: [
+          `if (${mapChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Map is invalid')`,
+          `for (const [${keyVar}, ${itemVar}] of ${value}) {`,
+          `if (${keyVar} === '__proto__') throw new Failure('Key is invalid')`,
+          keyStep.check,
+          valStep.check,
+          '}',
+        ].join('\n'),
+        write: [
+          `const ml_${tag} = ${value}.size`,
+          `if (ml_${tag} < 0x10) { target[at++] = 0x80 | ml_${tag} }`,
+          `else if (ml_${tag} < 0x10000) { target[at++] = 0xde; target[at++] = ml_${tag} >>> 8; target[at++] = ml_${tag} }`,
+          `else { target[at++] = 0xdf; target[at++] = ml_${tag} >>> 24; target[at++] = ml_${tag} >>> 16; target[at++] = ml_${tag} >>> 8; target[at++] = ml_${tag} }`,
+          `for (const [${keyVar}, ${itemVar}] of ${value}) {`,
+          `at = Shape.writeString(target, at, typeof ${keyVar} === 'string' ? ${keyVar} : String(${keyVar}))`,
+          valStep.write,
+          '}',
+        ].join('\n'),
+      }
+    }
+
+    if (field instanceof NestedField) {
+      let helper = context.helperNames.get(field.type)
+      if (helper === undefined) {
+        const nestedSchema = field.type.schema
+        const count = nestedSchema.entries.length
+        if (count > 0xffff) return null
+
+        const helperId = context.nextHelper++
+        const checkName = `cn_${String(helperId)}`
+        const writeName = `wn_${String(helperId)}`
+        helper = { check: checkName, write: writeName }
+        context.helperNames.set(field.type, helper)
+
+        const nestedChecks: string[] = [
+          "if (typeof packet !== 'object' || packet === null) throw new Failure('Packet is invalid')",
+          `if (depth >= ${String(MessagePackShape.deepest)}) throw new Failure('Value is too deep')`,
+          'depth += 1',
+        ]
+        if (nestedSchema.rules.length > 0) {
+          const schemaParam = `ns_${String(helperId)}`
+          context.parameters.push(schemaParam)
+          context.values.push(nestedSchema)
+          nestedChecks.push(
+            `const nr = ${schemaParam}.breach(packet)`,
+            'if (nr !== null) throw new Failure(nr)',
+          )
+        }
+
+        const nestedWrites: string[] =
+          count <= 15
+            ? [`target[at++] = ${String(0x80 | count)}`]
+            : [
+                'target[at++] = 0xde',
+                `target[at++] = ${String((count >>> 8) & 0xff)}`,
+                `target[at++] = ${String(count & 0xff)}`,
+              ]
+        for (let index = 0; index < count; index++) {
+          const entry = nestedSchema.entries[index]
+          if (entry === undefined) continue
+
+          const encodedKey = MessagePackShape.encodeKey(entry.name)
+          if (encodedKey === null) return null
+
+          const keyVar = `nk_${String(context.nextConst++)}`
+          context.parameters.push(keyVar)
+          context.values.push(encodedKey)
+
+          const subKey = Compiled.key(entry.name)
+          const subVar = `nv_${String(helperId)}_${String(index)}`
+          const step = MessagePackShape.emitEncodeValue(
+            entry.field,
+            subVar,
+            `n${String(helperId)}_${String(index)}`,
+            context,
+          )
+          if (step === null) return null
+
+          nestedChecks.push(`const ${subVar} = packet[${subKey}]`)
+          if (step.check.length > 0) nestedChecks.push(step.check)
+
+          nestedWrites.push(
+            `const ${subVar} = packet[${subKey}]`,
+            ...MessagePackShape.emitCopy(keyVar, encodedKey.length),
+            step.write,
+          )
+        }
+
+        nestedChecks.push('depth -= 1')
+        context.helpers.push(
+          [`function ${checkName}(packet) {`, ...nestedChecks, '}'].join('\n'),
+          [`function ${writeName}(packet) {`, ...nestedWrites, '}'].join('\n'),
+        )
+      }
+
+      return {
+        check: `${helper.check}(${value})`,
+        write: `${helper.write}(${value})`,
+      }
+    }
+
+    return null
+  }
+
+  /**
+   * Compiles a direct decoder for fields in schema order, or null
    * @param keyBytes pre-encoded key bytes per field
    * @param type the packet class
    */
@@ -516,18 +1258,26 @@ export class MessagePackShape<P = object> {
 
     const entries = schema.entries
     const maker = Packet.maker<P>(type)
-    const parameters: string[] = ['type', 'utf8Slice', 'Shape']
-    const values: unknown[] = [
-      type,
-      MessagePackShape.utf8Slice,
-      MessagePackShape,
-    ]
+    const context: DecodeContext = {
+      parameters: ['type', 'utf8Slice', 'Shape', 'sb', 'sv'],
+      values: [
+        type,
+        MessagePackShape.utf8Slice,
+        MessagePackShape,
+        MessagePackShape.scratchBytes,
+        MessagePackShape.scratchView,
+      ],
+      helpers: [],
+      helperNames: new Map<unknown, string>(),
+      nextHelper: 0,
+      nextConst: 0,
+    }
     if (maker !== null) {
-      parameters.push('make')
-      values.push(maker)
+      context.parameters.push('make')
+      context.values.push(maker)
     }
 
-    const steps: string[] = ['let at = start']
+    const steps: string[] = []
     const fields: string[] = []
     const args: string[] = []
 
@@ -536,31 +1286,16 @@ export class MessagePackShape<P = object> {
       const key = keyBytes[index]
       if (entry === undefined || key === undefined) return null
 
-      const field = entry.field
-      if (field.rules.length > 0) return null
-
       const valueName = `v${String(index)}`
-      steps.push(MessagePackShape.emitKeyMatch(key))
+      const step = MessagePackShape.emitDecodeValue(
+        entry.field,
+        valueName,
+        String(index),
+        context,
+      )
+      if (step === null) return null
 
-      if (field instanceof NumberField && field.whole && field.min >= 0) {
-        if (field.kind === 'varint' || field.kind === 'varuint') return null
-
-        steps.push(MessagePackShape.emitReadUint(field, valueName))
-      } else if (field instanceof BooleanField) {
-        steps.push(
-          `if (at >= end) return null`,
-          `const b${String(index)} = bytes[at++]`,
-          `if (b${String(index)} !== 0xc2 && b${String(index)} !== 0xc3) return null`,
-          `const ${valueName} = b${String(index)} === 0xc3`,
-        )
-      } else if (field instanceof TextField && field.pattern === null) {
-        steps.push(MessagePackShape.emitReadString(field, valueName, index))
-      } else if (field instanceof BytesField) {
-        steps.push(MessagePackShape.emitReadBytes(field, valueName, index))
-      } else {
-        return null
-      }
-
+      steps.push(MessagePackShape.emitKeyMatch(key), `let ${valueName}`, step)
       fields.push(`${Compiled.key(entry.name)}: ${valueName}`)
       args.push(valueName)
     }
@@ -572,11 +1307,403 @@ export class MessagePackShape<P = object> {
         : `return new make(${args.join(', ')})`,
     )
 
+    const preamble =
+      context.helpers.length > 0
+        ? ['let at = start', 'let depth = 0', ...context.helpers]
+        : ['let at = start']
     return Compiled.build<Decode<P>>(
-      parameters,
-      values,
-      ['return function read(bytes, start, end) {', ...steps, '}'].join('\n'),
+      context.parameters,
+      context.values,
+      [
+        'return function read(bytes, start, end) {',
+        ...preamble,
+        ...steps,
+        '}',
+      ].join('\n'),
     )
+  }
+
+  /**
+   * Statements decoding one MessagePack field value into an existing variable, or null
+   * @param field what it holds
+   * @param value target variable name
+   * @param tag suffix for helper variables
+   * @param context compilation state
+   */
+  private static emitDecodeValue(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    context: DecodeContext,
+  ): string | null {
+    if (field.rules.length > 0) return null
+
+    if (field instanceof NumberField && !field.whole) {
+      const min = String(field.min)
+      const max = String(field.max)
+      const headVar = `fh_${tag}`
+      return [
+        'if (at >= end) return null',
+        `const ${headVar} = bytes[at++]`,
+        `if (${headVar} < 0x80) ${value} = ${headVar}`,
+        `else if (${headVar} >= 0xe0) ${value} = ${headVar} - 0x100`,
+        `else if (${headVar} === 0xca) {`,
+        'if (at + 4 > end) return null',
+        'sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]',
+        `${value} = sv.getFloat32(0, false)`,
+        'at += 4',
+        `} else if (${headVar} === 0xcb) {`,
+        'if (at + 8 > end) return null',
+        'sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]',
+        `${value} = sv.getFloat64(0, false)`,
+        'at += 8',
+        `} else if (${headVar} === 0xcc) { if (at >= end) return null; ${value} = bytes[at++] }`,
+        `else if (${headVar} === 0xcd) { if (at + 2 > end) return null; ${value} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
+        `else if (${headVar} === 0xce) { if (at + 4 > end) return null; ${value} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+        `else if (${headVar} === 0xd0) { if (at >= end) return null; ${value} = (bytes[at++] << 24) >> 24 }`,
+        `else if (${headVar} === 0xd1) { if (at + 2 > end) return null; ${value} = (((bytes[at] << 8) | bytes[at + 1]) << 16) >> 16; at += 2 }`,
+        `else if (${headVar} === 0xd2) { if (at + 4 > end) return null; ${value} = (bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]; at += 4 }`,
+        'else return null',
+        `if (!Number.isFinite(${value}) || ${value} < ${min} || ${value} > ${max}) return null`,
+      ].join('\n')
+    }
+
+    if (field instanceof NumberField && field.whole) {
+      return MessagePackShape.emitReadInt(field, value, tag)
+    }
+
+    if (field instanceof QuantizedField) {
+      const quantParam = `qf_${String(context.nextConst++)}`
+      context.parameters.push(quantParam)
+      context.values.push(field)
+      const headVar = `fh_${tag}`
+      return [
+        'if (at >= end) return null',
+        `const ${headVar} = bytes[at++]`,
+        `if (${headVar} < 0x80) ${value} = ${headVar}`,
+        `else if (${headVar} >= 0xe0) ${value} = ${headVar} - 0x100`,
+        `else if (${headVar} === 0xca) {`,
+        'if (at + 4 > end) return null',
+        'sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]',
+        `${value} = sv.getFloat32(0, false)`,
+        'at += 4',
+        `} else if (${headVar} === 0xcb) {`,
+        'if (at + 8 > end) return null',
+        'sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]',
+        `${value} = sv.getFloat64(0, false)`,
+        'at += 8',
+        `} else if (${headVar} === 0xcc) { if (at >= end) return null; ${value} = bytes[at++] }`,
+        `else if (${headVar} === 0xcd) { if (at + 2 > end) return null; ${value} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
+        `else if (${headVar} === 0xce) { if (at + 4 > end) return null; ${value} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+        `else if (${headVar} === 0xd0) { if (at >= end) return null; ${value} = (bytes[at++] << 24) >> 24 }`,
+        `else if (${headVar} === 0xd1) { if (at + 2 > end) return null; ${value} = (((bytes[at] << 8) | bytes[at + 1]) << 16) >> 16; at += 2 }`,
+        `else if (${headVar} === 0xd2) { if (at + 4 > end) return null; ${value} = (bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]; at += 4 }`,
+        'else return null',
+        `if (!Number.isFinite(${value})) return null`,
+        `${value} = ${quantParam}.quantize(${value})`,
+      ].join('\n')
+    }
+
+    if (field instanceof BigIntField) {
+      const min = `${String(field.min)}n`
+      const max = `${String(field.max)}n`
+      const headVar = `qh_${tag}`
+      return [
+        'if (at >= end) return null',
+        `const ${headVar} = bytes[at++]`,
+        `if (${headVar} < 0x80) ${value} = BigInt(${headVar})`,
+        `else if (${headVar} >= 0xe0) ${value} = BigInt(${headVar} - 0x100)`,
+        `else if (${headVar} === 0xcf) {`,
+        'if (at + 8 > end) return null',
+        'sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]',
+        `${value} = sv.getBigUint64(0, false)`,
+        'at += 8',
+        `} else if (${headVar} === 0xd3) {`,
+        'if (at + 8 > end) return null',
+        'sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]',
+        `${value} = sv.getBigInt64(0, false)`,
+        'at += 8',
+        `} else if (${headVar} === 0xcc) { if (at >= end) return null; ${value} = BigInt(bytes[at++]) }`,
+        `else if (${headVar} === 0xcd) { if (at + 2 > end) return null; ${value} = BigInt((bytes[at] << 8) | bytes[at + 1]); at += 2 }`,
+        `else if (${headVar} === 0xce) { if (at + 4 > end) return null; ${value} = BigInt(((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0); at += 4 }`,
+        `else if (${headVar} === 0xd0) { if (at >= end) return null; ${value} = BigInt((bytes[at++] << 24) >> 24) }`,
+        `else if (${headVar} === 0xd1) { if (at + 2 > end) return null; ${value} = BigInt((((bytes[at] << 8) | bytes[at + 1]) << 16) >> 16); at += 2 }`,
+        `else if (${headVar} === 0xd2) { if (at + 4 > end) return null; ${value} = BigInt((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]); at += 4 }`,
+        'else return null',
+        `if (${value} < ${min} || ${value} > ${max}) return null`,
+      ].join('\n')
+    }
+
+    if (field instanceof BooleanField) {
+      return [
+        'if (at >= end) return null',
+        `const b_${tag} = bytes[at++]`,
+        `if (b_${tag} !== 0xc2 && b_${tag} !== 0xc3) return null`,
+        `${value} = b_${tag} === 0xc3`,
+      ].join('\n')
+    }
+
+    if (ChoiceField.is(field)) {
+      const choiceParam = `ch_${String(context.nextConst++)}`
+      context.parameters.push(choiceParam)
+      context.values.push(field)
+      return [
+        MessagePackShape.emitReadRawString(value, tag),
+        `if (${choiceParam}.indexOf(${value}) < 0) return null`,
+      ].join('\n')
+    }
+
+    if (field instanceof LiteralField) {
+      const litVar = `lv_${String(context.nextConst++)}`
+      const litBytes = new MessagePackWriter().write(field.value).slice()
+      context.parameters.push(litVar)
+      context.values.push(field.value)
+      return [
+        MessagePackShape.emitKeyMatch(litBytes),
+        `${value} = ${litVar}`,
+      ].join('\n')
+    }
+
+    if (FallbackField.is(field)) {
+      return MessagePackShape.emitDecodeValue(
+        field.inner,
+        value,
+        `${tag}_d`,
+        context,
+      )
+    }
+
+    if (field instanceof TextField && field.pattern === null) {
+      return MessagePackShape.emitReadString(field, value, tag)
+    }
+
+    if (field instanceof BytesField) {
+      return MessagePackShape.emitReadBytes(field, value, tag)
+    }
+
+    if (field instanceof OptionalField) {
+      const inner = MessagePackShape.emitDecodeValue(
+        field.inner,
+        value,
+        `${tag}_o`,
+        context,
+      )
+      if (inner === null) return null
+
+      return [
+        'if (at >= end) return null',
+        `if (bytes[at] === 0xc0) { ${value} = null; at += 1 } else {`,
+        inner,
+        '}',
+      ].join('\n')
+    }
+
+    if (field instanceof ListField) {
+      const itemVar = `li_${tag}`
+      const inner = MessagePackShape.emitDecodeValue(
+        field.item,
+        itemVar,
+        `${tag}_l`,
+        context,
+      )
+      if (inner === null) return null
+
+      const lines = [
+        'if (at >= end) return null',
+        `const lh_${tag} = bytes[at++]`,
+        `let lc_${tag}`,
+        `if ((lh_${tag} & 0xf0) === 0x90) lc_${tag} = lh_${tag} & 0x0f`,
+        `else if (lh_${tag} === 0xdc) { if (at + 2 > end) return null; lc_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
+        `else if (lh_${tag} === 0xdd) { if (at + 4 > end) return null; lc_${tag} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+        'else return null',
+      ]
+      if (field.min > 0) {
+        lines.push(`if (lc_${tag} < ${String(field.min)}) return null`)
+      }
+
+      if (field.max !== null) {
+        lines.push(`if (lc_${tag} > ${String(field.max)}) return null`)
+      }
+
+      lines.push(
+        `if (lc_${tag} > end - at) return null`,
+        `${value} = new Array(lc_${tag})`,
+        `for (let idx_${tag} = 0; idx_${tag} < lc_${tag}; idx_${tag}++) {`,
+        `let ${itemVar}`,
+        inner,
+        `${value}[idx_${tag}] = ${itemVar}`,
+        '}',
+      )
+      return lines.join('\n')
+    }
+
+    if (TupleField.is(field)) {
+      const length = field.items.length
+      const lines = [
+        'if (at >= end) return null',
+        `const th_${tag} = bytes[at++]`,
+        `let tc_${tag}`,
+        `if ((th_${tag} & 0xf0) === 0x90) tc_${tag} = th_${tag} & 0x0f`,
+        `else if (th_${tag} === 0xdc) { if (at + 2 > end) return null; tc_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
+        'else return null',
+        `if (tc_${tag} !== ${String(length)}) return null`,
+      ]
+      const itemVars: string[] = []
+      for (let index = 0; index < length; index++) {
+        const item = field.items[index]
+        if (item === undefined) continue
+
+        const itemVar = `ti_${tag}_${String(index)}`
+        const inner = MessagePackShape.emitDecodeValue(
+          item,
+          itemVar,
+          `${tag}_t${String(index)}`,
+          context,
+        )
+        if (inner === null) return null
+
+        lines.push(`let ${itemVar}`, inner)
+        itemVars.push(itemVar)
+      }
+
+      lines.push(`${value} = [${itemVars.join(', ')}]`)
+      return lines.join('\n')
+    }
+
+    if (field instanceof MapField) {
+      if (
+        !(field.key instanceof TextField && field.key.pattern === null) &&
+        !ChoiceField.is(field.key)
+      ) {
+        return null
+      }
+
+      const keyVar = `mk_${tag}`
+      const itemVar = `mv_${tag}`
+      const keyStep = MessagePackShape.emitDecodeValue(
+        field.key,
+        keyVar,
+        `${tag}_mk`,
+        context,
+      )
+      if (keyStep === null) return null
+
+      const valStep = MessagePackShape.emitDecodeValue(
+        field.value,
+        itemVar,
+        `${tag}_mv`,
+        context,
+      )
+      if (valStep === null) return null
+
+      const lines = [
+        'if (at >= end) return null',
+        `const mh_${tag} = bytes[at++]`,
+        `let mc_${tag}`,
+        `if ((mh_${tag} & 0xf0) === 0x80) mc_${tag} = mh_${tag} & 0x0f`,
+        `else if (mh_${tag} === 0xde) { if (at + 2 > end) return null; mc_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
+        `else if (mh_${tag} === 0xdf) { if (at + 4 > end) return null; mc_${tag} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+        'else return null',
+      ]
+      if (field.min > 0) {
+        lines.push(`if (mc_${tag} < ${String(field.min)}) return null`)
+      }
+
+      if (field.max !== null) {
+        lines.push(`if (mc_${tag} > ${String(field.max)}) return null`)
+      }
+
+      lines.push(
+        `if (2 * mc_${tag} > end - at) return null`,
+        `${value} = new Map()`,
+        `for (let idx_${tag} = 0; idx_${tag} < mc_${tag}; idx_${tag}++) {`,
+        `let ${keyVar}`,
+        keyStep,
+        `if (${keyVar} === '__proto__' || ${value}.has(${keyVar})) return null`,
+        `let ${itemVar}`,
+        valStep,
+        `${value}.set(${keyVar}, ${itemVar})`,
+        '}',
+      )
+      return lines.join('\n')
+    }
+
+    if (field instanceof NestedField) {
+      let helper = context.helperNames.get(field.type)
+      if (helper === undefined) {
+        const nestedSchema = field.type.schema
+        if (
+          nestedSchema.rules.length > 0 ||
+          nestedSchema.entries.length > 0xffff
+        ) {
+          return null
+        }
+
+        const helperId = context.nextHelper++
+        helper = `rn_${String(helperId)}`
+        context.helperNames.set(field.type, helper)
+
+        const nestedMaker = Packet.maker<unknown>(field.type)
+        const typeParam = `nt_${String(helperId)}`
+        const makerParam = `nm_${String(helperId)}`
+        context.parameters.push(typeParam)
+        context.values.push(field.type)
+        if (nestedMaker !== null) {
+          context.parameters.push(makerParam)
+          context.values.push(nestedMaker)
+        }
+
+        const count = nestedSchema.entries.length
+        const headerCheck =
+          count <= 15
+            ? `if (at >= end || bytes[at] !== ${String(0x80 | count)}) return null\nat += 1`
+            : `if (at + 3 > end || bytes[at] !== 0xde || bytes[at + 1] !== ${String((count >>> 8) & 0xff)} || bytes[at + 2] !== ${String(count & 0xff)}) return null\nat += 3`
+        const nestedSteps: string[] = [
+          `if (depth >= ${String(MessagePackShape.deepest)}) return null`,
+          headerCheck,
+          'depth += 1',
+        ]
+        const nestedFields: string[] = []
+        const nestedArgs: string[] = []
+        for (let index = 0; index < count; index++) {
+          const entry = nestedSchema.entries[index]
+          if (entry === undefined) continue
+
+          const encodedKey = MessagePackShape.encodeKey(entry.name)
+          if (encodedKey === null) return null
+
+          const fieldVar = `nv_${String(helperId)}_${String(index)}`
+          const step = MessagePackShape.emitDecodeValue(
+            entry.field,
+            fieldVar,
+            `n${String(helperId)}_${String(index)}`,
+            context,
+          )
+          if (step === null) return null
+
+          nestedSteps.push(
+            MessagePackShape.emitKeyMatch(encodedKey),
+            `let ${fieldVar}`,
+            step,
+          )
+          nestedFields.push(`${Compiled.key(entry.name)}: ${fieldVar}`)
+          nestedArgs.push(fieldVar)
+        }
+
+        const build =
+          nestedMaker === null
+            ? `${typeParam}.from({ ${nestedFields.join(', ')} })`
+            : `new ${makerParam}(${nestedArgs.join(', ')})`
+        nestedSteps.push('depth -= 1', `return ${build}`)
+        context.helpers.push(
+          [`function ${helper}() {`, ...nestedSteps, '}'].join('\n'),
+        )
+      }
+
+      return `${value} = ${helper}()\nif (${value} === null) return null`
+    }
+
+    return null
   }
 
   /**
@@ -608,11 +1735,35 @@ export class MessagePackShape<P = object> {
   }
 
   /**
-   * Statements writing a validated 32-bit integer in smallest MessagePack form
+   * Statements writing a validated integer in smallest MessagePack form
    * @param field the number field
    * @param value local variable holding the integer
    */
   private static emitInt(field: NumberField, value: string): string {
+    if (field.kind === 'varint' || field.kind === 'varuint') {
+      return [
+        `if (${value} < -0x80000000 || ${value} > 0xffffffff) {`,
+        'target[at++] = 0xcb',
+        `sv.setFloat64(0, ${value}, false)`,
+        'target[at] = sb[0]; target[at + 1] = sb[1]; target[at + 2] = sb[2]; target[at + 3] = sb[3]; target[at + 4] = sb[4]; target[at + 5] = sb[5]; target[at + 6] = sb[6]; target[at + 7] = sb[7]',
+        'at += 8',
+        `} else if (${value} >= 0) {`,
+        `if (${value} < 0x80) target[at++] = ${value}`,
+        `else if (${value} < 0x100) { target[at++] = 0xcc; target[at++] = ${value} }`,
+        `else if (${value} < 0x10000) { target[at++] = 0xcd; target[at++] = ${value} >>> 8; target[at++] = ${value} }`,
+        `else { target[at++] = 0xce; target[at++] = ${value} >>> 24; target[at++] = ${value} >>> 16; target[at++] = ${value} >>> 8; target[at++] = ${value} }`,
+        `} else if (${value} >= -0x20) {`,
+        `target[at++] = ${value} & 0xff`,
+        `} else if (${value} >= -0x80) {`,
+        `target[at++] = 0xd0; target[at++] = ${value} & 0xff`,
+        `} else if (${value} >= -0x8000) {`,
+        `target[at++] = 0xd1; target[at++] = (${value} >>> 8) & 0xff; target[at++] = ${value} & 0xff`,
+        `} else {`,
+        `target[at++] = 0xd2; target[at++] = (${value} >>> 24) & 0xff; target[at++] = (${value} >>> 16) & 0xff; target[at++] = (${value} >>> 8) & 0xff; target[at++] = ${value} & 0xff`,
+        '}',
+      ].join('\n')
+    }
+
     if (field.min >= 0) {
       if (field.max < 0x80) return `target[at++] = ${value}`
       if (field.max < 0x100) {
@@ -652,13 +1803,13 @@ export class MessagePackShape<P = object> {
       `target[at++] = 0xd1; target[at++] = (${value} >>> 8) & 0xff; target[at++] = ${value} & 0xff`,
       `} else {`,
       `target[at++] = 0xd2; target[at++] = (${value} >>> 24) & 0xff; target[at++] = (${value} >>> 16) & 0xff; target[at++] = (${value} >>> 8) & 0xff; target[at++] = ${value} & 0xff`,
-      `}`,
+      '}',
     ].join('\n')
   }
 
   /**
-   * Statements checking the next bytes match a pre-encoded key
-   * @param key pre-encoded fixstr bytes
+   * Statements checking the next bytes match a pre-encoded byte sequence
+   * @param key pre-encoded bytes
    */
   private static emitKeyMatch(key: Uint8Array): string {
     const length = key.length
@@ -671,39 +1822,83 @@ export class MessagePackShape<P = object> {
   }
 
   /**
-   * Statements decoding an unsigned 32-bit or smaller integer
+   * Statements decoding any MessagePack integer into an existing variable
    * @param field the number field
    * @param value local variable to receive it
+   * @param tag suffix for helper variables
    */
-  private static emitReadUint(field: NumberField, value: string): string {
-    const head = `h_${value}`
+  private static emitReadInt(
+    field: NumberField,
+    value: string,
+    tag: string,
+  ): string {
+    const head = `ih_${tag}`
     const min = String(field.min)
     const max = String(field.max)
-    return [
-      `if (at >= end) return null`,
+    const lines = [
+      'if (at >= end) return null',
       `const ${head} = bytes[at++]`,
-      `let ${value}`,
       `if (${head} < 0x80) ${value} = ${head}`,
       `else if (${head} === 0xcc) { if (at >= end) return null; ${value} = bytes[at++] }`,
       `else if (${head} === 0xcd) { if (at + 2 > end) return null; ${value} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
       `else if (${head} === 0xce) { if (at + 4 > end) return null; ${value} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
-      `else return null`,
+    ]
+    if (field.min < 0) {
+      lines.push(
+        `else if (${head} >= 0xe0) ${value} = ${head} - 0x100`,
+        `else if (${head} === 0xd0) { if (at >= end) return null; ${value} = (bytes[at++] << 24) >> 24 }`,
+        `else if (${head} === 0xd1) { if (at + 2 > end) return null; ${value} = (((bytes[at] << 8) | bytes[at + 1]) << 16) >> 16; at += 2 }`,
+        `else if (${head} === 0xd2) { if (at + 4 > end) return null; ${value} = (bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]; at += 4 }`,
+      )
+    }
+
+    if (field.kind === 'varint' || field.kind === 'varuint') {
+      lines.push(
+        `else if (${head} === 0xcb) { if (at + 8 > end) return null; sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]; ${value} = sv.getFloat64(0, false); at += 8; if (!Number.isInteger(${value})) return null }`,
+        `else if (${head} === 0xcf) { if (at + 8 > end) return null; sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]; const bg_${tag} = sv.getBigUint64(0, false); at += 8; if (bg_${tag} > 9007199254740991n) return null; ${value} = Number(bg_${tag}) }`,
+        `else if (${head} === 0xd3) { if (at + 8 > end) return null; sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]; const bg_${tag} = sv.getBigInt64(0, false); at += 8; if (bg_${tag} < -9007199254740991n || bg_${tag} > 9007199254740991n) return null; ${value} = Number(bg_${tag}) }`,
+      )
+    }
+
+    lines.push(
+      'else return null',
       `if (${value} < ${min} || ${value} > ${max}) return null`,
+    )
+    return lines.join('\n')
+  }
+
+  /**
+   * Statements decoding any MessagePack string into an existing variable
+   * @param value target variable name
+   * @param tag suffix for helper variables
+   */
+  private static emitReadRawString(value: string, tag: string): string {
+    return [
+      'if (at >= end) return null',
+      `const sh_${tag} = bytes[at++]`,
+      `let sl_${tag}`,
+      `if ((sh_${tag} & 0xe0) === 0xa0) sl_${tag} = sh_${tag} & 0x1f`,
+      `else if (sh_${tag} === 0xd9) { if (at >= end) return null; sl_${tag} = bytes[at++] }`,
+      `else if (sh_${tag} === 0xda) { if (at + 2 > end) return null; sl_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
+      `else if (sh_${tag} === 0xdb) { if (at + 4 > end) return null; sl_${tag} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+      'else return null',
+      `if (at + sl_${tag} > end) return null`,
+      `${value} = utf8Slice.call(bytes, at, at + sl_${tag})`,
+      `at += sl_${tag}`,
     ].join('\n')
   }
 
   /**
-   * Statements decoding a MessagePack string
+   * Statements decoding a MessagePack string with length checks
    * @param field the text field
    * @param value local variable to receive it
-   * @param index field index for unique temporary names
+   * @param tag suffix for helper variables
    */
   private static emitReadString(
     field: TextField,
     value: string,
-    index: number,
+    tag: string,
   ): string {
-    const tag = String(index)
     const checks: string[] = []
     if (field.min > 0) checks.push(`${value}.length < ${String(field.min)}`)
     if (field.max !== null) {
@@ -711,16 +1906,7 @@ export class MessagePackShape<P = object> {
     }
 
     return [
-      `if (at >= end) return null`,
-      `const sh${tag} = bytes[at++]`,
-      `let sl${tag}`,
-      `if ((sh${tag} & 0xe0) === 0xa0) sl${tag} = sh${tag} & 0x1f`,
-      `else if (sh${tag} === 0xd9) { if (at >= end) return null; sl${tag} = bytes[at++] }`,
-      `else if (sh${tag} === 0xda) { if (at + 2 > end) return null; sl${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
-      `else return null`,
-      `if (at + sl${tag} > end) return null`,
-      `const ${value} = utf8Slice.call(bytes, at, at + sl${tag})`,
-      `at += sl${tag}`,
+      MessagePackShape.emitReadRawString(value, tag),
       ...(checks.length === 0
         ? []
         : [`if (${checks.join(' || ')}) return null`]),
@@ -728,34 +1914,34 @@ export class MessagePackShape<P = object> {
   }
 
   /**
-   * Statements decoding a MessagePack bin value
+   * Statements decoding a MessagePack bin value into an existing variable
    * @param field the bytes field
    * @param value local variable to receive it
-   * @param index field index for unique temporary names
+   * @param tag suffix for helper variables
    */
   private static emitReadBytes(
     field: BytesField,
     value: string,
-    index: number,
+    tag: string,
   ): string {
-    const tag = String(index)
     const checks: string[] = []
-    if (field.min > 0) checks.push(`bl${tag} < ${String(field.min)}`)
-    if (field.max !== null) checks.push(`bl${tag} > ${String(field.max)}`)
+    if (field.min > 0) checks.push(`bl_${tag} < ${String(field.min)}`)
+    if (field.max !== null) checks.push(`bl_${tag} > ${String(field.max)}`)
 
     return [
-      `if (at >= end) return null`,
-      `const bh${tag} = bytes[at++]`,
-      `let bl${tag}`,
-      `if (bh${tag} === 0xc4) { if (at >= end) return null; bl${tag} = bytes[at++] }`,
-      `else if (bh${tag} === 0xc5) { if (at + 2 > end) return null; bl${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
-      `else return null`,
-      `if (at + bl${tag} > end) return null`,
+      'if (at >= end) return null',
+      `const bh_${tag} = bytes[at++]`,
+      `let bl_${tag}`,
+      `if (bh_${tag} === 0xc4) { if (at >= end) return null; bl_${tag} = bytes[at++] }`,
+      `else if (bh_${tag} === 0xc5) { if (at + 2 > end) return null; bl_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
+      `else if (bh_${tag} === 0xc6) { if (at + 4 > end) return null; bl_${tag} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+      'else return null',
+      `if (at + bl_${tag} > end) return null`,
       ...(checks.length === 0
         ? []
         : [`if (${checks.join(' || ')}) return null`]),
-      `const ${value} = Shape.copySlice(bytes, at, bl${tag})`,
-      `at += bl${tag}`,
+      `${value} = Shape.copySlice(bytes, at, bl_${tag})`,
+      `at += bl_${tag}`,
     ].join('\n')
   }
 

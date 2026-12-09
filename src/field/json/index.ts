@@ -1,3 +1,5 @@
+import { DecoderError } from '@netifyjs/netify'
+
 import { FieldType } from '../base/index.ts'
 import type { Rule } from '../rule/index.ts'
 import type { PrefixSize } from '../text/index.ts'
@@ -67,6 +69,128 @@ export class JsonField extends FieldType<JsonValue> {
     this.depth = depth
     this.prefix = limits.prefix ?? 2
     this.limits = limits
+  }
+
+  /**
+   * Key count at which duplicate checking upgrades from a flat list to a set
+   */
+  private static readonly setThreshold: number = 16
+
+  /**
+   * Scans JSON text before parsing, enforcing max nesting depth and unique object keys
+   * @param text raw JSON text
+   * @param maxDepth deepest nesting of arrays and objects allowed
+   * @param depthError message thrown past maxDepth
+   */
+  public static scan(text: string, maxDepth: number, depthError: string): void {
+    const kinds: number[] = []
+    const offsets: number[] = []
+    const sets: (Set<string> | null)[] = []
+    const keys: string[] = []
+    let expectKey = false
+    const length = text.length
+
+    for (let index = 0; index < length; index++) {
+      const code = text.charCodeAt(index)
+      if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) {
+        continue
+      }
+
+      if (code === 0x22) {
+        const start = index
+        let escaped = false
+        index += 1
+        while (index < length) {
+          const inner = text.charCodeAt(index)
+          if (inner === 0x5c) {
+            escaped = true
+            index += 2
+            continue
+          }
+
+          if (inner === 0x22) break
+          index += 1
+        }
+
+        if (index >= length) return
+
+        if (expectKey) {
+          let key: string
+          if (escaped) {
+            try {
+              key = JSON.parse(text.slice(start, index + 1)) as string
+            } catch {
+              return
+            }
+          } else {
+            key = text.slice(start + 1, index)
+          }
+
+          const top = offsets.length - 1
+          if (top >= 0) {
+            const set = sets[top]
+            if (set !== null && set !== undefined) {
+              if (set.has(key)) throw new DecoderError('Field is duplicated')
+              set.add(key)
+            } else {
+              const base = offsets[top] ?? 0
+              for (let at = base; at < keys.length; at++) {
+                if (keys[at] === key) {
+                  throw new DecoderError('Field is duplicated')
+                }
+              }
+
+              if (keys.length - base >= JsonField.setThreshold) {
+                const upgraded = new Set<string>()
+                for (let at = base; at < keys.length; at++) {
+                  upgraded.add(keys[at] ?? '')
+                }
+
+                upgraded.add(key)
+                sets[top] = upgraded
+                keys.length = base
+              } else {
+                keys.push(key)
+              }
+            }
+          }
+
+          expectKey = false
+        }
+
+        continue
+      }
+
+      if (code === 0x7b) {
+        if (kinds.length >= maxDepth) throw new DecoderError(depthError)
+        kinds.push(1)
+        offsets.push(keys.length)
+        sets.push(null)
+        expectKey = true
+      } else if (code === 0x7d) {
+        if (kinds.pop() === 1) {
+          keys.length = offsets.pop() ?? 0
+          sets.pop()
+        }
+
+        expectKey = false
+      } else if (code === 0x5b) {
+        if (kinds.length >= maxDepth) throw new DecoderError(depthError)
+        kinds.push(0)
+        expectKey = false
+      } else if (code === 0x5d) {
+        if (kinds.pop() === 1) {
+          keys.length = offsets.pop() ?? 0
+          sets.pop()
+        }
+
+        expectKey = false
+      } else if (code === 0x2c) {
+        expectKey = kinds.length > 0 && kinds[kinds.length - 1] === 1
+      } else if (code === 0x3a) {
+        expectKey = false
+      }
+    }
   }
 
   /**

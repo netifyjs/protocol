@@ -48,14 +48,21 @@ export class MessagePackReader {
   private static readonly longestKey: number = 24
 
   /**
+   * Shared 8-byte scratch array for float and 64-bit conversions
+   */
+  private static readonly scratchBytes: Uint8Array = new Uint8Array(8)
+
+  /**
+   * Number view over the shared scratch array
+   */
+  private static readonly scratchView: DataView = new DataView(
+    MessagePackReader.scratchBytes.buffer,
+  )
+
+  /**
    * The value being read
    */
   private bytes: Uint8Array
-
-  /**
-   * Number view of the value, made the first time a wide number shows up
-   */
-  private view: DataView | null
 
   /**
    * Where the next byte is
@@ -77,7 +84,6 @@ export class MessagePackReader {
    */
   public constructor() {
     this.bytes = MessagePackReader.empty
-    this.view = null
     this.at = 0
     this.limit = 0
     this.keys = new Map<number, string>()
@@ -99,7 +105,6 @@ export class MessagePackReader {
    */
   public readRange(bytes: Uint8Array, start: number, end: number): unknown {
     this.bytes = bytes
-    this.view = null
     this.at = start
     this.limit = end
 
@@ -110,7 +115,6 @@ export class MessagePackReader {
       return value
     } finally {
       this.bytes = MessagePackReader.empty
-      this.view = null
     }
   }
 
@@ -145,9 +149,9 @@ export class MessagePackReader {
       case 0xc6:
         return this.blob(this.size(4))
       case 0xca:
-        return this.data(4).getFloat32(this.at - 4)
+        return this.load(4).getFloat32(0)
       case 0xcb:
-        return this.data(8).getFloat64(this.at - 8)
+        return this.load(8).getFloat64(0)
       case 0xcc:
         return this.size(1)
       case 0xcd:
@@ -155,15 +159,15 @@ export class MessagePackReader {
       case 0xce:
         return this.size(4)
       case 0xcf:
-        return MessagePackReader.narrow(this.data(8).getBigUint64(this.at - 8))
+        return MessagePackReader.narrow(this.load(8).getBigUint64(0))
       case 0xd0:
-        return this.data(1).getInt8(this.at - 1)
+        return (this.size(1) << 24) >> 24
       case 0xd1:
-        return this.data(2).getInt16(this.at - 2)
+        return (this.size(2) << 16) >> 16
       case 0xd2:
-        return this.data(4).getInt32(this.at - 4)
+        return this.size(4) | 0
       case 0xd3:
-        return MessagePackReader.narrow(this.data(8).getBigInt64(this.at - 8))
+        return MessagePackReader.narrow(this.load(8).getBigInt64(0))
       case 0xd9:
         return this.string(this.size(1))
       case 0xda:
@@ -218,18 +222,30 @@ export class MessagePackReader {
   }
 
   /**
-   * Moves past some bytes and hands back a view to read them with
+   * Copies 4 or 8 bytes into the shared scratch buffer and hands back its view
    * @param width bytes the number takes
    */
-  private data(width: number): DataView {
-    const bytes = this.bytes
-    if (this.at + width > this.limit) {
+  private load(width: 4 | 8): DataView {
+    const at = this.at
+    if (at + width > this.limit) {
       throw new DecoderError('Packet is invalid')
     }
 
-    this.at += width
-    this.view ??= new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-    return this.view
+    const bytes = this.bytes
+    const scratch = MessagePackReader.scratchBytes
+    scratch[0] = bytes[at] ?? 0
+    scratch[1] = bytes[at + 1] ?? 0
+    scratch[2] = bytes[at + 2] ?? 0
+    scratch[3] = bytes[at + 3] ?? 0
+    if (width === 8) {
+      scratch[4] = bytes[at + 4] ?? 0
+      scratch[5] = bytes[at + 5] ?? 0
+      scratch[6] = bytes[at + 6] ?? 0
+      scratch[7] = bytes[at + 7] ?? 0
+    }
+
+    this.at = at + width
+    return MessagePackReader.scratchView
   }
 
   /**

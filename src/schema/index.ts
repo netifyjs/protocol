@@ -1,7 +1,13 @@
 import { Compiled } from '../compiled/index.ts'
+import {
+  SchemaDescriber,
+  type JsonSchemaObject,
+  type SchemaDescription,
+} from '../describe/index.ts'
 import type { FieldType } from '../field/base/index.ts'
 import { FallbackField } from '../field/fallback/index.ts'
 import { Rules, type Rule } from '../field/rule/index.ts'
+import type { InvalidOptions } from '../invalid/index.ts'
 
 /**
  * Copies field values onto a packet being built
@@ -109,16 +115,24 @@ export class Schema {
   public readonly fill: Fill
 
   /**
+   * Optional per-packet override for inbound invalid packet handling, or null
+   */
+  public readonly invalid: InvalidOptions | null
+
+  /**
    * @param entries every field in wire order
    * @param rules rules across fields
+   * @param invalid optional per-packet invalid handling override
    */
   private constructor(
     entries: readonly SchemaEntry[],
     rules: readonly Rule<never>[],
+    invalid: InvalidOptions | null,
   ) {
     this.entries = entries
     this.rules = rules
     this.fill = Schema.filler(entries)
+    this.invalid = invalid
     this.ruled =
       rules.length > 0 ||
       entries.some((entry: SchemaEntry): boolean => entry.field.ruled)
@@ -128,8 +142,13 @@ export class Schema {
    * A schema for some fields
    * @param fields each field by name, in wire order
    * @param rules rules across fields
+   * @param invalid optional per-packet invalid handling override
    */
-  public static of(fields: Fields, rules: readonly Rule<never>[] = []): Schema {
+  public static of(
+    fields: Fields,
+    rules: readonly Rule<never>[] = [],
+    invalid: InvalidOptions | null = null,
+  ): Schema {
     const entries = Object.entries(fields).map(
       ([name, field]: [string, FieldType<unknown>]): SchemaEntry => ({
         name,
@@ -143,7 +162,7 @@ export class Schema {
       }
     }
 
-    return new Schema(entries, rules)
+    return new Schema(entries, rules, invalid)
   }
 
   /**
@@ -169,6 +188,20 @@ export class Schema {
    */
   public breach(packet: object): string | null {
     return this.rules.length === 0 ? null : Rules.breach(this.rules, packet)
+  }
+
+  /**
+   * Structured description of every field in this schema
+   */
+  public describe(): SchemaDescription {
+    return SchemaDescriber.describeSchema(this)
+  }
+
+  /**
+   * Standard JSON Schema representation of this schema
+   */
+  public toJsonSchema(): JsonSchemaObject {
+    return SchemaDescriber.toJsonSchema(this)
   }
 
   /**

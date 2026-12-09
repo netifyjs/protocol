@@ -51,7 +51,15 @@ export class DatagramCodec extends DuplexHandlerAdapter implements SessionLink {
    * @param content the datagram's bytes
    */
   public static packet(protocol: Protocol, content: ByteBuf): object {
-    const packet = protocol.decode(content)
+    let packet: object | null
+    try {
+      packet = protocol.decode(content)
+    } catch (error) {
+      if (error instanceof DecoderError) throw error
+
+      throw new DecoderError('Decoding failed', { cause: error })
+    }
+
     if (packet === null) throw new DecoderError('Packet is incomplete')
     if (content.readableBytes > 0) {
       throw new DecoderError('Datagram has bytes left over')
@@ -66,7 +74,7 @@ export class DatagramCodec extends DuplexHandlerAdapter implements SessionLink {
    * @param address who to send to
    */
   public to<U>(channel: Channel, address: PacketAddress): Session<U> {
-    return Session.sender<U>(channel, address, this)
+    return Session.sender<U>(channel, address, this, this.protocol)
   }
 
   /**
@@ -96,7 +104,12 @@ export class DatagramCodec extends DuplexHandlerAdapter implements SessionLink {
       return
     }
 
-    const session = Session.sender<unknown>(context.channel, sender, this)
+    const session = Session.sender<unknown>(
+      context.channel,
+      sender,
+      this,
+      this.protocol,
+    )
     context.fireChannelRead(Arrival.of(session, packet))
   }
 

@@ -9,10 +9,12 @@ import {
   ShardMap,
   type Channel,
   type ChannelHandler,
+  type ReliablePeer,
   type ServerChannel,
 } from '@netifyjs/netify'
 
 import {
+  Arrival,
   Arrive,
   Closed,
   Field,
@@ -21,9 +23,9 @@ import {
   Opened,
   Packet,
   PacketDispatcher,
+  Session,
   on,
   when,
-  type Session,
 } from '../../src/index.ts'
 import { Chat } from '../fixtures/packets/index.ts'
 import { Notes } from '../fixtures/tally/index.ts'
@@ -317,4 +319,132 @@ test('sends a player back for a failed claim and hangs up once nobody has them',
   expect<() => void>((): void => {
     game('client').sharded().sharded()
   }).toThrow('Protocol is already sharded')
+})
+
+test('rate limits arrival claims per address and refuses repeated moves', async (): Promise<void> => {
+  const [first, second, map] = await shards()
+  const protocol = game('server').sharded({ link: second, shards: map })
+  const client = game('client').sharded()
+  const arrive = client.encode(Arrive.of({ token: '0.gone' }))
+
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const channel = EmbeddedChannel.of(protocol.codec(), PacketDispatcher.of())
+    channel.writeInbound(arrive)
+    while (channel.isActive) await channel.settle()
+  }
+
+  const flooded = EmbeddedChannel.of(protocol.codec(), PacketDispatcher.of())
+
+  expect<() => void>((): void => {
+    flooded.writeInbound(arrive)
+  }).toThrow('Too many arrival attempts')
+  expect<boolean>(flooded.isActive).toBe(false)
+
+  const home = game('server').sharded({ link: first, shards: map })
+  const seen: string[] = []
+  const dispatcher = PacketDispatcher.of<Player>().add<Door>(
+    new Door(first.id, seen),
+  )
+  const moving = EmbeddedChannel.of(home.codec(), dispatcher)
+  moving.writeInbound(
+    client.encode(Login.of({ name: 'ada' })),
+    client.encode(Travel.of({ shard: 1 })),
+    client.encode(Chat.of({ room: 0, text: 'late' })),
+  )
+  await moving.settle()
+
+  expect<string[]>(seen).toEqual(['0 closed true'])
+
+  const fresh = game('server').sharded({ link: second, shards: map })
+  const bogus = EmbeddedChannel.of(fresh.codec(), PacketDispatcher.of())
+  bogus.writeInbound(client.encode(Arrive.of({ token: '00.bad' })))
+  await Bun.sleep(10)
+
+  expect<() => void>((): void => {
+    bogus.checkException()
+  }).toThrow('Player is lost')
+  expect<boolean>(bogus.isActive).toBe(false)
+
+  const makePeer = (hostname: string): ReliablePeer =>
+    ({
+      address: { hostname, port: 5000 },
+      close: (): void => undefined,
+      send: (): void => undefined,
+    }) as unknown as ReliablePeer
+  const link = { deliver: (): void => undefined }
+
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const channel = EmbeddedChannel.of(PacketDispatcher.of())
+    const peerSession = Session.peer(
+      channel,
+      makePeer('10.0.0.1'),
+      link,
+      null,
+      fresh.handoff,
+    )
+    channel.writeInbound(
+      Arrival.of(peerSession, Arrive.of({ token: '0.gone' })),
+    )
+  }
+
+  const blockedChannel = EmbeddedChannel.of(PacketDispatcher.of())
+  const blockedPeer = Session.peer(
+    blockedChannel,
+    makePeer('10.0.0.1'),
+    link,
+    null,
+    fresh.handoff,
+  )
+  expect<() => void>((): void => {
+    blockedChannel.writeInbound(
+      Arrival.of(blockedPeer, Arrive.of({ token: '0.gone' })),
+    )
+  }).toThrow('Too many arrival attempts')
+
+  const otherChannel = EmbeddedChannel.of(PacketDispatcher.of())
+  const otherPeer = Session.peer(
+    otherChannel,
+    makePeer('10.0.0.2'),
+    link,
+    null,
+    fresh.handoff,
+  )
+  expect<() => void>((): void => {
+    otherChannel.writeInbound(
+      Arrival.of(otherPeer, Arrive.of({ token: '0.gone' })),
+    )
+  }).not.toThrow()
+  await Bun.sleep(10)
+
+  const sharedCalls: string[] = []
+  const asyncStore = {
+    take: (key: string): Promise<boolean> => {
+      sharedCalls.push(key)
+      return Promise.resolve(sharedCalls.length === 1)
+    },
+  }
+  const sharedProtocol = game('server').sharded({
+    link: second,
+    shards: map,
+    store: asyncStore,
+  })
+  const firstArrival = EmbeddedChannel.of(
+    sharedProtocol.codec(),
+    PacketDispatcher.of(),
+  )
+  firstArrival.writeInbound(arrive)
+  while (firstArrival.isActive) await firstArrival.settle()
+
+  const deniedArrival = EmbeddedChannel.of(
+    sharedProtocol.codec(),
+    PacketDispatcher.of(),
+  )
+  deniedArrival.writeInbound(arrive)
+  await Bun.sleep(10)
+
+  expect<() => void>((): void => {
+    deniedArrival.checkException()
+  }).toThrow('Too many arrival attempts')
+  expect<boolean>(deniedArrival.isActive).toBe(false)
+  expect<number>(sharedCalls.length).toBe(2)
 })

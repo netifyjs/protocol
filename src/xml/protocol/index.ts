@@ -2,16 +2,28 @@ import { ByteBuf, DecoderError, EncoderError } from '@netifyjs/netify'
 import { XML } from 'bun'
 
 import { Compiled } from '../../compiled/index.ts'
+import {
+  SchemaDescriber,
+  type ProtocolDescription,
+  type RegisteredPacket,
+} from '../../describe/index.ts'
 import type { FieldType } from '../../field/base/index.ts'
 import { BigIntField } from '../../field/bigint/index.ts'
 import { BooleanField } from '../../field/boolean/index.ts'
 import { BytesField } from '../../field/bytes/index.ts'
+import { ChoiceField } from '../../field/choice/index.ts'
+import { ListField } from '../../field/list/index.ts'
+import { NestedField } from '../../field/nested/index.ts'
 import { NumberField } from '../../field/number/index.ts'
+import { OptionalField } from '../../field/optional/index.ts'
+import { QuantizedField } from '../../field/quantized/index.ts'
 import { TextField } from '../../field/text/index.ts'
 import { Arrive, Move } from '../../handoff/packets/index.ts'
 import { Hello, Refused, Welcome } from '../../handshake/packets/index.ts'
+import type { InvalidOptions } from '../../invalid/index.ts'
 import { Packet } from '../../packet/index.ts'
 import type { Role } from '../../protocol/index.ts'
+import { RpcReply, RpcRequest } from '../../rpc/packets/index.ts'
 import type { SchemaType } from '../../schema/index.ts'
 import { TextProtocol, type TextFraming } from '../../text/protocol/index.ts'
 import { TreeShape, type TreeStyle } from '../../tree/index.ts'
@@ -30,6 +42,11 @@ type Utf8Source = {
    * Decodes a byte range
    */
   readonly utf8Slice: Utf8Slice
+
+  /**
+   * Decodes an ASCII or Latin-1 byte range directly
+   */
+  readonly latin1Slice: Utf8Slice
 }
 
 /**
@@ -92,6 +109,89 @@ type FieldSnippet = {
 }
 
 /**
+ * Shared state while compiling an XML byte reader
+ */
+type XmlReadContext = {
+  /**
+   * Compiled function parameter names
+   */
+  readonly parameters: string[]
+
+  /**
+   * Compiled function parameter values
+   */
+  readonly values: unknown[]
+
+  /**
+   * Inner helper declarations for nested schemas
+   */
+  readonly helpers: string[]
+
+  /**
+   * Helper function name by nested schema class
+   */
+  readonly helperNames: Map<unknown, string>
+
+  /**
+   * Counter for unique helper names
+   */
+  nextHelper: number
+}
+
+/**
+ * Shared state while compiling an XML byte writer
+ */
+type XmlWriteContext = {
+  /**
+   * Bound function parameter names
+   */
+  readonly boundParameters: string[]
+
+  /**
+   * Bound function parameter values
+   */
+  readonly boundValues: unknown[]
+
+  /**
+   * Bound helper declarations for nested schemas
+   */
+  readonly boundHelpers: string[]
+
+  /**
+   * Write function parameter names
+   */
+  readonly writeParameters: string[]
+
+  /**
+   * Write function parameter values
+   */
+  readonly writeValues: unknown[]
+
+  /**
+   * Write helper declarations for nested schemas
+   */
+  readonly writeHelpers: string[]
+
+  /**
+   * Bound and write helper names by nested schema class
+   */
+  readonly helperNames: Map<
+    unknown,
+    { readonly bound: string; readonly write: string }
+  >
+
+  /**
+   * Counter for unique helper names
+   */
+  nextHelper: number
+
+  /**
+   * Counter for unique static byte chunk names
+   */
+  nextChunk: number
+}
+
+/**
  * How an XML protocol frames its packets
  */
 export type XmlOptions = TextFraming
@@ -104,6 +204,11 @@ type Entry = {
    * Its element name
    */
   readonly name: string
+
+  /**
+   * Per-packet invalid handling override, or null
+   */
+  readonly invalid: InvalidOptions | null
 
   /**
    * Opening root tag bytes
@@ -121,7 +226,7 @@ type Entry = {
   readonly shape: TreeShape<object>
 
   /**
-   * Fast-path canonical byte reader, or null
+   * Direct byte reader for canonical XML, or null
    */
   readonly fastRead: ByteReader | null
 
@@ -156,16 +261,26 @@ export class XmlProtocol extends TextProtocol {
   }
 
   /**
-   * Decodes UTF-8 straight from any Uint8Array
+   * Decodes 7-bit ASCII straight from any Uint8Array
    */
-  private static readonly utf8Slice: Utf8Slice = (
+  private static readonly latin1Slice: Utf8Slice = (
     Buffer.prototype as unknown as Utf8Source
-  ).utf8Slice
+  ).latin1Slice
 
   /**
    * Encodes static XML tag bytes once at registration
    */
   private static readonly textEncoder: TextEncoder = new TextEncoder()
+
+  /**
+   * Largest reusable scratch buffer kept on the protocol
+   */
+  private static readonly maxScratch: number = 64 * 1024
+
+  /**
+   * Deepest XML element nesting allowed before parsing
+   */
+  private static readonly deepest: number = 256
 
   /**
    * Doctypes, which could declare entities
@@ -189,6 +304,11 @@ export class XmlProtocol extends TextProtocol {
   private readonly types: Map<unknown, Entry>
 
   /**
+   * Registered packet metadata in registration order
+   */
+  private readonly registered: RegisteredPacket[]
+
+  /**
    * XML steps compiled so far, nested ones included
    */
   private readonly elements: Map<unknown, XmlShape>
@@ -209,12 +329,12 @@ export class XmlProtocol extends TextProtocol {
   private lastNamed: Entry | null
 
   /**
-   * Opening tag bytes of the last fast-path packet, or null
+   * Opening tag bytes of the last packet read off raw bytes, or null
    */
   private lastOpenBytes: Uint8Array | null
 
   /**
-   * Entry for the last fast-path packet, or null
+   * Entry for the last packet read off raw bytes, or null
    */
   private lastFastNamed: Entry | null
 
@@ -234,6 +354,11 @@ export class XmlProtocol extends TextProtocol {
   private scratch: Uint8Array
 
   /**
+   * Packet whose last direct write declined, or null
+   */
+  private bypassFor: unknown
+
+  /**
    * @param options framing
    */
   private constructor(options: XmlOptions) {
@@ -241,6 +366,7 @@ export class XmlProtocol extends TextProtocol {
 
     this.names = new Map<string, Entry>()
     this.types = new Map<unknown, Entry>()
+    this.registered = []
     this.elements = new Map<unknown, XmlShape>()
     this.shapes = new Map<unknown, TreeShape<unknown>>()
     this.lastName = null
@@ -250,6 +376,7 @@ export class XmlProtocol extends TextProtocol {
     this.lastType = null
     this.lastTyped = null
     this.scratch = new Uint8Array(512)
+    this.bypassFor = null
   }
 
   /**
@@ -281,6 +408,13 @@ export class XmlProtocol extends TextProtocol {
   }
 
   /**
+   * Adds the RPC envelope packets under names of their own
+   */
+  protected override reserveRpc(): void {
+    this.add<RpcRequest>('_req', RpcRequest).add<RpcReply>('_res', RpcReply)
+  }
+
+  /**
    * Adds a packet under its element name
    * @param name its element on the wire
    * @param type the packet class
@@ -300,6 +434,7 @@ export class XmlProtocol extends TextProtocol {
     const shape = TreeShape.of<P>(type, XmlProtocol.style, this.shapes)
     const entry: Entry = {
       name,
+      invalid: type.schema.invalid,
       openBytes: XmlProtocol.textEncoder.encode(`<${name}>`),
       xml,
       shape,
@@ -310,10 +445,30 @@ export class XmlProtocol extends TextProtocol {
       read: reads ? XmlProtocol.compileParser(type) : null,
       write: writes ? XmlProtocol.compileFormatter(name, type) : null,
     }
-    if (reads) this.names.set(name, entry)
+    if (reads) {
+      this.names.set(name, entry)
+      this.noteInvalidOverride(entry.invalid)
+    }
+
     if (writes) this.types.set(type, entry)
+    this.registered.push({ id: name, type, sender })
 
     return this
+  }
+
+  /**
+   * Structured introspection summary of this protocol and its packets
+   */
+  public override describe(): ProtocolDescription {
+    return SchemaDescriber.describeProtocol(
+      'xml',
+      this.role,
+      this.maxFrameLength,
+      this.handshake !== null,
+      this.handoff !== null,
+      this.calls !== null,
+      this.registered,
+    )
   }
 
   /**
@@ -321,21 +476,25 @@ export class XmlProtocol extends TextProtocol {
    * @param packet what's being sent
    */
   public override encode(packet: unknown): Uint8Array | null {
-    const entry = this.entryForWrite(packet)
-    const fast = entry?.fastBytes ?? null
-    if (fast !== null) {
-      const room = fast.bound(packet as object)
-      if (room >= 0) {
-        const scratch = this.ensureScratch(room)
-        const written = fast.write(packet as object, scratch, 0)
-        if (written >= 0) {
-          if (written - 1 > this.maxFrameLength) {
-            throw new EncoderError('Packet is too large')
-          }
+    const bypassed = this.bypassFor === packet
+    this.bypassFor = null
+    if (!bypassed) {
+      const entry = this.entryForWrite(packet)
+      const fast = entry?.fastBytes ?? null
+      if (fast !== null) {
+        const room = fast.bound(packet as object)
+        if (room >= 0 && room <= 3 * this.maxFrameLength + 64) {
+          const scratch = this.ensureScratch(room)
+          const written = fast.write(packet as object, scratch, 0)
+          if (written >= 0) {
+            if (written - 1 > this.maxFrameLength) {
+              throw new EncoderError('Packet is too large')
+            }
 
-          const copy = new Uint8Array(written)
-          ByteBuf.copyBytes(scratch, 0, copy, 0, written)
-          return copy
+            const copy = new Uint8Array(written)
+            ByteBuf.copyBytes(scratch, 0, copy, 0, written)
+            return copy
+          }
         }
       }
     }
@@ -344,15 +503,44 @@ export class XmlProtocol extends TextProtocol {
   }
 
   /**
-   * Most bytes a packet takes written straight in, or -1
+   * A packet's XML bytes without its delimiter, or null
    * @param packet what's being sent
    */
-  public override measure(packet: unknown): number {
+  public override encodeBody(packet: unknown): Uint8Array | null {
     const entry = this.entryForWrite(packet)
     const fast = entry?.fastBytes ?? null
     if (fast !== null) {
       const room = fast.bound(packet as object)
-      if (room >= 0) return room
+      if (room >= 0 && room <= 3 * this.maxFrameLength + 64) {
+        const scratch = this.ensureScratch(room)
+        const written = fast.write(packet as object, scratch, 0)
+        if (written > 0) {
+          const size = written - 1
+          if (size > this.maxFrameLength) {
+            throw new EncoderError('Packet is too large')
+          }
+
+          const copy = new Uint8Array(size)
+          ByteBuf.copyBytes(scratch, 0, copy, 0, size)
+          return copy
+        }
+      }
+    }
+
+    return super.encodeBody(packet)
+  }
+
+  /**
+   * Most bytes a packet takes written straight in, or -1
+   * @param packet what's being sent
+   */
+  public override measure(packet: unknown): number {
+    this.bypassFor = null
+    const entry = this.entryForWrite(packet)
+    const fast = entry?.fastBytes ?? null
+    if (fast !== null) {
+      const room = fast.bound(packet as object)
+      if (room >= 0 && room <= 3 * this.maxFrameLength + 64) return room
     }
 
     return super.measure(packet)
@@ -373,7 +561,11 @@ export class XmlProtocol extends TextProtocol {
     const fast = entry?.fastBytes ?? null
     if (fast !== null) {
       const written = fast.write(packet as object, target, offset)
-      if (written < 0) return -1
+      if (written < 0) {
+        this.bypassFor = packet
+        return -1
+      }
+
       if (written - 1 > this.maxFrameLength) {
         throw new EncoderError('Packet is too large')
       }
@@ -452,6 +644,8 @@ export class XmlProtocol extends TextProtocol {
       throw new DecoderError('Doctype is not allowed')
     }
 
+    XmlProtocol.checkDepth(text)
+
     let document: XML.Document
     try {
       document = XML.parse(text)
@@ -477,6 +671,105 @@ export class XmlProtocol extends TextProtocol {
     }
 
     throw new DecoderError('Packet is unknown')
+  }
+
+  /**
+   * Resolves a packet's invalid-packet override from raw XML bytes, or null
+   * @param raw offending frame bytes
+   */
+  protected override packetInvalid(raw: Uint8Array): InvalidOptions | null {
+    const text = XmlProtocol.utf8Slice.call(raw, 0, raw.length)
+    const match = /^\s*<([A-Za-z_][\w.-]*)(?:[\s/>]|$)/.exec(text)
+    const name = match?.[1]
+    if (name === undefined) return null
+
+    return this.names.get(name)?.invalid ?? null
+  }
+
+  /**
+   * Rejects XML text nested past the element depth limit before parsing
+   * @param text raw XML document
+   */
+  private static checkDepth(text: string): void {
+    const length = text.length
+    let depth = 0
+    let index = 0
+
+    while (index < length) {
+      const open = text.indexOf('<', index)
+      if (open < 0) return
+
+      const next = open + 1
+      if (next >= length) return
+
+      const code = text.charCodeAt(next)
+      if (code === 0x21) {
+        if (text.startsWith('<!--', open)) {
+          const end = text.indexOf('-->', open + 4)
+          if (end < 0) return
+          index = end + 3
+          continue
+        }
+
+        if (text.startsWith('<![CDATA[', open)) {
+          const end = text.indexOf(']]>', open + 9)
+          if (end < 0) return
+          index = end + 3
+          continue
+        }
+
+        const end = text.indexOf('>', next)
+        if (end < 0) return
+        index = end + 1
+        continue
+      }
+
+      if (code === 0x3f) {
+        const end = text.indexOf('?>', open + 2)
+        if (end < 0) return
+        index = end + 2
+        continue
+      }
+
+      if (code === 0x2f) {
+        if (depth > 0) depth -= 1
+
+        const end = text.indexOf('>', next + 1)
+        if (end < 0) return
+        index = end + 1
+        continue
+      }
+
+      let cursor = next
+      let quote = 0
+      while (cursor < length) {
+        const current = text.charCodeAt(cursor)
+        if (quote !== 0) {
+          if (current === quote) quote = 0
+        } else if (current === 0x22 || current === 0x27) {
+          quote = current
+        } else if (current === 0x3e) {
+          break
+        }
+
+        cursor += 1
+      }
+
+      if (cursor >= length) return
+
+      if (text.charCodeAt(cursor - 1) === 0x2f) {
+        if (depth >= XmlProtocol.deepest) {
+          throw new DecoderError('Packet is too deep')
+        }
+      } else {
+        depth += 1
+        if (depth > XmlProtocol.deepest) {
+          throw new DecoderError('Packet is too deep')
+        }
+      }
+
+      index = cursor + 1
+    }
   }
 
   /**
@@ -511,13 +804,16 @@ export class XmlProtocol extends TextProtocol {
   }
 
   /**
-   * Scratch buffer large enough for a direct encode
+   * Scratch buffer large enough for a direct encode, capped for retention
    * @param size bytes needed
    */
   private ensureScratch(size: number): Uint8Array {
     if (size <= this.scratch.length) return this.scratch
+    if (size > XmlProtocol.maxScratch) return new Uint8Array(size)
 
-    this.scratch = new Uint8Array(Math.max(size, this.scratch.length * 2))
+    this.scratch = new Uint8Array(
+      Math.min(XmlProtocol.maxScratch, Math.max(size, this.scratch.length * 2)),
+    )
     return this.scratch
   }
 
@@ -582,7 +878,7 @@ export class XmlProtocol extends TextProtocol {
   }
 
   /**
-   * Compiles a fast-path canonical XML byte reader for primitive schemas, or null
+   * Compiles a canonical XML byte reader for supported schemas, or null
    * @param name root element name
    * @param type the packet class
    */
@@ -595,17 +891,27 @@ export class XmlProtocol extends TextProtocol {
 
     const entries = schema.entries
     const maker = Packet.maker<P>(type)
-    const parameters: string[] = ['type', 'utf8Slice']
-    const values: unknown[] = [type, XmlProtocol.utf8Slice]
+    const parameters: string[] = ['type', 'utf8Slice', 'latin1Slice']
+    const values: unknown[] = [
+      type,
+      XmlProtocol.utf8Slice,
+      XmlProtocol.latin1Slice,
+    ]
     if (maker !== null) {
       parameters.push('make')
       values.push(maker)
     }
 
-    const steps: string[] = ['let at = start']
+    const context: XmlReadContext = {
+      parameters,
+      values,
+      helpers: [],
+      helperNames: new Map<unknown, string>(),
+      nextHelper: 0,
+    }
+    const steps: string[] = []
     const fields: string[] = []
     const args: string[] = []
-    let pending = ''
 
     for (let index = 0; index < entries.length; index++) {
       const entry = entries[index]
@@ -616,34 +922,47 @@ export class XmlProtocol extends TextProtocol {
 
       const valueName = `v${String(index)}`
       const tag = String(index)
-      const open = XmlProtocol.textEncoder.encode(`${pending}<${entry.name}>`)
-      steps.push(XmlProtocol.emitByteMatch(open))
-
-      if (field instanceof NumberField && field.whole && field.min >= 0) {
-        if (field.kind === 'varint' || field.kind === 'varuint') return null
-
-        steps.push(XmlProtocol.emitReadUint(field, valueName, tag))
-      } else if (field instanceof BooleanField) {
-        steps.push(
-          `let ${valueName}`,
-          `if (at < end && bytes[at] === 49) { ${valueName} = true; at += 1 }`,
-          `else if (at < end && bytes[at] === 48) { ${valueName} = false; at += 1 }`,
-          `else if (at + 4 <= end && bytes[at] === 116 && bytes[at + 1] === 114 && bytes[at + 2] === 117 && bytes[at + 3] === 101) { ${valueName} = true; at += 4 }`,
-          `else if (at + 5 <= end && bytes[at] === 102 && bytes[at + 1] === 97 && bytes[at + 2] === 108 && bytes[at + 3] === 115 && bytes[at + 4] === 101) { ${valueName} = false; at += 5 }`,
-          'else return null',
+      const openBytes = XmlProtocol.textEncoder.encode(`<${entry.name}>`)
+      const closeBytes = XmlProtocol.textEncoder.encode(`</${entry.name}>`)
+      if (field instanceof OptionalField) {
+        const innerStep = XmlProtocol.emitReadValue(
+          field.inner,
+          valueName,
+          `${tag}_o`,
+          context,
         )
-      } else if (field instanceof TextField && field.pattern === null) {
-        steps.push(XmlProtocol.emitReadText(field, valueName, tag))
+        if (innerStep === null) return null
+
+        steps.push(
+          `let ${valueName} = null`,
+          `if (${XmlProtocol.emitByteCondition(openBytes)}) {`,
+          `at += ${String(openBytes.length)}`,
+          innerStep,
+          XmlProtocol.emitByteMatch(closeBytes),
+          '}',
+        )
       } else {
-        return null
+        const valueStep = XmlProtocol.emitReadValue(
+          field,
+          valueName,
+          tag,
+          context,
+        )
+        if (valueStep === null) return null
+
+        steps.push(
+          XmlProtocol.emitByteMatch(openBytes),
+          `let ${valueName}`,
+          valueStep,
+          XmlProtocol.emitByteMatch(closeBytes),
+        )
       }
 
-      pending = `</${entry.name}>`
       fields.push(`${Compiled.key(entry.name)}: ${valueName}`)
       args.push(valueName)
     }
 
-    const closing = XmlProtocol.textEncoder.encode(`${pending}</${name}>`)
+    const closing = XmlProtocol.textEncoder.encode(`</${name}>`)
     steps.push(XmlProtocol.emitByteMatch(closing))
     steps.push('if (at !== end) return null')
     steps.push(
@@ -652,17 +971,218 @@ export class XmlProtocol extends TextProtocol {
         : `return new make(${args.join(', ')})`,
     )
 
+    const preamble =
+      context.helpers.length > 0
+        ? ['let at = start', 'let depth = 0', ...context.helpers]
+        : ['let at = start']
     return Compiled.build<ByteReader>(
       parameters,
       values,
-      ['return function readBytes(bytes, start, end) {', ...steps, '}'].join(
-        '\n',
-      ),
+      [
+        'return function readBytes(bytes, start, end) {',
+        ...preamble,
+        ...steps,
+        '}',
+      ].join('\n'),
     )
   }
 
   /**
-   * Compiles a direct XML byte sizer and writer for primitive schemas, or null
+   * Statements reading one XML element's inner content into an existing variable, or null
+   * @param field what it holds
+   * @param value target variable name
+   * @param tag suffix for helper variables
+   * @param context compilation state
+   */
+  private static emitReadValue(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    context: XmlReadContext,
+  ): string | null {
+    if (field.rules.length > 0) return null
+
+    if (field instanceof NumberField) {
+      return field.whole
+        ? XmlProtocol.emitReadInteger(field, value, tag)
+        : XmlProtocol.emitReadFloat(field, value, tag)
+    }
+
+    if (field instanceof QuantizedField) {
+      const quantParam = `qf_${tag}`
+      context.parameters.push(quantParam)
+      context.values.push(field)
+      return [
+        XmlProtocol.emitReadAnyFloat(value, tag),
+        `${value} = ${quantParam}.quantize(${value})`,
+      ].join('\n')
+    }
+
+    if (field instanceof BooleanField) {
+      return [
+        `if (at < end && bytes[at] === 49) { ${value} = true; at += 1 }`,
+        `else if (at < end && bytes[at] === 48) { ${value} = false; at += 1 }`,
+        `else if (at + 4 <= end && bytes[at] === 116 && bytes[at + 1] === 114 && bytes[at + 2] === 117 && bytes[at + 3] === 101) { ${value} = true; at += 4 }`,
+        `else if (at + 5 <= end && bytes[at] === 102 && bytes[at + 1] === 97 && bytes[at + 2] === 108 && bytes[at + 3] === 115 && bytes[at + 4] === 101) { ${value} = false; at += 5 }`,
+        'else return null',
+      ].join('\n')
+    }
+
+    if (field instanceof TextField && field.pattern === null) {
+      return XmlProtocol.emitReadText(field, value, tag)
+    }
+
+    if (ChoiceField.is(field)) {
+      const choiceParam = `ch_${tag}`
+      context.parameters.push(choiceParam)
+      context.values.push(field)
+      return [
+        `const cs_${tag} = at`,
+        `let chh_${tag} = 0`,
+        'while (at < end) {',
+        `const cb_${tag} = bytes[at]`,
+        `if (cb_${tag} === 0x3c) break`,
+        `if (cb_${tag} === 0x26 || cb_${tag} === 0x3e || cb_${tag} < 0x20 || cb_${tag} === 0xef) return null`,
+        `chh_${tag} |= cb_${tag}`,
+        'at += 1',
+        '}',
+        'if (at >= end) return null',
+        `${value} = (chh_${tag} & 0x80) === 0 ? latin1Slice.call(bytes, cs_${tag}, at) : utf8Slice.call(bytes, cs_${tag}, at)`,
+        `if (${choiceParam}.indexOf(${value}) < 0) return null`,
+      ].join('\n')
+    }
+
+    if (field instanceof ListField) {
+      if (field.item instanceof OptionalField) return null
+
+      const itemVar = `li_${tag}`
+      const itemStep = XmlProtocol.emitReadValue(
+        field.item,
+        itemVar,
+        `${tag}_l`,
+        context,
+      )
+      if (itemStep === null) return null
+
+      const itemOpen = XmlProtocol.textEncoder.encode('<item>')
+      const itemClose = XmlProtocol.textEncoder.encode('</item>')
+      const maxLine =
+        field.max === null
+          ? ''
+          : `if (${value}.length >= ${String(field.max)}) return null`
+      const minLine =
+        field.min === 0
+          ? ''
+          : `if (${value}.length < ${String(field.min)}) return null`
+      return [
+        `${value} = []`,
+        `while (${XmlProtocol.emitByteCondition(itemOpen)}) {`,
+        maxLine,
+        `at += ${String(itemOpen.length)}`,
+        `let ${itemVar}`,
+        itemStep,
+        XmlProtocol.emitByteMatch(itemClose),
+        `${value}.push(${itemVar})`,
+        '}',
+        minLine,
+      ]
+        .filter((line: string): boolean => line.length > 0)
+        .join('\n')
+    }
+
+    if (field instanceof NestedField) {
+      let helper = context.helperNames.get(field.type)
+      if (helper === undefined) {
+        const nestedSchema = field.type.schema
+        if (nestedSchema.rules.length > 0) return null
+
+        const helperId = context.nextHelper++
+        helper = `rn_${String(helperId)}`
+        context.helperNames.set(field.type, helper)
+
+        const nestedMaker = Packet.maker<unknown>(field.type)
+        const typeParam = `nt_${String(helperId)}`
+        const makerParam = `nm_${String(helperId)}`
+        context.parameters.push(typeParam)
+        context.values.push(field.type)
+        if (nestedMaker !== null) {
+          context.parameters.push(makerParam)
+          context.values.push(nestedMaker)
+        }
+
+        const nestedSteps: string[] = [
+          `if (depth >= ${String(XmlProtocol.deepest)}) return null`,
+          'depth += 1',
+        ]
+        const nestedFields: string[] = []
+        const nestedArgs: string[] = []
+        for (let index = 0; index < nestedSchema.entries.length; index++) {
+          const entry = nestedSchema.entries[index]
+          if (entry === undefined) continue
+
+          const subField = entry.field
+          if (subField.rules.length > 0) return null
+
+          const fieldVar = `nv_${String(helperId)}_${String(index)}`
+          const subTag = `n${String(helperId)}_${String(index)}`
+          const openBytes = XmlProtocol.textEncoder.encode(`<${entry.name}>`)
+          const closeBytes = XmlProtocol.textEncoder.encode(`</${entry.name}>`)
+          if (subField instanceof OptionalField) {
+            const innerStep = XmlProtocol.emitReadValue(
+              subField.inner,
+              fieldVar,
+              `${subTag}_o`,
+              context,
+            )
+            if (innerStep === null) return null
+
+            nestedSteps.push(
+              `let ${fieldVar} = null`,
+              `if (${XmlProtocol.emitByteCondition(openBytes)}) {`,
+              `at += ${String(openBytes.length)}`,
+              innerStep,
+              XmlProtocol.emitByteMatch(closeBytes),
+              '}',
+            )
+          } else {
+            const valueStep = XmlProtocol.emitReadValue(
+              subField,
+              fieldVar,
+              subTag,
+              context,
+            )
+            if (valueStep === null) return null
+
+            nestedSteps.push(
+              XmlProtocol.emitByteMatch(openBytes),
+              `let ${fieldVar}`,
+              valueStep,
+              XmlProtocol.emitByteMatch(closeBytes),
+            )
+          }
+
+          nestedFields.push(`${Compiled.key(entry.name)}: ${fieldVar}`)
+          nestedArgs.push(fieldVar)
+        }
+
+        const build =
+          nestedMaker === null
+            ? `${typeParam}.from({ ${nestedFields.join(', ')} })`
+            : `new ${makerParam}(${nestedArgs.join(', ')})`
+        nestedSteps.push('depth -= 1', `return ${build}`)
+        context.helpers.push(
+          [`function ${helper}() {`, ...nestedSteps, '}'].join('\n'),
+        )
+      }
+
+      return `${value} = ${helper}()\nif (${value} === null) return null`
+    }
+
+    return null
+  }
+
+  /**
+   * Compiles a direct XML byte sizer and writer for supported schemas, or null
    * @param name root element name
    * @param delimiter trailing frame byte
    * @param type the packet class
@@ -676,29 +1196,27 @@ export class XmlProtocol extends TextProtocol {
     if (schema.rules.length > 0) return null
 
     const entries = schema.entries
-    const parameters: string[] = ['Failure', 'plain', 'utf8Write']
-    const values: unknown[] = [
-      EncoderError,
-      XmlShape.plain,
-      TextProtocol.utf8Write,
-    ]
-    const boundSteps: string[] = []
-    const writeSteps: string[] = ['let at = offset']
-    let fixed = 0
-    let literal = `<${name}>`
-    let chunkIndex = 0
-
-    const flushLiteral = (text: string): void => {
-      const encoded = XmlProtocol.textEncoder.encode(text)
-      fixed += encoded.length
-      const chunkName = `c${String(chunkIndex++)}`
-      if (encoded.length > 24) {
-        parameters.push(chunkName)
-        values.push(encoded)
-      }
-
-      writeSteps.push(...XmlProtocol.emitStaticBytes(encoded, chunkName))
+    const context: XmlWriteContext = {
+      boundParameters: [],
+      boundValues: [],
+      boundHelpers: [],
+      writeParameters: ['Failure', 'plain', 'utf8Write'],
+      writeValues: [EncoderError, XmlShape.plain, TextProtocol.utf8Write],
+      writeHelpers: [],
+      helperNames: new Map<
+        unknown,
+        { readonly bound: string; readonly write: string }
+      >(),
+      nextHelper: 0,
+      nextChunk: 0,
     }
+    const boundSteps: string[] = []
+    const writeSteps: string[] = []
+    let fixed = 0
+
+    const rootOpen = XmlProtocol.textEncoder.encode(`<${name}>`)
+    fixed += rootOpen.length
+    writeSteps.push(...XmlProtocol.emitStaticLiteral(rootOpen, context))
 
     for (let index = 0; index < entries.length; index++) {
       const entry = entries[index]
@@ -709,98 +1227,450 @@ export class XmlProtocol extends TextProtocol {
 
       const key = Compiled.key(entry.name)
       const valueName = `v${String(index)}`
-      const fieldName = `f${String(index)}`
       const tagName = String(index)
-      parameters.push(fieldName)
-      values.push(field)
-      writeSteps.push(`const ${valueName} = packet[${key}]`)
+      const openBytes = XmlProtocol.textEncoder.encode(`<${entry.name}>`)
+      const closeBytes = XmlProtocol.textEncoder.encode(`</${entry.name}>`)
+      if (field instanceof OptionalField) {
+        const inner = XmlProtocol.emitWriteValue(
+          field.inner,
+          valueName,
+          `${tagName}_o`,
+          'size',
+          '-1',
+          context,
+        )
+        if (inner === null) return null
 
-      if (
-        field instanceof NumberField &&
-        field.whole &&
-        field.min >= 0 &&
-        field.kind !== 'varint' &&
-        field.kind !== 'varuint'
-      ) {
-        const min = String(field.min)
-        const max = String(field.max)
-        const check =
-          field.kind === 'uint32'
-            ? `typeof ${valueName} !== 'number' || (${valueName} >>> 0) !== ${valueName} || ${valueName} < ${min} || ${valueName} > ${max}`
-            : `typeof ${valueName} !== 'number' || (${valueName} | 0) !== ${valueName} || ${valueName} < ${min} || ${valueName} > ${max}`
-        writeSteps.push(
-          `if (${check}) throw new Failure(${fieldName}.refusal(${valueName}) ?? 'Number is invalid')`,
+        boundSteps.push(
+          `const ${valueName} = packet[${key}]`,
+          `if (${valueName} !== null) {`,
+          `size += ${String(openBytes.length + closeBytes.length + inner.fixed)}`,
+          ...inner.bound,
+          '}',
         )
-        literal += `<${entry.name}>`
-        flushLiteral(literal)
-        literal = `</${entry.name}>`
-        fixed += String(field.max).length
-        writeSteps.push(...XmlProtocol.emitWriteUint(valueName, tagName))
-      } else if (field instanceof BooleanField) {
         writeSteps.push(
-          `if (typeof ${valueName} !== 'boolean') throw new Failure(${fieldName}.refusal(${valueName}) ?? 'Boolean is invalid')`,
+          `const ${valueName} = packet[${key}]`,
+          `if (${valueName} !== null) {`,
+          ...XmlProtocol.emitStaticLiteral(openBytes, context),
+          ...inner.write,
+          ...XmlProtocol.emitStaticLiteral(closeBytes, context),
+          '}',
         )
-        literal += `<${entry.name}>`
-        flushLiteral(literal)
-        literal = `</${entry.name}>`
-        fixed += 5
-        writeSteps.push(
-          `if (${valueName}) { target[at] = 116; target[at + 1] = 114; target[at + 2] = 117; target[at + 3] = 101; at += 4 }`,
-          `else { target[at] = 102; target[at + 1] = 97; target[at + 2] = 108; target[at + 3] = 115; target[at + 4] = 101; at += 5 }`,
+      } else {
+        const step = XmlProtocol.emitWriteValue(
+          field,
+          valueName,
+          tagName,
+          'size',
+          '-1',
+          context,
         )
-      } else if (field instanceof TextField && field.pattern === null) {
-        const checks = [`typeof ${valueName} !== 'string'`]
-        if (field.min > 0)
-          checks.push(`${valueName}.length < ${String(field.min)}`)
-        if (field.max !== null) {
-          checks.push(`${valueName}.length > ${String(field.max)}`)
+        if (step === null) return null
+
+        fixed += openBytes.length + closeBytes.length + step.fixed
+        if (step.bound.length > 0) {
+          boundSteps.push(`const ${valueName} = packet[${key}]`, ...step.bound)
         }
 
         writeSteps.push(
-          `if (${checks.join(' || ')}) throw new Failure(${fieldName}.refusal(${valueName}) ?? 'Text is invalid')`,
-          `if (!plain.test(${valueName})) return -1`,
-        )
-        boundSteps.push(
           `const ${valueName} = packet[${key}]`,
-          `if (typeof ${valueName} !== 'string') return -1`,
-          `size += 3 * ${valueName}.length`,
+          ...XmlProtocol.emitStaticLiteral(openBytes, context),
+          ...step.write,
+          ...XmlProtocol.emitStaticLiteral(closeBytes, context),
         )
-        literal += `<${entry.name}>`
-        flushLiteral(literal)
-        literal = `</${entry.name}>`
-        writeSteps.push(
-          `if (${valueName}.length > 0) at += utf8Write.call(target, ${valueName}, at, 3 * ${valueName}.length)`,
-        )
-      } else {
-        return null
       }
     }
 
-    flushLiteral(`${literal}</${name}>${delimiter === 0x0a ? '\n' : '\0'}`)
+    const rootClose = XmlProtocol.textEncoder.encode(
+      `</${name}>${delimiter === 0x0a ? '\n' : '\0'}`,
+    )
+    fixed += rootClose.length
+    writeSteps.push(...XmlProtocol.emitStaticLiteral(rootClose, context))
     writeSteps.push('return at - offset')
 
+    const boundPreamble =
+      context.boundHelpers.length > 0
+        ? [
+            `let size = ${String(fixed)}`,
+            'let depth = 0',
+            ...context.boundHelpers,
+          ]
+        : [`let size = ${String(fixed)}`]
+    const writePreamble =
+      context.writeHelpers.length > 0
+        ? ['let at = offset', 'let depth = 0', ...context.writeHelpers]
+        : ['let at = offset']
+
     const bound = Compiled.build<ByteBound>(
-      [],
-      [],
+      context.boundParameters,
+      context.boundValues,
       [
         'return function bound(packet) {',
-        `let size = ${String(fixed)}`,
+        ...boundPreamble,
         ...boundSteps,
         'return size',
         '}',
       ].join('\n'),
     )
     const write = Compiled.build<ByteWriter>(
-      parameters,
-      values,
+      context.writeParameters,
+      context.writeValues,
       [
         'return function writeBytes(packet, target, offset) {',
+        ...writePreamble,
         ...writeSteps,
         '}',
       ].join('\n'),
     )
 
     return { bound, write }
+  }
+
+  /**
+   * Statements bounding and writing one XML field value, or null
+   * @param field what it holds
+   * @param value local variable holding the value
+   * @param tag suffix for helper variables
+   * @param sizeVar accumulator variable name for bound steps
+   * @param failReturn expression returned on escape fallback
+   * @param context compilation state
+   */
+  private static emitWriteValue(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    sizeVar: string,
+    failReturn: string,
+    context: XmlWriteContext,
+  ): {
+    readonly fixed: number
+    readonly bound: string[]
+    readonly write: string[]
+  } | null {
+    if (field.rules.length > 0) return null
+
+    const fieldName = `f_${tag}`
+    const bindWriteField = (): void => {
+      context.writeParameters.push(fieldName)
+      context.writeValues.push(field)
+    }
+
+    if (field instanceof NumberField) {
+      bindWriteField()
+      const min = String(field.min)
+      const max = String(field.max)
+      if (!field.whole) {
+        return {
+          fixed: 24,
+          bound: [],
+          write: [
+            `if (typeof ${value} !== 'number' || !Number.isFinite(${value}) || ${value} < ${min} || ${value} > ${max}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Number is invalid')`,
+            `const fs_${tag} = String(${value})`,
+            `for (let fi_${tag} = 0; fi_${tag} < fs_${tag}.length; fi_${tag}++) target[at++] = fs_${tag}.charCodeAt(fi_${tag})`,
+          ],
+        }
+      }
+
+      const check =
+        field.kind === 'uint32'
+          ? `typeof ${value} !== 'number' || (${value} >>> 0) !== ${value} || ${value} < ${min} || ${value} > ${max}`
+          : field.kind === 'varint' || field.kind === 'varuint'
+            ? `typeof ${value} !== 'number' || !Number.isInteger(${value}) || ${value} < ${min} || ${value} > ${max}`
+            : `typeof ${value} !== 'number' || (${value} | 0) !== ${value} || ${value} < ${min} || ${value} > ${max}`
+      const maxLen = Math.max(
+        String(field.min).length,
+        String(field.max).length,
+      )
+      const digits =
+        field.min < 0
+          ? [
+              `let nu_${tag} = ${value}`,
+              `if (nu_${tag} < 0) { target[at++] = 0x2d; nu_${tag} = -nu_${tag} }`,
+              ...XmlProtocol.emitWriteUint(`nu_${tag}`, tag),
+            ]
+          : XmlProtocol.emitWriteUint(value, tag)
+      return {
+        fixed: maxLen,
+        bound: [],
+        write: [
+          `if (${check}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Number is invalid')`,
+          ...digits,
+        ],
+      }
+    }
+
+    if (field instanceof QuantizedField) {
+      bindWriteField()
+      return {
+        fixed: 24,
+        bound: [],
+        write: [
+          `if (typeof ${value} !== 'number' || !Number.isFinite(${value})) throw new Failure(${fieldName}.refusal(${value}) ?? 'Number is invalid')`,
+          `const fs_${tag} = String(${fieldName}.quantize(${value}))`,
+          `for (let fi_${tag} = 0; fi_${tag} < fs_${tag}.length; fi_${tag}++) target[at++] = fs_${tag}.charCodeAt(fi_${tag})`,
+        ],
+      }
+    }
+
+    if (field instanceof BooleanField) {
+      bindWriteField()
+      return {
+        fixed: 5,
+        bound: [],
+        write: [
+          `if (typeof ${value} !== 'boolean') throw new Failure(${fieldName}.refusal(${value}) ?? 'Boolean is invalid')`,
+          `if (${value}) { target[at] = 116; target[at + 1] = 114; target[at + 2] = 117; target[at + 3] = 101; at += 4 }`,
+          `else { target[at] = 102; target[at + 1] = 97; target[at + 2] = 108; target[at + 3] = 115; target[at + 4] = 101; at += 5 }`,
+        ],
+      }
+    }
+
+    if (field instanceof TextField && field.pattern === null) {
+      bindWriteField()
+      const checks = [`typeof ${value} !== 'string'`]
+      if (field.min > 0) checks.push(`${value}.length < ${String(field.min)}`)
+      if (field.max !== null) {
+        checks.push(`${value}.length > ${String(field.max)}`)
+      }
+
+      return {
+        fixed: 0,
+        bound: [
+          `if (typeof ${value} !== 'string') return -1`,
+          `${sizeVar} += 3 * ${value}.length`,
+        ],
+        write: [
+          `if (${checks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Text is invalid')`,
+          `const sl_${tag} = ${value}.length`,
+          `if (sl_${tag} > 0) {`,
+          `if (sl_${tag} <= 48) {`,
+          `const as_${tag} = at`,
+          `let ac_${tag} = true`,
+          `for (let i_${tag} = 0; i_${tag} < sl_${tag}; i_${tag}++) {`,
+          `const c_${tag} = ${value}.charCodeAt(i_${tag})`,
+          `if (c_${tag} === 0x26 || c_${tag} === 0x3c || c_${tag} === 0x3e) return ${failReturn}`,
+          `if (c_${tag} < 0x20 || c_${tag} >= 0x80) { ac_${tag} = false; at = as_${tag}; break }`,
+          `target[at++] = c_${tag}`,
+          '}',
+          `if (!ac_${tag}) {`,
+          `if (!plain.test(${value})) return ${failReturn}`,
+          `at += utf8Write.call(target, ${value}, at, 3 * sl_${tag})`,
+          '}',
+          '} else {',
+          `if (!plain.test(${value})) return ${failReturn}`,
+          `at += utf8Write.call(target, ${value}, at, 3 * sl_${tag})`,
+          '}',
+          '}',
+        ],
+      }
+    }
+
+    if (ChoiceField.is(field)) {
+      let maxLength = 0
+      for (const choice of field.names) {
+        if (!XmlShape.plain.test(choice)) return null
+        const length = Buffer.byteLength(choice)
+        if (length > maxLength) maxLength = length
+      }
+
+      bindWriteField()
+      return {
+        fixed: maxLength,
+        bound: [],
+        write: [
+          `if (typeof ${value} !== 'string' || ${fieldName}.indexOf(${value}) < 0) throw new Failure('Choice is unknown')`,
+          `at += utf8Write.call(target, ${value}, at, 3 * ${value}.length)`,
+        ],
+      }
+    }
+
+    if (field instanceof ListField) {
+      if (field.item instanceof OptionalField) return null
+
+      const itemVar = `li_${tag}`
+      const inner = XmlProtocol.emitWriteValue(
+        field.item,
+        itemVar,
+        `${tag}_l`,
+        sizeVar,
+        failReturn,
+        context,
+      )
+      if (inner === null) return null
+
+      bindWriteField()
+      const listChecks = [`!Array.isArray(${value})`]
+      if (field.min > 0) {
+        listChecks.push(`${value}.length < ${String(field.min)}`)
+      }
+
+      if (field.max !== null) {
+        listChecks.push(`${value}.length > ${String(field.max)}`)
+      }
+
+      const itemOpen = XmlProtocol.textEncoder.encode('<item>')
+      const itemClose = XmlProtocol.textEncoder.encode('</item>')
+      const itemOverhead = itemOpen.length + itemClose.length + inner.fixed
+      const boundLoop =
+        inner.bound.length === 0
+          ? [`${sizeVar} += ${value}.length * ${String(itemOverhead)}`]
+          : [
+              `${sizeVar} += ${value}.length * ${String(itemOverhead)}`,
+              `for (let bi_${tag} = 0; bi_${tag} < ${value}.length; bi_${tag}++) {`,
+              `const ${itemVar} = ${value}[bi_${tag}]`,
+              ...inner.bound,
+              '}',
+            ]
+      return {
+        fixed: 0,
+        bound: [`if (!Array.isArray(${value})) return -1`, ...boundLoop],
+        write: [
+          `if (${listChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'List is invalid')`,
+          `for (let idx_${tag} = 0; idx_${tag} < ${value}.length; idx_${tag}++) {`,
+          `const ${itemVar} = ${value}[idx_${tag}]`,
+          ...XmlProtocol.emitStaticLiteral(itemOpen, context),
+          ...inner.write,
+          ...XmlProtocol.emitStaticLiteral(itemClose, context),
+          '}',
+        ],
+      }
+    }
+
+    if (field instanceof NestedField) {
+      let helper = context.helperNames.get(field.type)
+      if (helper === undefined) {
+        const nestedSchema = field.type.schema
+        if (nestedSchema.rules.length > 0) return null
+
+        const helperId = context.nextHelper++
+        const boundName = `bn_${String(helperId)}`
+        const writeName = `wn_${String(helperId)}`
+        helper = { bound: boundName, write: writeName }
+        context.helperNames.set(field.type, helper)
+
+        const nestedBoundSteps: string[] = [
+          "if (typeof packet !== 'object' || packet === null) return -1",
+          `if (depth >= ${String(XmlProtocol.deepest)}) return -1`,
+          'depth += 1',
+        ]
+        const nestedWriteSteps: string[] = [
+          "if (typeof packet !== 'object' || packet === null) throw new Failure('Packet is invalid')",
+          `if (depth >= ${String(XmlProtocol.deepest)}) throw new Failure('Value is too deep')`,
+          'depth += 1',
+        ]
+        let nestedFixed = 0
+
+        for (let index = 0; index < nestedSchema.entries.length; index++) {
+          const entry = nestedSchema.entries[index]
+          if (entry === undefined) continue
+
+          const subField = entry.field
+          if (subField.rules.length > 0) return null
+
+          const subKey = Compiled.key(entry.name)
+          const subVar = `nv_${String(helperId)}_${String(index)}`
+          const subTag = `n${String(helperId)}_${String(index)}`
+          const openBytes = XmlProtocol.textEncoder.encode(`<${entry.name}>`)
+          const closeBytes = XmlProtocol.textEncoder.encode(`</${entry.name}>`)
+          if (subField instanceof OptionalField) {
+            const inner = XmlProtocol.emitWriteValue(
+              subField.inner,
+              subVar,
+              `${subTag}_o`,
+              'local',
+              'false',
+              context,
+            )
+            if (inner === null) return null
+
+            nestedBoundSteps.push(
+              `const ${subVar} = packet[${subKey}]`,
+              `if (${subVar} !== null) {`,
+              `local += ${String(openBytes.length + closeBytes.length + inner.fixed)}`,
+              ...inner.bound,
+              '}',
+            )
+            nestedWriteSteps.push(
+              `const ${subVar} = packet[${subKey}]`,
+              `if (${subVar} !== null) {`,
+              ...XmlProtocol.emitStaticLiteral(openBytes, context),
+              ...inner.write,
+              ...XmlProtocol.emitStaticLiteral(closeBytes, context),
+              '}',
+            )
+          } else {
+            const step = XmlProtocol.emitWriteValue(
+              subField,
+              subVar,
+              subTag,
+              'local',
+              'false',
+              context,
+            )
+            if (step === null) return null
+
+            nestedFixed += openBytes.length + closeBytes.length + step.fixed
+            if (step.bound.length > 0) {
+              nestedBoundSteps.push(
+                `const ${subVar} = packet[${subKey}]`,
+                ...step.bound,
+              )
+            }
+
+            nestedWriteSteps.push(
+              `const ${subVar} = packet[${subKey}]`,
+              ...XmlProtocol.emitStaticLiteral(openBytes, context),
+              ...step.write,
+              ...XmlProtocol.emitStaticLiteral(closeBytes, context),
+            )
+          }
+        }
+
+        nestedBoundSteps.splice(3, 0, `let local = ${String(nestedFixed)}`)
+        nestedBoundSteps.push('depth -= 1', 'return local')
+        nestedWriteSteps.push('depth -= 1', 'return true')
+        context.boundHelpers.push(
+          [`function ${boundName}(packet) {`, ...nestedBoundSteps, '}'].join(
+            '\n',
+          ),
+        )
+        context.writeHelpers.push(
+          [`function ${writeName}(packet) {`, ...nestedWriteSteps, '}'].join(
+            '\n',
+          ),
+        )
+      }
+
+      return {
+        fixed: 0,
+        bound: [
+          `const nb_${tag} = ${helper.bound}(${value})`,
+          `if (nb_${tag} < 0) return -1`,
+          `${sizeVar} += nb_${tag}`,
+        ],
+        write: [`if (!${helper.write}(${value})) return ${failReturn}`],
+      }
+    }
+
+    return null
+  }
+
+  /**
+   * Statements writing a constant byte slice into target at at, binding large chunks
+   * @param chunk constant bytes
+   * @param context compilation state
+   */
+  private static emitStaticLiteral(
+    chunk: Uint8Array,
+    context: XmlWriteContext,
+  ): string[] {
+    const chunkName = `c${String(context.nextChunk++)}`
+    if (chunk.length > 24) {
+      context.writeParameters.push(chunkName)
+      context.writeValues.push(chunk)
+    }
+
+    return XmlProtocol.emitStaticBytes(chunk, chunkName)
   }
 
   /**
@@ -833,8 +1703,24 @@ export class XmlProtocol extends TextProtocol {
       `if (${value} < 10) { target[at++] = 48 + ${value} }`,
       `else if (${value} < 100) { const q${tag} = (${value} / 10) | 0; target[at++] = 48 + q${tag}; target[at++] = 48 + (${value} - q${tag} * 10) }`,
       `else if (${value} < 1000) { const q${tag} = (${value} / 100) | 0; const r${tag} = ${value} - q${tag} * 100; const t${tag} = (r${tag} / 10) | 0; target[at++] = 48 + q${tag}; target[at++] = 48 + t${tag}; target[at++] = 48 + (r${tag} - t${tag} * 10) }`,
-      `else { const s${tag} = String(${value}); for (let i${tag} = 0; i${tag} < s${tag}.length; i${tag}++) target[at++] = s${tag}.charCodeAt(i${tag}) }`,
+      `else { let n${tag} = ${value}; const s${tag} = at; while (n${tag} >= 10) { const q${tag} = Math.floor(n${tag} / 10); target[at++] = 48 + (n${tag} - q${tag} * 10); n${tag} = q${tag} } target[at++] = 48 + n${tag}; let lo${tag} = s${tag}; let hi${tag} = at - 1; while (lo${tag} < hi${tag}) { const tmp${tag} = target[lo${tag}]; target[lo${tag}++] = target[hi${tag}]; target[hi${tag}--] = tmp${tag} } }`,
     ]
+  }
+
+  /**
+   * Boolean expression checking the next bytes match a constant tag
+   * @param expected bytes to match
+   */
+  private static emitByteCondition(expected: Uint8Array): string {
+    const length = expected.length
+    const checks: string[] = [`at + ${String(length)} <= end`]
+    for (let index = 0; index < length; index++) {
+      checks.push(
+        `bytes[at + ${String(index)}] === ${String(expected[index] ?? 0)}`,
+      )
+    }
+
+    return checks.join(' && ')
   }
 
   /**
@@ -854,12 +1740,65 @@ export class XmlProtocol extends TextProtocol {
   }
 
   /**
-   * Statements reading an ASCII non-negative integer off XML bytes
+   * Statements reading an ASCII integer off XML bytes into an existing variable
    * @param field the number field
    * @param value local variable to receive it
    * @param tag suffix for helper variables
    */
-  private static emitReadUint(
+  private static emitReadInteger(
+    field: NumberField,
+    value: string,
+    tag: string,
+  ): string {
+    const min = String(field.min)
+    const max = String(field.max)
+    const maxDigits = Math.min(
+      15,
+      Math.max(String(field.max).length, String(Math.abs(field.min)).length),
+    )
+    const lines: string[] = ['if (at >= end) return null']
+    if (field.min < 0) {
+      lines.push(
+        `let s${tag} = false`,
+        `if (bytes[at] === 0x2d) { s${tag} = true; at += 1; if (at >= end) return null }`,
+      )
+    }
+
+    lines.push(
+      `const d${tag} = bytes[at] - 48`,
+      `if (d${tag} < 0 || d${tag} > 9) return null`,
+      `${value} = d${tag}`,
+      'at += 1',
+      `if (d${tag} === 0) {`,
+      field.min < 0
+        ? `if (s${tag} || at >= end || bytes[at] !== 0x3c) return null`
+        : 'if (at >= end || bytes[at] !== 0x3c) return null',
+      '} else {',
+      `let c${tag} = 1`,
+      'while (at < end) {',
+      `const n${tag} = bytes[at]`,
+      `if (n${tag} === 0x3c) break`,
+      `const g${tag} = n${tag} - 48`,
+      `if (g${tag} < 0 || g${tag} > 9) return null`,
+      `if (++c${tag} > ${String(maxDigits)}) return null`,
+      `${value} = ${value} * 10 + g${tag}`,
+      'at += 1',
+      '}',
+      '}',
+    )
+    if (field.min < 0) lines.push(`if (s${tag}) ${value} = -${value}`)
+
+    lines.push(`if (${value} < ${min} || ${value} > ${max}) return null`)
+    return lines.join('\n')
+  }
+
+  /**
+   * Statements reading a floating-point number off XML bytes into an existing variable
+   * @param field the number field
+   * @param value local variable to receive it
+   * @param tag suffix for helper variables
+   */
+  private static emitReadFloat(
     field: NumberField,
     value: string,
     tag: string,
@@ -868,30 +1807,66 @@ export class XmlProtocol extends TextProtocol {
     const max = String(field.max)
     return [
       'if (at >= end) return null',
-      `const d${tag} = bytes[at] - 48`,
-      `if (d${tag} < 0 || d${tag} > 9) return null`,
-      `let ${value} = d${tag}`,
+      `const fs_${tag} = at`,
+      'if (bytes[at] === 0x2d) { at += 1; if (at >= end) return null }',
+      'if (bytes[at] === 48) {',
       'at += 1',
-      `if (d${tag} === 0) {`,
-      `if (at >= end || bytes[at] !== 0x3c) return null`,
-      '} else {',
-      `let c${tag} = 1`,
-      'while (at < end) {',
-      `const n${tag} = bytes[at]`,
-      `if (n${tag} === 0x3c) break`,
-      `const g${tag} = n${tag} - 48`,
-      `if (g${tag} < 0 || g${tag} > 9) return null`,
-      `if (++c${tag} > 10) return null`,
-      `${value} = ${value} * 10 + g${tag}`,
+      '} else if (bytes[at] >= 49 && bytes[at] <= 57) {',
       'at += 1',
+      'while (at < end && bytes[at] >= 48 && bytes[at] <= 57) at += 1',
+      '} else return null',
+      'if (at < end && bytes[at] === 0x2e) {',
+      'at += 1',
+      'if (at >= end || bytes[at] < 48 || bytes[at] > 57) return null',
+      'while (at < end && bytes[at] >= 48 && bytes[at] <= 57) at += 1',
       '}',
+      'if (at < end && (bytes[at] === 0x65 || bytes[at] === 0x45)) {',
+      'at += 1',
+      'if (at < end && (bytes[at] === 0x2b || bytes[at] === 0x2d)) at += 1',
+      'if (at >= end || bytes[at] < 48 || bytes[at] > 57) return null',
+      'while (at < end && bytes[at] >= 48 && bytes[at] <= 57) at += 1',
       '}',
-      `if (${value} < ${min} || ${value} > ${max}) return null`,
+      `if (at - fs_${tag} > 32 || at >= end || bytes[at] !== 0x3c) return null`,
+      `${value} = Number(latin1Slice.call(bytes, fs_${tag}, at))`,
+      `if (!Number.isFinite(${value}) || ${value} < ${min} || ${value} > ${max}) return null`,
     ].join('\n')
   }
 
   /**
-   * Statements reading unescaped XML element text off bytes
+   * Statements reading any finite floating-point number off XML bytes
+   * @param value local variable to receive it
+   * @param tag suffix for helper variables
+   */
+  private static emitReadAnyFloat(value: string, tag: string): string {
+    return [
+      'if (at >= end) return null',
+      `const fs_${tag} = at`,
+      'if (bytes[at] === 0x2d) { at += 1; if (at >= end) return null }',
+      'if (bytes[at] === 48) {',
+      'at += 1',
+      '} else if (bytes[at] >= 49 && bytes[at] <= 57) {',
+      'at += 1',
+      'while (at < end && bytes[at] >= 48 && bytes[at] <= 57) at += 1',
+      '} else return null',
+      'if (at < end && bytes[at] === 0x2e) {',
+      'at += 1',
+      'if (at >= end || bytes[at] < 48 || bytes[at] > 57) return null',
+      'while (at < end && bytes[at] >= 48 && bytes[at] <= 57) at += 1',
+      '}',
+      'if (at < end && (bytes[at] === 0x65 || bytes[at] === 0x45)) {',
+      'at += 1',
+      'if (at < end && (bytes[at] === 0x2b || bytes[at] === 0x2d)) at += 1',
+      'if (at >= end || bytes[at] < 48 || bytes[at] > 57) return null',
+      'while (at < end && bytes[at] >= 48 && bytes[at] <= 57) at += 1',
+      '}',
+      `if (at - fs_${tag} > 32 || at >= end || bytes[at] !== 0x3c) return null`,
+      `${value} = Number(latin1Slice.call(bytes, fs_${tag}, at))`,
+      `if (!Number.isFinite(${value})) return null`,
+    ].join('\n')
+  }
+
+  /**
+   * Statements reading unescaped XML element text off bytes into an existing variable
    * @param field the text field
    * @param value local variable to receive it
    * @param tag suffix for helper variables
@@ -909,14 +1884,16 @@ export class XmlProtocol extends TextProtocol {
 
     return [
       `const s${tag} = at`,
+      `let h${tag} = 0`,
       'while (at < end) {',
       `const b${tag} = bytes[at]`,
       `if (b${tag} === 0x3c) break`,
       `if (b${tag} === 0x26 || b${tag} === 0x3e || b${tag} < 0x20 || b${tag} === 0xef) return null`,
+      `h${tag} |= b${tag}`,
       'at += 1',
       '}',
       'if (at >= end) return null',
-      `const ${value} = utf8Slice.call(bytes, s${tag}, at)`,
+      `${value} = (h${tag} & 0x80) === 0 ? latin1Slice.call(bytes, s${tag}, at) : utf8Slice.call(bytes, s${tag}, at)`,
       ...(checks.length === 0
         ? []
         : [`if (${checks.join(' || ')}) return null`]),
@@ -1021,7 +1998,9 @@ export class XmlProtocol extends TextProtocol {
         ...emptyBranch,
         '}',
         ...steps,
-        `if (Object.keys(root).length !== ${String(entries.length)}) Xml.rejectExtra(root)`,
+        'let total = 0',
+        'for (const ignored in root) total += 1',
+        `if (total !== ${String(entries.length)}) Xml.rejectExtra(root)`,
         `const packet = type.from({ ${fields.join(', ')} })`,
         ...(schema.rules.length > 0
           ? [
@@ -1052,6 +2031,13 @@ export class XmlProtocol extends TextProtocol {
       return {
         check: `if (${test}) throw new Failure(${owner}.refusal(${value}) ?? 'Number is invalid')`,
         emit: value,
+      }
+    }
+
+    if (field instanceof QuantizedField) {
+      return {
+        check: `if (typeof ${value} !== 'number' || !Number.isFinite(${value})) throw new Failure(${owner}.refusal(${value}) ?? 'Number is invalid')`,
+        emit: `${owner}.quantize(${value})`,
       }
     }
 
@@ -1144,6 +2130,15 @@ export class XmlProtocol extends TextProtocol {
         `if (!decimal.test(${raw})) throw new Failure(${owner}.refusal(${raw}) ?? 'Number is invalid')`,
         `const ${value} = Number(${raw})`,
         `if (${XmlProtocol.numberCheck(field, value)}) throw new Failure(${owner}.refusal(${value}) ?? 'Number is invalid')`,
+      ].join('\n')
+    }
+
+    if (field instanceof QuantizedField) {
+      return [
+        `if (!decimal.test(${raw})) throw new Failure(${owner}.refusal(${raw}) ?? 'Number is invalid')`,
+        `const qn_${value} = Number(${raw})`,
+        `if (!Number.isFinite(qn_${value})) throw new Failure(${owner}.refusal(qn_${value}) ?? 'Number is not finite')`,
+        `const ${value} = ${owner}.quantize(qn_${value})`,
       ].join('\n')
     }
 

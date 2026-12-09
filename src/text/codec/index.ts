@@ -1,4 +1,9 @@
-import type { ByteBuf, DecoderOptions, HandlerContext } from '@netifyjs/netify'
+import {
+  DecoderError,
+  type ByteBuf,
+  type DecoderOptions,
+  type HandlerContext,
+} from '@netifyjs/netify'
 
 import { PacketCodec } from '../../codec/index.ts'
 import type { TextProtocol } from '../protocol/index.ts'
@@ -40,6 +45,21 @@ export class TextCodec extends PacketCodec<object> {
     input: ByteBuf,
     out: object[],
   ): void {
+    if (!this.protocol.handlesInvalid) {
+      for (;;) {
+        const start = input.readerIndex
+        const end = this.text.find(input, start + this.searched)
+        if (end < 0) {
+          this.searched = input.readableBytes
+          return
+        }
+
+        this.searched = 0
+        const packet = this.text.take(input, end)
+        if (packet !== null) this.push(out, packet, start)
+      }
+    }
+
     for (;;) {
       const start = input.readerIndex
       const end = this.text.find(input, start + this.searched)
@@ -49,8 +69,20 @@ export class TextCodec extends PacketCodec<object> {
       }
 
       this.searched = 0
-      const packet = this.text.take(input, end)
-      if (packet !== null) this.push(out, packet, start)
+      try {
+        const packet = this.text.take(input, end)
+        if (packet !== null) this.push(out, packet, start)
+      } catch (error) {
+        if (!(error instanceof DecoderError) || input.readerIndex === start) {
+          throw error
+        }
+
+        const raw = input.array.slice(
+          input.arrayOffset + start,
+          input.arrayOffset + end,
+        )
+        this.handleStreamInvalid(error, raw, start, out, false)
+      }
     }
   }
 

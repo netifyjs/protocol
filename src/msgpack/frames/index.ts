@@ -52,7 +52,31 @@ export class MessagePackFrameCodec extends PacketCodec<object> {
   public override channelRead(context: HandlerContext, message: unknown): void {
     if (message instanceof BinaryWebSocketFrame && !this.joining) {
       if (message.finalFragment) {
-        context.fireChannelRead(this.unpack(message.content))
+        const content = message.content
+        const size = content.readableBytes
+        if (size > this.packets.maxFrameLength) {
+          this.fail(context, new DecoderError('Frame is too large'))
+          return
+        }
+
+        const from = content.arrayOffset + content.readerIndex
+        content.skipBytes(size)
+        let decoded: object
+        try {
+          decoded = this.packets.read(content.array.subarray(from, from + size))
+        } catch (error) {
+          if (!this.protocol.handlesInvalid) {
+            this.fail(context, error)
+            return
+          }
+
+          const raw = content.array.slice(from, from + size)
+          const fatal = this.handleMessageInvalid(context, error, raw, false)
+          if (fatal !== null) this.fail(context, fatal)
+          return
+        }
+
+        context.fireChannelRead(decoded)
         return
       }
 
@@ -70,17 +94,35 @@ export class MessagePackFrameCodec extends PacketCodec<object> {
     }
 
     if (message instanceof BinaryWebSocketFrame) {
-      throw new DecoderError('Message is out of order')
+      this.fail(context, new DecoderError('Message is out of order'))
+      return
     }
 
     if (
       message instanceof ContinuationWebSocketFrame ||
       message instanceof TextWebSocketFrame
     ) {
-      throw new DecoderError('Message is not binary')
+      this.fail(context, new DecoderError('Message is not binary'))
+      return
     }
 
     context.fireChannelRead(message)
+  }
+
+  /**
+   * Resets fragment state, reports the error and closes the connection
+   * @param context the connection
+   * @param error what went wrong
+   */
+  private fail(context: HandlerContext, error: unknown): void {
+    this.joining = false
+    this.whole = false
+    const failure =
+      error instanceof DecoderError
+        ? error
+        : new DecoderError('Decoding failed', { cause: error })
+    context.fireExceptionCaught(failure)
+    void context.close()
   }
 
   /**
@@ -133,7 +175,21 @@ export class MessagePackFrameCodec extends PacketCodec<object> {
 
     this.whole = false
     const start = input.readerIndex
-    this.push(out, this.unpack(input), start)
+    const size = input.readableBytes
+    if (!this.protocol.handlesInvalid) {
+      this.push(out, this.unpack(input), start)
+      return
+    }
+
+    const from = input.arrayOffset + start
+    try {
+      this.push(out, this.unpack(input), start)
+    } catch (error) {
+      if (!(error instanceof DecoderError)) throw error
+
+      const raw = input.array.slice(from, from + size)
+      this.handleStreamInvalid(error, raw, start, out, false)
+    }
   }
 
   /**

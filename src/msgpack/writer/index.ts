@@ -38,6 +38,11 @@ export class MessagePackWriter {
   private static readonly deepest: number = 256
 
   /**
+   * Most bytes one encoded value may take
+   */
+  private readonly maxFrameLength: number
+
+  /**
    * Bytes written so far, and room for more
    */
   private bytes: Uint8Array
@@ -53,10 +58,12 @@ export class MessagePackWriter {
   private at: number
 
   /**
-   * Starts with a small buffer that grows as needed
+   * Starts with a small buffer that grows up to maxFrameLength
+   * @param maxFrameLength most bytes one value may take
    */
-  public constructor() {
-    this.bytes = new Uint8Array(2048)
+  public constructor(maxFrameLength: number = Number.POSITIVE_INFINITY) {
+    this.maxFrameLength = maxFrameLength
+    this.bytes = new Uint8Array(Math.min(maxFrameLength, 2048))
     this.view = new DataView(this.bytes.buffer)
     this.at = 0
   }
@@ -148,12 +155,10 @@ export class MessagePackWriter {
    * @param value any number
    */
   private number(value: number): void {
-    this.room(9)
-    const bytes = this.bytes
-    const at = this.at
-
     if (!Number.isInteger(value) || value < -0x80000000 || value > 0xffffffff) {
-      bytes[at] = 0xcb
+      this.room(9)
+      const at = this.at
+      this.bytes[at] = 0xcb
       this.view.setFloat64(at + 1, value)
       this.at = at + 9
       return
@@ -161,18 +166,24 @@ export class MessagePackWriter {
 
     if (value >= 0) {
       if (value < 0x80) {
-        bytes[at] = value
-        this.at = at + 1
+        this.room(1)
+        this.bytes[this.at++] = value
       } else if (value < 0x100) {
-        bytes[at] = 0xcc
-        bytes[at + 1] = value
+        this.room(2)
+        const at = this.at
+        this.bytes[at] = 0xcc
+        this.bytes[at + 1] = value
         this.at = at + 2
       } else if (value < 0x10000) {
-        bytes[at] = 0xcd
+        this.room(3)
+        const at = this.at
+        this.bytes[at] = 0xcd
         this.view.setUint16(at + 1, value)
         this.at = at + 3
       } else {
-        bytes[at] = 0xce
+        this.room(5)
+        const at = this.at
+        this.bytes[at] = 0xce
         this.view.setUint32(at + 1, value)
         this.at = at + 5
       }
@@ -181,18 +192,24 @@ export class MessagePackWriter {
     }
 
     if (value >= -0x20) {
-      bytes[at] = value & 0xff
-      this.at = at + 1
+      this.room(1)
+      this.bytes[this.at++] = value & 0xff
     } else if (value >= -0x80) {
-      bytes[at] = 0xd0
+      this.room(2)
+      const at = this.at
+      this.bytes[at] = 0xd0
       this.view.setInt8(at + 1, value)
       this.at = at + 2
     } else if (value >= -0x8000) {
-      bytes[at] = 0xd1
+      this.room(3)
+      const at = this.at
+      this.bytes[at] = 0xd1
       this.view.setInt16(at + 1, value)
       this.at = at + 3
     } else {
-      bytes[at] = 0xd2
+      this.room(5)
+      const at = this.at
+      this.bytes[at] = 0xd2
       this.view.setInt32(at + 1, value)
       this.at = at + 5
     }
@@ -225,26 +242,38 @@ export class MessagePackWriter {
    */
   private string(value: string): void {
     const length = value.length
-    const most = 3 * length
-    const reserved =
-      length < 0x20 ? 1 : length < 0x100 ? 2 : length < 0x10000 ? 3 : 5
-    this.room(5 + most)
+    if (length <= 48) {
+      const header = length < 0x20 ? 1 : 2
+      if (this.at + header + length <= this.maxFrameLength) {
+        this.room(header + length)
+        const bytes = this.bytes
+        const at = this.at
+        let ascii = true
+        for (let index = 0; index < length; index++) {
+          const code = value.charCodeAt(index)
+          if (code >= 0x80) {
+            ascii = false
+            break
+          }
 
-    const bytes = this.bytes
-    const at = this.at
-    const size = MessagePackWriter.utf8Write.call(
-      bytes,
-      value,
-      at + reserved,
-      most,
-    )
-    const header = size < 0x20 ? 1 : size < 0x100 ? 2 : size < 0x10000 ? 3 : 5
+          bytes[at + header + index] = code
+        }
 
-    if (header !== reserved) {
-      bytes.copyWithin(at + header, at + reserved, at + reserved + size)
+        if (ascii) {
+          this.header(length, header, 0xa0, 0xd9)
+          this.at = at + header + length
+          return
+        }
+      }
     }
 
+    const size = Buffer.byteLength(value)
+    const header = size < 0x20 ? 1 : size < 0x100 ? 2 : size < 0x10000 ? 3 : 5
+    this.room(header + size)
+
+    const at = this.at
     this.header(size, header, 0xa0, 0xd9)
+    MessagePackWriter.utf8Write.call(this.bytes, value, at + header, size)
     this.at = at + header + size
   }
 
@@ -282,10 +311,13 @@ export class MessagePackWriter {
     value: Readonly<Record<string, unknown>>,
     depth: number,
   ): void {
-    const keys = Object.keys(value)
+    let total = 0
+    for (const key in value) {
+      if (Object.hasOwn(value, key)) total += 1
+    }
 
-    this.count(keys.length, 0x80, 0xde)
-    for (const key of keys) {
+    this.count(total, 0x80, 0xde)
+    for (const key in value) {
       this.string(key)
       this.value(value[key], depth + 1)
     }
@@ -362,9 +394,15 @@ export class MessagePackWriter {
    */
   private room(size: number): void {
     const needed = this.at + size
+    if (needed > this.maxFrameLength) {
+      throw new EncoderError('Frame is too large')
+    }
+
     if (needed <= this.bytes.length) return
 
-    const grown = new Uint8Array(Math.max(needed, 2 * this.bytes.length))
+    const grown = new Uint8Array(
+      Math.min(this.maxFrameLength, Math.max(needed, 2 * this.bytes.length)),
+    )
     grown.set(this.bytes.subarray(0, this.at))
     this.bytes = grown
     this.view = new DataView(grown.buffer)

@@ -13,12 +13,18 @@ export type LimitWindow = 'second' | 'minute' | 'hour' | number
  */
 export type LimitStore = {
   /**
-   * Counts one packet against a key, true if it's within the limit
+   * Counts a packet against a key, true if it's within the limit
    * @param key who or what is counted
-   * @param count most packets in a window
+   * @param count most units in a window
    * @param window how long a window lasts, in ms
+   * @param cost units consumed by this packet, 1 by default
    */
-  take(key: string, count: number, window: number): boolean | Promise<boolean>
+  take(
+    key: string,
+    count: number,
+    window: number,
+    cost?: number,
+  ): boolean | Promise<boolean>
 }
 
 /**
@@ -34,12 +40,22 @@ export type LimitOptions<P, U = unknown> = {
    * Where counts live, this process by default
    */
   readonly store?: LimitStore
+
+  /**
+   * Units consumed by one packet, 1 by default
+   */
+  readonly weight?: (packet: P, session: Session<U>) => number
 }
 
 /**
  * Turns a packet into what's counted
  */
 type Keyer = (session: Session, packet: unknown) => string
+
+/**
+ * Computes units consumed by one packet
+ */
+type Weigher = (packet: unknown, session: Session) => number
 
 /**
  * Lets a set number of packets through in each window
@@ -64,11 +80,6 @@ export class RateLimit {
    */
   private static readonly reasonFor = (allowed: boolean): string | null =>
     allowed ? null : RateLimit.reason
-
-  /**
-   * Session meters handed out so far
-   */
-  private static slots = 0
 
   /**
    * The check the dispatcher runs
@@ -106,6 +117,11 @@ export class RateLimit {
   private readonly key: Keyer | null
 
   /**
+   * Computes packet weight, or null for unit cost
+   */
+  private readonly weight: Weigher | null
+
+  /**
    * Where counts live for keys and UDP senders
    */
   private readonly store: LimitStore
@@ -120,26 +136,34 @@ export class RateLimit {
    * @param window how long a window lasts, in ms
    * @param options what's counted and where
    * @param label names the handler it guards
+   * @param slot session meter index
    */
   private constructor(
     count: number,
     window: number,
     options: LimitOptions<unknown>,
     label: string,
+    slot: number,
   ) {
     this.count = count
     this.window = window
     this.interval = window / count
     this.tolerance = window - this.interval + Clock.slack
-    this.slot = RateLimit.slots++
+    this.slot = slot
     this.key = options.key ?? null
+    this.weight = options.weight ?? null
     this.store = options.store ?? new MemoryLimitStore()
     this.label = label
-    this.check =
-      this.key === null && options.store === undefined
-        ? (session: Session): Verdict => this.meter(session)
-        : (session: Session, packet: unknown): Verdict =>
-            this.counted(session, packet)
+    if (this.key === null && options.store === undefined) {
+      this.check =
+        this.weight === null
+          ? (session: Session): Verdict => this.meter(session)
+          : (session: Session, packet: unknown): Verdict =>
+              this.weightedMeter(session, packet)
+    } else {
+      this.check = (session: Session, packet: unknown): Verdict =>
+        this.counted(session, packet)
+    }
   }
 
   /**
@@ -158,9 +182,14 @@ export class RateLimit {
     const reason = RateLimit.refusal(count, window, options)
     if (reason !== null) throw new Error(reason)
 
-    return (label: string): Guard =>
-      new RateLimit(count, window, options as LimitOptions<unknown>, label)
-        .check
+    return (label: string, slot?: number): Guard =>
+      new RateLimit(
+        count,
+        window,
+        options as LimitOptions<unknown>,
+        label,
+        slot ?? 0,
+      ).check
   }
 
   /**
@@ -172,7 +201,7 @@ export class RateLimit {
     if (address !== null) {
       return this.verdict(
         this.store.take(
-          `${this.label}:${address.hostname}:${String(address.port)}`,
+          `${this.label}:${MemoryLimitStore.sourceKey(address.hostname)}`,
           this.count,
           this.window,
         ),
@@ -193,6 +222,43 @@ export class RateLimit {
   }
 
   /**
+   * Counts a weighted packet on the session's own meter
+   * @param session who sent it
+   * @param packet what they sent
+   */
+  private weightedMeter(session: Session, packet: unknown): Verdict {
+    const cost = this.costOf(packet, session)
+    if (cost === null) return RateLimit.reason
+
+    const address = session.address
+    if (address !== null) {
+      return this.verdict(
+        this.store.take(
+          `${this.label}:${MemoryLimitStore.sourceKey(address.hostname)}`,
+          this.count,
+          this.window,
+          cost,
+        ),
+      )
+    }
+
+    const meters = session.meters
+    const slot = this.slot
+    while (meters.length <= slot) meters.push(0)
+
+    const now = Clock.now()
+    const due = meters[slot] ?? 0
+    const start = due > now ? due : now
+    const emission = this.interval * cost
+    if (start - now > this.window - emission + Clock.slack) {
+      return RateLimit.reason
+    }
+
+    meters[slot] = start + emission
+    return null
+  }
+
+  /**
    * Counts a packet against its key in the store
    * @param session who sent it
    * @param packet what they sent
@@ -201,9 +267,40 @@ export class RateLimit {
     const key = this.key === null ? null : this.key(session, packet)
     if (typeof key !== 'string') throw new Error('Limit key is invalid')
 
+    if (this.weight === null) {
+      return this.verdict(
+        this.store.take(`${this.label}:${key}`, this.count, this.window),
+      )
+    }
+
+    const cost = this.costOf(packet, session)
+    if (cost === null) return RateLimit.reason
+
     return this.verdict(
-      this.store.take(`${this.label}:${key}`, this.count, this.window),
+      this.store.take(`${this.label}:${key}`, this.count, this.window, cost),
     )
+  }
+
+  /**
+   * Computes and validates a packet's weight, or null
+   * @param packet what they sent
+   * @param session who sent it
+   */
+  private costOf(packet: unknown, session: Session): number | null {
+    const weight = this.weight
+    if (weight === null) return 1
+
+    const cost = weight(packet, session)
+    if (
+      typeof cost !== 'number' ||
+      !Number.isFinite(cost) ||
+      cost <= 0 ||
+      cost > this.count
+    ) {
+      return null
+    }
+
+    return cost
   }
 
   /**

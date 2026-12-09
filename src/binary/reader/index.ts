@@ -260,6 +260,10 @@ export class PacketReader {
       if (at >= limit) throw new DecoderError('Packet is too short')
 
       const byte = bytes[at++] ?? 0
+      if (count > 0 && byte === 0) {
+        throw new DecoderError('Varint is overlong')
+      }
+
       if (count === 7 && byte > 0x0f && byte < 0x80) {
         throw new DecoderError('Varint is too large')
       }
@@ -290,6 +294,10 @@ export class PacketReader {
       if (at >= limit) throw new DecoderError('Packet is too short')
 
       const byte = bytes[at++] ?? 0
+      if (count > 0 && byte === 0) {
+        throw new DecoderError('Varint is overlong')
+      }
+
       if (count === 7) {
         if (byte >= 0x80) throw new DecoderError('Varint is too long')
         if (byte > 0x1f) throw new DecoderError('Varint is too large')

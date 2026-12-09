@@ -1,5 +1,7 @@
 import {
   AttributeKey,
+  ByteBuf,
+  DecoderError,
   type Channel,
   type PacketAddress,
   type ReliablePeer,
@@ -8,6 +10,26 @@ import {
 import { PacketCodec } from '../../codec/index.ts'
 import type { Handoff } from '../../handoff/terms/index.ts'
 import type { Handshake } from '../../handshake/terms/index.ts'
+import type { Protocol } from '../../protocol/index.ts'
+import { RpcReply, RpcRequest } from '../../rpc/packets/index.ts'
+import type { AskOptions } from '../../rpc/terms/index.ts'
+
+/**
+ * Pending RPC request callbacks waiting on a reply
+ */
+type PendingCall = {
+  /**
+   * Resolves the caller with the decoded reply packet
+   * @param value decoded reply packet
+   */
+  readonly resolve: (value: unknown) => void
+
+  /**
+   * Rejects the caller with an error
+   * @param error why the request failed
+   */
+  readonly reject: (error: Error) => void
+}
 
 /**
  * Sends packets for sessions that share one datagram channel
@@ -28,10 +50,25 @@ export type SessionLink = {
  */
 export class Session<U = unknown> {
   /**
+   * Most arrivals queued while an async peer handler runs
+   */
+  private static readonly queueLimit: number = 64
+
+  /**
    * Where each channel keeps its session
    */
   private static readonly key: AttributeKey<Session> =
     new AttributeKey<Session>('netify:protocol:session')
+
+  /**
+   * Shared empty feature set before handshake agreement
+   */
+  private static readonly noExtras: ReadonlySet<string> = new Set<string>()
+
+  /**
+   * Shared resolved promise for connectionless UDP senders
+   */
+  private static readonly resolved: Promise<void> = Promise.resolve()
 
   /**
    * The channel underneath, shared by every peer on UDP
@@ -74,6 +111,11 @@ export class Session<U = unknown> {
   public readonly meters: number[]
 
   /**
+   * Whether handshake, arrival or departure intercepts normal packet dispatch
+   */
+  public gated: boolean
+
+  /**
    * Version both ends agreed on, or null
    */
   private agreed: number | null
@@ -104,6 +146,16 @@ export class Session<U = unknown> {
   private gone: boolean
 
   /**
+   * Active async handlers running for a peer session
+   */
+  private work: number
+
+  /**
+   * Packets waiting behind an async handler on a peer session, or null
+   */
+  private queued: unknown[] | null
+
+  /**
    * Sends for UDP sessions, or null for channels
    */
   private readonly link: SessionLink | null
@@ -114,6 +166,31 @@ export class Session<U = unknown> {
   private readonly ending: PromiseWithResolvers<undefined> | null
 
   /**
+   * Wire protocol attached to this session, or null
+   */
+  public readonly protocol: Protocol | null
+
+  /**
+   * Last allocated RPC request id
+   */
+  private nextRpcId: number
+
+  /**
+   * In-flight RPC calls keyed by request id, or null
+   */
+  private pendingRpc: Map<number, PendingCall> | null
+
+  /**
+   * Whether session close rejection has been wired for RPC calls
+   */
+  private rpcCloseWired: boolean
+
+  /**
+   * Number of invalid inbound packets received on this session
+   */
+  private invalidHits: number
+
+  /**
    * Starts with nobody logged in
    * @param channel the channel underneath
    * @param peer the reliable UDP peer, or null
@@ -121,6 +198,7 @@ export class Session<U = unknown> {
    * @param link what sends for UDP sessions, or null
    * @param handshake terms to agree on first, or null
    * @param handoff how players move between shards, or null
+   * @param protocol wire protocol attached to this session, or null
    */
   private constructor(
     channel: Channel,
@@ -129,6 +207,7 @@ export class Session<U = unknown> {
     link: SessionLink | null,
     handshake: Handshake | null,
     handoff: Handoff | null,
+    protocol: Protocol | null,
   ) {
     this.channel = channel
     this.peer = peer
@@ -136,18 +215,26 @@ export class Session<U = unknown> {
     this.link = link
     this.handshake = handshake
     this.handoff = handoff
+    this.protocol = protocol
     this.meters = []
     this.user = null
     this.agreed = null
-    this.extras = new Set<string>()
+    this.extras = Session.noExtras
     this.turned = false
     this.leaving = false
     this.claiming = false
+    this.gated = handshake !== null
     this.gone = false
+    this.work = 0
+    this.queued = null
+    this.nextRpcId = 0
+    this.pendingRpc = null
+    this.rpcCloseWired = false
+    this.invalidHits = 0
     this.ending = peer === null ? null : Promise.withResolvers<undefined>()
     this.closed =
       this.ending?.promise ??
-      (address === null ? channel.closed : Promise.resolve())
+      (address === null ? channel.closed : Session.resolved)
   }
 
   /**
@@ -166,6 +253,7 @@ export class Session<U = unknown> {
       null,
       codec?.handshake ?? null,
       codec?.handoff ?? null,
+      codec?.protocol ?? null,
     )
     channel.attributes.set<Session>(Session.key, session)
     return session
@@ -178,6 +266,7 @@ export class Session<U = unknown> {
    * @param link what sends its packets
    * @param handshake terms to agree on first, or null
    * @param handoff how players move between shards, or null
+   * @param protocol wire protocol attached to this session, or null
    */
   public static peer<U>(
     channel: Channel,
@@ -185,8 +274,17 @@ export class Session<U = unknown> {
     link: SessionLink,
     handshake: Handshake | null,
     handoff: Handoff | null = null,
+    protocol: Protocol | null = null,
   ): Session<U> {
-    return new Session<U>(channel, peer, null, link, handshake, handoff)
+    return new Session<U>(
+      channel,
+      peer,
+      null,
+      link,
+      handshake,
+      handoff,
+      protocol,
+    )
   }
 
   /**
@@ -194,11 +292,13 @@ export class Session<U = unknown> {
    * @param channel the shared datagram channel
    * @param address who sent it
    * @param link what sends the replies
+   * @param protocol wire protocol attached to this session, or null
    */
   public static sender<U>(
     channel: Channel,
     address: PacketAddress,
     link: SessionLink,
+    protocol: Protocol | null = null,
   ): Session<U> {
     const copy: PacketAddress = {
       /**
@@ -211,7 +311,7 @@ export class Session<U = unknown> {
       port: address.port,
     }
 
-    return new Session<U>(channel, null, copy, link, null, null)
+    return new Session<U>(channel, null, copy, link, null, null, protocol)
   }
 
   /**
@@ -250,6 +350,7 @@ export class Session<U = unknown> {
   public agree(version: number, features: readonly string[]): void {
     this.agreed = version
     this.extras = new Set<string>(features)
+    this.gated = this.claiming || this.leaving
   }
 
   /**
@@ -278,6 +379,7 @@ export class Session<U = unknown> {
    */
   public beginArrival(): void {
     this.claiming = true
+    this.gated = true
   }
 
   /**
@@ -285,6 +387,7 @@ export class Session<U = unknown> {
    */
   public finishArrival(): void {
     this.claiming = false
+    this.gated = this.waiting || this.leaving
   }
 
   /**
@@ -304,10 +407,210 @@ export class Session<U = unknown> {
   }
 
   /**
+   * Sends a request packet and waits for the peer's correlated reply
+   * @param packet request packet to send
+   * @param options per-call timeout and abort signal
+   */
+  public ask<R>(packet: object, options: AskOptions = {}): Promise<R> {
+    const protocol = this.protocol
+    const terms = protocol?.calls ?? null
+    if (protocol === null || terms === null) {
+      return Promise.reject(new Error('Protocol has no RPC'))
+    }
+
+    if (!this.active) {
+      return Promise.reject(new Error('Session closed'))
+    }
+
+    const signal = options.signal ?? null
+    if (signal?.aborted === true) {
+      const reason: unknown = signal.reason
+      return Promise.reject(
+        reason instanceof Error ? reason : new Error('Request aborted'),
+      )
+    }
+
+    const timeout = options.timeout ?? terms.timeout
+    if (!Number.isFinite(timeout) || timeout <= 0) {
+      return Promise.reject(new Error('Timeout is invalid'))
+    }
+
+    const existing = this.pendingRpc
+    if (existing !== null && existing.size >= terms.maxPending) {
+      return Promise.reject(new Error('Too many pending requests'))
+    }
+
+    let body: Uint8Array | null
+    try {
+      body = protocol.encode(packet)
+    } catch (cause) {
+      return Promise.reject(
+        cause instanceof Error
+          ? cause
+          : new Error('Encoding failed', { cause }),
+      )
+    }
+
+    if (body === null) {
+      return Promise.reject(new Error('Packet is unknown'))
+    }
+
+    const pending = existing ?? new Map<number, PendingCall>()
+    if (existing === null) this.pendingRpc = pending
+
+    let id = (this.nextRpcId + 1) >>> 0
+    if (id === 0) id = 1
+    while (pending.has(id)) {
+      id = (id + 1) >>> 0
+      if (id === 0) id = 1
+    }
+
+    this.nextRpcId = id
+    if (!this.rpcCloseWired) {
+      this.rpcCloseWired = true
+      void this.closed.then((): void => {
+        this.abortPending('Session closed')
+      })
+    }
+
+    const deferred = Promise.withResolvers<R>()
+    let onAbort: (() => void) | null = null
+    const cleanup = (): void => {
+      clearTimeout(timer)
+      if (signal !== null && onAbort !== null) {
+        signal.removeEventListener('abort', onAbort)
+      }
+    }
+
+    const timer = setTimeout((): void => {
+      if (!pending.delete(id)) return
+
+      cleanup()
+      deferred.reject(new Error('Request timed out'))
+    }, timeout)
+    timer.unref()
+
+    if (signal !== null) {
+      onAbort = (): void => {
+        if (!pending.delete(id)) return
+
+        cleanup()
+        const reason: unknown = signal.reason
+        deferred.reject(
+          reason instanceof Error ? reason : new Error('Request aborted'),
+        )
+      }
+      signal.addEventListener('abort', onAbort, {
+        /**
+         * Fires at most once
+         */
+        once: true,
+      })
+    }
+
+    pending.set(id, {
+      /**
+       * Resolves the caller with the decoded reply packet
+       * @param value decoded reply packet
+       */
+      resolve: (value: unknown): void => {
+        cleanup()
+        deferred.resolve(value as R)
+      },
+      /**
+       * Rejects the caller with an error
+       * @param error why the request failed
+       */
+      reject: (error: Error): void => {
+        cleanup()
+        deferred.reject(error)
+      },
+    })
+
+    this.send(RpcRequest.of({ id, body }))
+    return deferred.promise
+  }
+
+  /**
+   * Settles a pending ask call with an incoming RPC reply
+   * @param reply correlation envelope from the peer
+   */
+  public settleRpc(reply: RpcReply): void {
+    const pending = this.pendingRpc
+    if (pending === null) return
+
+    const entry = pending.get(reply.id)
+    if (entry === undefined) return
+
+    pending.delete(reply.id)
+    if (!reply.ok) {
+      entry.reject(
+        new Error(reply.error.length > 0 ? reply.error : 'Request failed'),
+      )
+      return
+    }
+
+    const protocol = this.protocol
+    if (protocol === null) {
+      entry.reject(new Error('Protocol has no RPC'))
+      return
+    }
+
+    const buffer = ByteBuf.wrap(reply.body)
+    let decoded: object | null
+    try {
+      decoded = protocol.decode(buffer)
+    } catch (cause) {
+      entry.reject(
+        cause instanceof DecoderError
+          ? cause
+          : new DecoderError('Decoding failed', { cause }),
+      )
+      return
+    }
+
+    if (
+      decoded === null ||
+      buffer.readableBytes > 0 ||
+      decoded instanceof RpcRequest ||
+      decoded instanceof RpcReply
+    ) {
+      entry.reject(new Error('Reply is invalid'))
+      return
+    }
+
+    entry.resolve(decoded)
+  }
+
+  /**
+   * Rejects every in-flight RPC call and clears their timers
+   * @param reason failure message
+   */
+  public abortPending(reason: string): void {
+    const pending = this.pendingRpc
+    if (pending === null || pending.size === 0) return
+
+    const entries = [...pending.values()]
+    pending.clear()
+    for (const entry of entries) {
+      entry.reject(new Error(reason))
+    }
+  }
+
+  /**
+   * Records an invalid inbound packet and returns the cumulative count
+   */
+  public recordInvalid(): number {
+    this.invalidHits += 1
+    return this.invalidHits
+  }
+
+  /**
    * Marks the player as heading to another shard
    */
   public leave(): void {
     this.leaving = true
+    this.gated = true
   }
 
   /**
@@ -317,6 +620,7 @@ export class Session<U = unknown> {
   public move(shard: number): Promise<void> {
     const handoff = this.handoff
     if (handoff === null) throw new Error('Protocol is not sharded')
+    if (this.leaving) throw new Error('Session is already moving')
     if (this.user === null) throw new Error('Session has no user')
 
     const move = handoff.depart(shard, this.user)
@@ -324,6 +628,53 @@ export class Session<U = unknown> {
     this.leave()
     this.send(move)
     return this.close()
+  }
+
+  /**
+   * Whether an async handler is running for this peer session
+   */
+  public get isBusy(): boolean {
+    return this.work > 0
+  }
+
+  /**
+   * Marks an async handler as running for this peer session
+   */
+  public beginWork(): void {
+    this.work += 1
+  }
+
+  /**
+   * Marks one running async handler finished for this peer session
+   */
+  public endWork(): void {
+    if (this.work > 0) this.work -= 1
+  }
+
+  /**
+   * Queues a message behind an in-flight async peer handler, false if full
+   * @param message packet or event
+   * @param force bypasses the cap for a final close event
+   */
+  public enqueue(message: unknown, force = false): boolean {
+    const queue = this.queued ?? []
+    if (!force && queue.length >= Session.queueLimit) return false
+
+    queue.push(message)
+    this.queued = queue
+    return true
+  }
+
+  /**
+   * Next message waiting behind an async peer handler, or undefined
+   */
+  public dequeue(): unknown {
+    const queue = this.queued
+    if (queue === null || queue.length === 0) return undefined
+
+    const next = queue.shift()
+    if (queue.length === 0) this.queued = null
+    return next
   }
 
   /**
@@ -341,6 +692,7 @@ export class Session<U = unknown> {
    */
   public end(): void {
     this.gone = true
+    this.abortPending('Session closed')
     this.ending?.resolve(undefined)
   }
 }

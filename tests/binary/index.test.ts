@@ -281,4 +281,206 @@ test('carries full safe varints and rejects packets nested past the depth limit'
   expect<() => unknown>((): unknown =>
     protocol.decode(ByteBuf.wrap(deep)),
   ).toThrow('Packet is too deep')
+
+  const overlong = new Uint8Array([0, 4, 0, 1, 0x80, 0x00])
+  expect<() => unknown>((): unknown =>
+    protocol.decode(ByteBuf.wrap(overlong)),
+  ).toThrow('Varint is overlong')
+
+  let chain: Node | null = null
+  for (let index = 0; index <= 260; index++) chain = new Node(chain)
+
+  expect<() => unknown>((): unknown => protocol.encode(chain)).toThrow(
+    'Value is too deep',
+  )
+})
+
+test('validates strict flags, patterns, maps, tuples, literals, rules and JSON fields in binary', (): void => {
+  /**
+   * Nested coordinates
+   * @class
+   */
+  class Point extends Packet.of({ x: Field.int16(), y: Field.int16() }) {}
+
+  /**
+   * Exercises every compiled direct binary field kind
+   * @class
+   */
+  class Rich extends Packet.of(
+    {
+      flag: Field.boolean(),
+      tag: Field.string({ min: 2, max: 8, pattern: /^[a-z]+$/ }),
+      raw: Field.bytes({ min: 1, max: 4, prefix: 1 }),
+      kind: Field.literal<'rich'>('rich'),
+      fallback: Field.default<number>(Field.uint8(), 5),
+      pair: Field.tuple<
+        [ReturnType<typeof Field.uint8>, ReturnType<typeof Field.int16>]
+      >([Field.uint8(), Field.int16()]),
+      point: Field.packet<Point>(Point),
+      table: Field.map<string, number>(
+        Field.string({ max: 8, prefix: 1 }),
+        Field.uint16(),
+        { max: 4, prefix: 1 },
+      ),
+      even: Field.uint8().check((value: number): string | null =>
+        value % 2 === 0 ? null : 'Number is odd',
+      ),
+    },
+    {
+      check: (packet: { readonly even: number }): string | null =>
+        packet.even <= 10 ? null : 'Number is capped',
+    },
+  ) {}
+
+  /**
+   * Holds a free-form JSON payload
+   * @class
+   */
+  class Blob extends Packet.of({ data: Field.json({ depth: 2 }) }) {}
+
+  const protocol = BinaryProtocol.of({ length: 2, opcode: 1 })
+    .add<Rich>(1, Rich)
+    .add<Blob>(2, Blob)
+  const richValues = {
+    flag: true,
+    tag: 'abc',
+    raw: Uint8Array.of(1, 2),
+    kind: 'rich' as const,
+    pair: [3, -4] as const,
+    point: Point.of({ x: 10, y: -20 }),
+    table: new Map<string, number>([['a', 9]]),
+    even: 4,
+  }
+  const valid = Rich.of(richValues)
+  const wire = protocol.encode(valid) ?? new Uint8Array()
+
+  expect<unknown>(protocol.decode(ByteBuf.wrap(wire))).toEqual(valid)
+
+  const badFlag = wire.slice()
+  badFlag[3] = 2
+  expect<() => unknown>((): unknown =>
+    protocol.decode(ByteBuf.wrap(badFlag)),
+  ).toThrow('Flag is invalid')
+
+  expect<() => unknown>((): unknown =>
+    protocol.encode(Rich.of({ ...richValues, tag: 'A1' })),
+  ).toThrow('Text does not match')
+  expect<() => unknown>((): unknown =>
+    protocol.encode(Rich.of({ ...richValues, even: 3 })),
+  ).toThrow('Number is odd')
+  expect<() => unknown>((): unknown =>
+    protocol.encode(Rich.of({ ...richValues, even: 12 })),
+  ).toThrow('Number is capped')
+
+  const dupJson = new TextEncoder().encode('{"a":1,"a":2}')
+  const dupFrame = new Uint8Array(3 + 2 + dupJson.length)
+  dupFrame[0] = ((1 + 2 + dupJson.length) >>> 8) & 0xff
+  dupFrame[1] = (1 + 2 + dupJson.length) & 0xff
+  dupFrame[2] = 2
+  dupFrame[3] = (dupJson.length >>> 8) & 0xff
+  dupFrame[4] = dupJson.length & 0xff
+  dupFrame.set(dupJson, 5)
+  expect<() => unknown>((): unknown =>
+    protocol.decode(ByteBuf.wrap(dupFrame)),
+  ).toThrow('Field is duplicated')
+
+  const deepJson = new TextEncoder().encode('[[[1]]]')
+  const deepFrame = new Uint8Array(3 + 2 + deepJson.length)
+  deepFrame[0] = ((1 + 2 + deepJson.length) >>> 8) & 0xff
+  deepFrame[1] = (1 + 2 + deepJson.length) & 0xff
+  deepFrame[2] = 2
+  deepFrame[3] = (deepJson.length >>> 8) & 0xff
+  deepFrame[4] = deepJson.length & 0xff
+  deepFrame.set(deepJson, 5)
+  expect<() => unknown>((): unknown =>
+    protocol.decode(ByteBuf.wrap(deepFrame)),
+  ).toThrow('Value is too deep')
+})
+
+test('compresses large binary frames above threshold with Zstd and blocks zip bombs', (): void => {
+  /**
+   * Text payload packet for compression tests
+   * @class
+   */
+  class BlobPacket extends Packet.of({
+    text: Field.string({ max: 16_384, prefix: 2 }),
+  }) {}
+
+  const protocol = BinaryProtocol.of({
+    /**
+     * Two byte frame length
+     */
+    length: 2,
+    /**
+     * One byte opcode
+     */
+    opcode: 1,
+    /**
+     * Threshold compression settings
+     */
+    compression: {
+      /**
+       * Compress payloads at least 128 bytes long
+       */
+      threshold: 128,
+      /**
+       * Cap decompressed size
+       */
+      maxDecompressedBytes: 4096,
+      /**
+       * Cap compression ratio
+       */
+      maxCompressionRatio: 50,
+    },
+  }).add<BlobPacket>(1, BlobPacket)
+
+  const small = BlobPacket.of({ text: 'hello' })
+  const smallWire = protocol.encode(small)
+  if (smallWire === null) throw new Error('Small packet did not encode')
+
+  expect<number | undefined>(smallWire[2]).toBe(0)
+  expect<unknown>(protocol.decode(ByteBuf.wrap(smallWire))).toEqual(small)
+
+  const large = BlobPacket.of({ text: 'alpha-beta-gamma-'.repeat(40) })
+  const largeWire = protocol.encode(large)
+  if (largeWire === null) throw new Error('Large packet did not encode')
+
+  expect<number | undefined>(largeWire[2]).toBe(1)
+  expect<number>(largeWire.length).toBeLessThan(large.text.length)
+  expect<unknown>(protocol.decode(ByteBuf.wrap(largeWire))).toEqual(large)
+
+  const badFlag = smallWire.slice()
+  badFlag[2] = 2
+  expect<() => unknown>((): unknown =>
+    protocol.decode(ByteBuf.wrap(badFlag)),
+  ).toThrow('Compression flag is invalid')
+
+  const corrupt = new Uint8Array([0, 5, 1, 0xde, 0xad, 0xbe, 0xef])
+  expect<() => unknown>((): unknown =>
+    protocol.decode(ByteBuf.wrap(corrupt)),
+  ).toThrow('Decompression failed')
+
+  const bombPayload = new Uint8Array(3000).fill(0x41)
+  const bombCompressed = Bun.zstdCompressSync(bombPayload)
+  const bombFrame = new Uint8Array(2 + 1 + bombCompressed.length)
+  const bombBodySize = 1 + bombCompressed.length
+  bombFrame[0] = (bombBodySize >>> 8) & 0xff
+  bombFrame[1] = bombBodySize & 0xff
+  bombFrame[2] = 1
+  bombFrame.set(bombCompressed, 3)
+  expect<() => unknown>((): unknown =>
+    protocol.decode(ByteBuf.wrap(bombFrame)),
+  ).toThrow('Compression ratio is too high')
+
+  const oversizePayload = new Uint8Array(5000).fill(0x42)
+  const oversizeCompressed = Bun.zstdCompressSync(oversizePayload)
+  const oversizeFrame = new Uint8Array(2 + 1 + oversizeCompressed.length)
+  const oversizeBodySize = 1 + oversizeCompressed.length
+  oversizeFrame[0] = (oversizeBodySize >>> 8) & 0xff
+  oversizeFrame[1] = oversizeBodySize & 0xff
+  oversizeFrame[2] = 1
+  oversizeFrame.set(oversizeCompressed, 3)
+  expect<() => unknown>((): unknown =>
+    protocol.decode(ByteBuf.wrap(oversizeFrame)),
+  ).toThrow('Decompressed frame is too large')
 })

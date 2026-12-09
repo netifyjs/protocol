@@ -403,3 +403,64 @@ test('agrees on a version with each reliable UDP peer', async (): Promise<void> 
   expect<string[]>(stale.outcomes).toEqual(['Version is too old'])
   expect<string[]>(lobby.outcomes).toEqual(['opened 2'])
 })
+
+test('serializes arriving reliable UDP packets behind async Opened listeners', async (): Promise<void> => {
+  const order: string[] = []
+  const gate = Promise.withResolvers<undefined>()
+
+  /**
+   * Waits during Opened before handling packets
+   * @class
+   */
+  class SlowDoor {
+    /**
+     * Delays setup asynchronously
+     */
+    @when<Opened>(Opened)
+    public async opened(): Promise<void> {
+      order.push('open-start')
+      await gate.promise
+      order.push('open-end')
+    }
+
+    /**
+     * Notes a line after setup finishes
+     * @param session the peer
+     * @param packet their line
+     */
+    @on<Chat>(Chat)
+    public chat(session: Session, packet: Chat): void {
+      order.push(`chat:${packet.text}`)
+    }
+  }
+
+  const server = await new ReliableBootstrap()
+    .handler((channel: DatagramChannel): void => {
+      channel.pipeline
+        .addLast<ReliableCodec>('codec', protocol.reliable(lanes))
+        .addLast<PacketDispatcher>(
+          'dispatcher',
+          PacketDispatcher.of().add<SlowDoor>(new SlowDoor()),
+        )
+    })
+    .bind({ hostname })
+  channels.push(server.channel)
+
+  const player = await Player.join(server.channel.localAddress.port)
+  while (order.length < 1) await Bun.sleep(5)
+
+  player.server.send(Chat.of({ room: 1, text: 'first' }))
+  player.server.send(Chat.of({ room: 1, text: 'second' }))
+  await Bun.sleep(20)
+  expect<string[]>(order).toEqual(['open-start'])
+
+  gate.resolve(undefined)
+  while (order.length < 4) await Bun.sleep(5)
+
+  expect<string[]>(order).toEqual([
+    'open-start',
+    'open-end',
+    'chat:first',
+    'chat:second',
+  ])
+})

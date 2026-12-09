@@ -12,6 +12,7 @@ export type FieldKind =
   | 'uint32'
   | 'float32'
   | 'float64'
+  | 'quantized'
   | 'varint'
   | 'varuint'
   | 'int64'

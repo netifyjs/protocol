@@ -52,11 +52,30 @@ export class TextFrameCodec extends PacketCodec<object> {
   public override channelRead(context: HandlerContext, message: unknown): void {
     if (message instanceof TextWebSocketFrame && !this.joining) {
       if (message.finalFragment) {
-        if (message.content.readableBytes > this.text.maxFrameLength) {
-          throw new DecoderError('Frame is too large')
+        const content = message.content
+        const size = content.readableBytes
+        if (size > this.text.maxFrameLength) {
+          this.fail(context, new DecoderError('Frame is too large'))
+          return
         }
 
-        context.fireChannelRead(this.text.message(message.text()))
+        const start = content.arrayOffset + content.readerIndex
+        let decoded: object
+        try {
+          decoded = this.text.decodeBytes(content.array, start, start + size)
+        } catch (error) {
+          if (!this.protocol.handlesInvalid) {
+            this.fail(context, error)
+            return
+          }
+
+          const raw = content.array.slice(start, start + size)
+          const fatal = this.handleMessageInvalid(context, error, raw, false)
+          if (fatal !== null) this.fail(context, fatal)
+          return
+        }
+
+        context.fireChannelRead(decoded)
         return
       }
 
@@ -74,17 +93,35 @@ export class TextFrameCodec extends PacketCodec<object> {
     }
 
     if (message instanceof TextWebSocketFrame) {
-      throw new DecoderError('Message is out of order')
+      this.fail(context, new DecoderError('Message is out of order'))
+      return
     }
 
     if (
       message instanceof ContinuationWebSocketFrame ||
       message instanceof BinaryWebSocketFrame
     ) {
-      throw new DecoderError('Message is not text')
+      this.fail(context, new DecoderError('Message is not text'))
+      return
     }
 
     context.fireChannelRead(message)
+  }
+
+  /**
+   * Resets fragment state, reports the error and closes the connection
+   * @param context the connection
+   * @param error what went wrong
+   */
+  private fail(context: HandlerContext, error: unknown): void {
+    this.joining = false
+    this.whole = false
+    const failure =
+      error instanceof DecoderError
+        ? error
+        : new DecoderError('Decoding failed', { cause: error })
+    context.fireExceptionCaught(failure)
+    void context.close()
   }
 
   /**
@@ -108,14 +145,14 @@ export class TextFrameCodec extends PacketCodec<object> {
    * @param message anything heading out
    */
   public override write(context: HandlerContext, message: unknown): void {
-    let text: string | null
+    let bytes: Uint8Array | null
     try {
-      text = this.text.text(message)
+      bytes = this.text.encodeBody(message)
     } catch (cause) {
       throw new EncoderError('Encoding failed', { cause })
     }
 
-    context.write(text === null ? message : new TextWebSocketFrame(text))
+    context.write(bytes === null ? message : new TextWebSocketFrame(bytes))
   }
 
   /**
@@ -144,6 +181,28 @@ export class TextFrameCodec extends PacketCodec<object> {
       throw new DecoderError('Frame is too large')
     }
 
-    this.push(out, this.text.message(input.readString(size)), start)
+    const offset = input.arrayOffset + start
+    input.skipBytes(size)
+    if (!this.protocol.handlesInvalid) {
+      this.push(
+        out,
+        this.text.decodeBytes(input.array, offset, offset + size),
+        start,
+      )
+      return
+    }
+
+    try {
+      this.push(
+        out,
+        this.text.decodeBytes(input.array, offset, offset + size),
+        start,
+      )
+    } catch (error) {
+      if (!(error instanceof DecoderError)) throw error
+
+      const raw = input.array.slice(offset, offset + size)
+      this.handleStreamInvalid(error, raw, start, out, false)
+    }
   }
 }

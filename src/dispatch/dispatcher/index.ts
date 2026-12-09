@@ -1,4 +1,5 @@
 import {
+  ByteBuf,
   DatagramChannel,
   InboundHandlerAdapter,
   ReconnectingClient,
@@ -17,8 +18,14 @@ import { Arrive, Move } from '../../handoff/packets/index.ts'
 import { Handoff } from '../../handoff/terms/index.ts'
 import { Hello, Refused, Welcome } from '../../handshake/packets/index.ts'
 import type { Handshake } from '../../handshake/terms/index.ts'
+import type { Protocol } from '../../protocol/index.ts'
+import { RpcReply, RpcRequest } from '../../rpc/packets/index.ts'
 import { Arrival } from '../arrival/index.ts'
-import { Blocked, Closed, Moved, Opened } from '../event/index.ts'
+import { Blocked, Closed, Invalid, Moved, Opened } from '../event/index.ts'
+import type {
+  MiddlewareContext,
+  PacketMiddleware,
+} from '../middleware/index.ts'
 import { Routes, type Keyed, type Route } from '../route/index.ts'
 import { Session } from '../session/index.ts'
 
@@ -33,6 +40,11 @@ type Bound = Handler
  */
 export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   /**
+   * Empty payload reused for RPC error replies
+   */
+  private static readonly emptyBytes: Uint8Array = new Uint8Array(0)
+
+  /**
    * Handlers by packet class
    */
   private readonly typed: Map<unknown, Bound>
@@ -46,6 +58,16 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
    * Listeners by event class
    */
   private readonly events: Map<unknown, Bound[]>
+
+  /**
+   * Route names keyed by bound handler for middleware context
+   */
+  private readonly routeNames: Map<Bound, string>
+
+  /**
+   * Registered middleware interceptors in execution order
+   */
+  private readonly middlewares: PacketMiddleware<never>[]
 
   /**
    * Whether any keyed routes have been registered
@@ -78,6 +100,11 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   private readonly labels: Map<string, number>
 
   /**
+   * Session meter slots handed out by this dispatcher
+   */
+  private slots: number
+
+  /**
    * Starts with no handlers
    */
   private constructor() {
@@ -92,7 +119,10 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     this.events = new Map<unknown, Bound[]>()
     this.typed = new Map<unknown, Bound>()
     this.keyed = new Map<unknown, Map<string | number, Bound>>()
+    this.routeNames = new Map<Bound, string>()
+    this.middlewares = []
     this.labels = new Map<string, number>()
+    this.slots = 0
   }
 
   /**
@@ -100,6 +130,15 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
    */
   public static of<U>(): PacketDispatcher<U> {
     return new PacketDispatcher<U>()
+  }
+
+  /**
+   * Registers a middleware interceptor around every matched packet route
+   * @param middleware runs around each matched route handler
+   */
+  public use(middleware: PacketMiddleware<U>): this {
+    this.middlewares.push(middleware)
+    return this
   }
 
   /**
@@ -154,17 +193,26 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     }
 
     const session = this.session(context.channel)
-    if (session.waiting) {
-      this.greet(context, session, message)
-      return
+    if (session.gated) {
+      if (session.waiting) {
+        this.greet(context, session, message)
+        return
+      }
+
+      if (session.arriving) {
+        PacketDispatcher.hangUp(
+          context,
+          session,
+          new Error('Arrival is in progress'),
+        )
+        return
+      }
+
+      if (session.moving) return
     }
 
-    if (session.arriving) {
-      PacketDispatcher.hangUp(
-        context,
-        session,
-        new Error('Arrival is in progress'),
-      )
+    if (message instanceof Invalid) {
+      this.emit(context, session, message)
       return
     }
 
@@ -179,7 +227,10 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
       return
     }
 
-    const outcome = bound(session, message)
+    const outcome =
+      this.middlewares.length === 0
+        ? bound(session, message)
+        : this.runWithMiddleware(bound, session, message)
     if (outcome !== undefined) this.settle(context, session, outcome)
   }
 
@@ -206,6 +257,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   public override channelInactive(context: HandlerContext): void {
     if (!PacketDispatcher.shared(context.channel)) {
       const session = this.session(context.channel)
+      session.abortPending('Session closed')
       if (!session.waiting) this.emit(context, session, Closed.now())
     }
 
@@ -251,6 +303,34 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   private arrive(context: HandlerContext, arrival: Arrival): void {
     const session = arrival.session
     const message = arrival.message
+    if (session.peer !== null && session.isBusy) {
+      if (!session.enqueue(message, message instanceof Closed)) {
+        PacketDispatcher.hangUp(
+          context,
+          session,
+          new Error('Session queue is full'),
+        )
+      }
+
+      return
+    }
+
+    this.dispatchArrival(context, session, message, arrival)
+  }
+
+  /**
+   * Runs one UDP session arrival directly
+   * @param context the datagram channel
+   * @param session who sent it
+   * @param message packet or event
+   * @param arrival original envelope if still needed
+   */
+  private dispatchArrival(
+    context: HandlerContext,
+    session: Session,
+    message: object,
+    arrival: Arrival | null,
+  ): void {
     if (session.waiting) {
       if (message instanceof Opened) PacketDispatcher.begin(session, false)
       else if (!(message instanceof Closed)) {
@@ -269,6 +349,13 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
       return
     }
 
+    if (session.moving && !(message instanceof Closed)) return
+
+    if (message instanceof Invalid) {
+      this.emit(context, session, message)
+      return
+    }
+
     const bound = this.find(message)
     if (bound === null) {
       if (this.reserved(context, session, message)) return
@@ -277,12 +364,36 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
         return
       }
 
-      context.fireChannelRead(arrival)
+      context.fireChannelRead(arrival ?? Arrival.of(session, message))
       return
     }
 
-    const outcome = bound(session, message)
+    const outcome =
+      this.middlewares.length === 0
+        ? bound(session, message)
+        : this.runWithMiddleware(bound, session as Session<U>, message)
     if (outcome !== undefined) this.settle(context, session, outcome)
+  }
+
+  /**
+   * Drains packets queued behind a settled async peer handler
+   * @param context the datagram channel
+   * @param session the peer session
+   */
+  private drainPeer(context: HandlerContext, session: Session): void {
+    session.endWork()
+    while (!session.isBusy) {
+      const next = session.dequeue()
+      if (next === undefined) return
+      if (typeof next !== 'object' || next === null) continue
+      if (!session.active && !(next instanceof Closed)) continue
+
+      try {
+        this.dispatchArrival(context, session, next, null)
+      } catch (error) {
+        context.fireExceptionCaught(error)
+      }
+    }
   }
 
   /**
@@ -428,6 +539,16 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     session: Session,
     message: object,
   ): boolean {
+    if (message instanceof RpcReply) {
+      session.settleRpc(message)
+      return true
+    }
+
+    if (message instanceof RpcRequest) {
+      this.handleRpc(context, session as Session<U>, message)
+      return true
+    }
+
     if (message instanceof Move) {
       this.follow(context, session, message)
       return true
@@ -449,6 +570,228 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
 
     PacketDispatcher.drop(context, session, new Error('Handshake is repeated'))
     return true
+  }
+
+  /**
+   * Unwraps an RPC request, invokes its matched route and replies with the result
+   * @param context the connection
+   * @param session who sent the request
+   * @param request correlation envelope carrying the encoded request packet
+   */
+  private handleRpc(
+    context: HandlerContext,
+    session: Session<U>,
+    request: RpcRequest,
+  ): void {
+    const protocol = session.protocol
+    if (protocol?.calls == null) {
+      this.replyError(session, request.id, 'Protocol has no RPC')
+      return
+    }
+
+    const buffer = ByteBuf.wrap(request.body)
+    let inner: object | null
+    try {
+      inner = protocol.decode(buffer)
+    } catch (error) {
+      this.replyError(
+        session,
+        request.id,
+        error instanceof Error ? error.message : 'Packet is invalid',
+      )
+      return
+    }
+
+    if (inner === null || buffer.readableBytes > 0) {
+      this.replyError(session, request.id, 'Packet is invalid')
+      return
+    }
+
+    if (
+      inner instanceof RpcRequest ||
+      inner instanceof RpcReply ||
+      inner instanceof Hello ||
+      inner instanceof Welcome ||
+      inner instanceof Refused ||
+      inner instanceof Move ||
+      inner instanceof Arrive
+    ) {
+      this.replyError(session, request.id, 'Packet is reserved')
+      return
+    }
+
+    const bound = this.find(inner)
+    if (bound === null) {
+      this.replyError(session, request.id, 'Packet is unhandled')
+      return
+    }
+
+    let outcome: unknown
+    try {
+      outcome =
+        this.middlewares.length === 0
+          ? bound(session, inner)
+          : this.runWithMiddleware(bound, session, inner)
+    } catch (error) {
+      this.replyError(
+        session,
+        request.id,
+        error instanceof Error ? error.message : 'Handler failed',
+      )
+      return
+    }
+
+    if (outcome instanceof Promise) {
+      const work = outcome.then(
+        (value: unknown): void => {
+          this.finishRpc(context, session, protocol, request.id, value)
+        },
+        (error: unknown): void => {
+          this.replyError(
+            session,
+            request.id,
+            error instanceof Error ? error.message : 'Handler failed',
+          )
+        },
+      )
+      this.hold(context, work, session)
+      return
+    }
+
+    this.finishRpc(context, session, protocol, request.id, outcome)
+  }
+
+  /**
+   * Sends the RPC reply envelope for a completed route invocation
+   * @param context the connection
+   * @param session who sent the request
+   * @param protocol protocol encoding the reply packet
+   * @param id correlation id from the request
+   * @param outcome value returned by the handler or its guards
+   */
+  private finishRpc(
+    context: HandlerContext,
+    session: Session<U>,
+    protocol: Protocol,
+    id: number,
+    outcome: unknown,
+  ): void {
+    if (!session.active) return
+
+    if (outcome instanceof Blocked) {
+      this.emit(context, session, outcome)
+      this.replyError(session, id, outcome.reason)
+      return
+    }
+
+    if (typeof outcome !== 'object' || outcome === null) {
+      this.replyError(session, id, 'Handler returned no reply')
+      return
+    }
+
+    let body: Uint8Array | null
+    try {
+      body = protocol.encode(outcome)
+    } catch (error) {
+      this.replyError(
+        session,
+        id,
+        error instanceof Error ? error.message : 'Encoding failed',
+      )
+      return
+    }
+
+    if (body === null) {
+      this.replyError(session, id, 'Reply is unknown')
+      return
+    }
+
+    session.send(RpcReply.of({ id, ok: true, body, error: '' }))
+  }
+
+  /**
+   * Sends an RPC error reply truncated to the wire error limit
+   * @param session who sent the request
+   * @param id correlation id from the request
+   * @param message failure description
+   */
+  private replyError(session: Session, id: number, message: string): void {
+    if (!session.active) return
+
+    session.send(
+      RpcReply.of({
+        id,
+        ok: false,
+        body: PacketDispatcher.emptyBytes,
+        error: message.slice(0, 256),
+      }),
+    )
+  }
+
+  /**
+   * Chains registered middleware around a matched route handler
+   * @param bound matched route handler with its guards
+   * @param session who sent the packet
+   * @param message decoded packet
+   */
+  private runWithMiddleware(
+    bound: Bound,
+    session: Session<U>,
+    message: object,
+  ): unknown {
+    const middlewares = this.middlewares
+    const middlewareContext: MiddlewareContext<U> = {
+      session,
+      packet: message,
+      route: this.routeNames.get(bound) ?? '',
+    }
+    let handlerOutcome: unknown = undefined
+    let pending: Promise<void> | null = null
+
+    const invoke = (index: number): void | Promise<void> => {
+      if (index >= middlewares.length) {
+        const result = bound(session, message)
+        if (result instanceof Promise) {
+          const tracked = result.then((value: unknown): void => {
+            handlerOutcome = value
+          })
+          pending = tracked
+          return tracked
+        }
+
+        handlerOutcome = result
+        return
+      }
+
+      const middleware = middlewares[index]
+      if (middleware === undefined) return invoke(index + 1)
+
+      let called = false
+      const next = (): void | Promise<void> => {
+        if (called) throw new Error('Next is already called')
+
+        called = true
+        return invoke(index + 1)
+      }
+
+      const result = (middleware as PacketMiddleware<U>)(
+        middlewareContext,
+        next,
+      )
+      if (result instanceof Promise) {
+        pending = result
+        return result
+      }
+
+      return pending ?? undefined
+    }
+
+    const finished = invoke(0)
+    if (finished instanceof Promise) {
+      return finished.then((): unknown => handlerOutcome)
+    }
+
+    return handlerOutcome
   }
 
   /**
@@ -518,8 +861,71 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
       return
     }
 
+    const source =
+      session.peer?.address.hostname ??
+      session.address?.hostname ??
+      context.channel.remoteAddress
+    const allowed = handoff.allow(source)
+    if (allowed === false) {
+      PacketDispatcher.hangUp(
+        context,
+        session,
+        new Error('Too many arrival attempts'),
+      )
+      return
+    }
+
     session.beginArrival()
-    this.hold(context, this.landed(context, session, handoff, packet.token))
+    const work =
+      allowed === true
+        ? this.landed(context, session, handoff, packet.token)
+        : this.checkAndLand(context, session, handoff, packet.token, allowed)
+    this.hold(context, work, session)
+  }
+
+  /**
+   * Awaits an async arrival rate limit check before claiming the player
+   * @param context the connection
+   * @param session the player's new connection
+   * @param handoff how players move between shards
+   * @param token from their old shard
+   * @param allowed pending rate limit decision
+   */
+  private async checkAndLand(
+    context: HandlerContext,
+    session: Session<U>,
+    handoff: Handoff,
+    token: string,
+    allowed: Promise<boolean>,
+  ): Promise<void> {
+    let ok: boolean
+    try {
+      ok = await allowed
+    } catch (cause) {
+      session.finishArrival()
+      if (!session.active) return
+
+      PacketDispatcher.hangUp(
+        context,
+        session,
+        new Error('Arrival failed', { cause }),
+      )
+      return
+    }
+
+    if (!ok) {
+      session.finishArrival()
+      if (!session.active) return
+
+      PacketDispatcher.hangUp(
+        context,
+        session,
+        new Error('Too many arrival attempts'),
+      )
+      return
+    }
+
+    await this.landed(context, session, handoff, token)
   }
 
   /**
@@ -551,7 +957,16 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     }
 
     session.finishArrival()
-    if (!session.active || session.user !== null) return
+    if (!session.active) {
+      if (landing.arrived && session.user === null) {
+        session.user = landing.state as U
+        this.emit(context, session, Closed.now())
+      }
+
+      return
+    }
+
+    if (session.user !== null) return
 
     if (landing.arrived) {
       session.user = landing.state as U
@@ -657,19 +1072,32 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     session: Session | null = null,
   ): void {
     const channel = context.channel
-    const paused = channel.isActive && !PacketDispatcher.shared(channel)
+    const shared = PacketDispatcher.shared(channel)
+    const paused = channel.isActive && !shared
+    const serializePeer = shared && session !== null && session.peer !== null
 
     if (paused) channel.pauseReads()
+    if (serializePeer) session.beginWork()
     outcome.then(
       (value: unknown): void => {
-        if (paused) channel.resumeReads()
-        if (session !== null && value instanceof Blocked) {
-          this.emit(context, session, value)
+        try {
+          if (session !== null && value instanceof Blocked) {
+            this.emit(context, session, value)
+          }
+        } catch (error) {
+          context.fireExceptionCaught(error)
+        } finally {
+          if (paused) channel.resumeReads()
+          else if (serializePeer) this.drainPeer(context, session)
         }
       },
       (error: unknown): void => {
-        if (paused) channel.resumeReads()
-        context.fireExceptionCaught(error)
+        try {
+          context.fireExceptionCaught(error)
+        } finally {
+          if (paused) channel.resumeReads()
+          else if (serializePeer) this.drainPeer(context, session)
+        }
       },
     )
   }
@@ -698,7 +1126,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     }
 
     const rest = PacketDispatcher.run(listeners, 0, session, event)
-    if (rest !== null) this.hold(context, rest)
+    if (rest !== null) this.hold(context, rest, session)
   }
 
   /**
@@ -749,10 +1177,10 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
    */
   private register(handler: object, name: string, route: Route): void {
     const method: unknown = Reflect.get(handler, name)
-    const call: Bound =
-      typeof method === 'function'
-        ? (method as Route['method']).bind(handler)
-        : route.method.bind(handler)
+    const target: Route['method'] =
+      typeof method === 'function' ? (method as Route['method']) : route.method
+    const call: Bound = (session: Session, packet: unknown): unknown =>
+      target.call(handler, session, packet)
 
     const plans = Guards.shared.plans(route.method)
     if (route.event && plans.length > 0) {
@@ -767,7 +1195,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
 
         const seen = this.labels.get(base) ?? 0
         this.labels.set(base, seen + 1)
-        return plan(seen === 0 ? base : `${base}#${String(seen)}`)
+        return plan(seen === 0 ? base : `${base}#${String(seen)}`, this.slots++)
       }),
     )
     this.lastType = null
@@ -786,12 +1214,14 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
         throw new Error('Packet is already handled')
       }
 
+      this.routeNames.set(bound, base)
       this.typed.set(route.type, bound)
       return
     }
 
     const keys = this.keyed.get(route.type) ?? new Map<string | number, Bound>()
     if (keys.has(route.key)) throw new Error('Packet is already handled')
+    this.routeNames.set(bound, `${base}:${String(route.key)}`)
     keys.set(route.key, bound)
     this.keyed.set(route.type, keys)
     this.hasKeyed = true

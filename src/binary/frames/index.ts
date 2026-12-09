@@ -57,17 +57,30 @@ export class BinaryFrameCodec extends BinaryCodec {
     }
 
     if (message instanceof BinaryWebSocketFrame) {
-      throw new DecoderError('Message is out of order')
+      this.fail(context, new DecoderError('Message is out of order'))
+      return
     }
 
     if (
       message instanceof ContinuationWebSocketFrame ||
       message instanceof TextWebSocketFrame
     ) {
-      throw new DecoderError('Message is not binary')
+      this.fail(context, new DecoderError('Message is not binary'))
+      return
     }
 
     super.channelRead(context, message)
+  }
+
+  /**
+   * Resets fragment state, reports the error and closes the connection
+   * @param context the connection
+   * @param error what went wrong
+   */
+  private fail(context: HandlerContext, error: DecoderError): void {
+    this.joining = false
+    context.fireExceptionCaught(error)
+    void context.close()
   }
 
   /**

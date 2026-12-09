@@ -13,6 +13,7 @@ import {
   keyed,
   on,
   when,
+  type MiddlewareContext,
   type Session,
 } from '../../../src/index.ts'
 import { Notes } from '../../fixtures/tally/index.ts'
@@ -395,5 +396,75 @@ describe('PacketDispatcher', (): void => {
     channel.pipeline.fireChannelRead(new Step(5))
 
     expect<string[]>(combined.seen).toEqual(['jump', '5'])
+  })
+
+  test('chains sync and async middleware around matched routes with backpressure', async (): Promise<void> => {
+    const trace: string[] = []
+    const slow = new Slow()
+    const catcher = new Catcher()
+    const dispatcher = PacketDispatcher.of<unknown>()
+      .add<Slow>(slow)
+      .use(
+        (
+          context: MiddlewareContext<unknown>,
+          next: () => void | Promise<void>,
+        ): void | Promise<void> => {
+          const step = context.packet as Step
+          trace.push(`m1:before:${context.route}:${String(step.value)}`)
+          if (step.value === 0) {
+            trace.push('m1:skip')
+            return
+          }
+
+          const result = next()
+          if (result instanceof Promise) {
+            return result.then((): void => {
+              trace.push(`m1:after:${String(step.value)}`)
+            })
+          }
+
+          trace.push(`m1:after:${String(step.value)}`)
+          return
+        },
+      )
+      .use(
+        async (
+          context: MiddlewareContext<unknown>,
+          next: () => void | Promise<void>,
+        ): Promise<void> => {
+          const step = context.packet as Step
+          trace.push(`m2:before:${String(step.value)}`)
+          await Bun.sleep(2)
+          await next()
+          trace.push(`m2:after:${String(step.value)}`)
+        },
+      )
+
+    const channel = quietChannel()
+    channel.pipeline
+      .addLast<PacketDispatcher>('dispatcher', dispatcher)
+      .addLast<Catcher>('catcher', catcher)
+    channel.activate()
+
+    channel.receive(new Step(0), 1)
+    channel.receive(new Step(1), 1)
+    channel.receive(new Step(2), 1)
+    while (slow.done.length < 2) await Bun.sleep(1)
+    await Bun.sleep(2)
+
+    expect<number[]>(slow.done).toEqual([1, 2])
+    expect<string[]>(trace).toEqual([
+      'm1:before:Slow.step:0',
+      'm1:skip',
+      'm1:before:Slow.step:1',
+      'm2:before:1',
+      'm2:after:1',
+      'm1:after:1',
+      'm1:before:Slow.step:2',
+      'm2:before:2',
+      'm2:after:2',
+      'm1:after:2',
+    ])
+    expect<string[]>(catcher.errors).toEqual([])
   })
 })

@@ -2,6 +2,7 @@ import {
   AttributeKey,
   ByteBuf,
   ByteToMessageDecoder,
+  DecoderError,
   EncoderError,
   type Channel,
   type DecoderOptions,
@@ -9,6 +10,7 @@ import {
   type OutboundHandler,
 } from '@netifyjs/netify'
 
+import { Invalid } from '../dispatch/event/index.ts'
 import type { Handoff } from '../handoff/terms/index.ts'
 import type { Handshake } from '../handshake/terms/index.ts'
 import type { DirectWriter, Protocol } from '../protocol/index.ts'
@@ -30,7 +32,7 @@ export abstract class PacketCodec<O = unknown>
   /**
    * The protocol that knows the wire format
    */
-  protected readonly protocol: Protocol
+  public readonly protocol: Protocol
 
   /**
    * Writes some packets straight into the outbound bytes, or null
@@ -48,16 +50,24 @@ export abstract class PacketCodec<O = unknown>
   private produced: readonly O[]
 
   /**
+   * Cumulative invalid inbound packets seen on this connection
+   */
+  private invalidHits: number
+
+  /**
    * @param protocol the protocol that knows the wire format
    * @param options buffering limits
    */
   protected constructor(protocol: Protocol, options: DecoderOptions = {}) {
-    super(options)
+    super(
+      options.pooled === undefined ? { ...options, pooled: false } : options,
+    )
 
     this.protocol = protocol
     this.direct = protocol.straight()
     this.starts = []
     this.produced = []
+    this.invalidHits = 0
   }
 
   /**
@@ -153,6 +163,68 @@ export abstract class PacketCodec<O = unknown>
     this.produced = out
     this.starts.push(start)
     out.push(packet)
+  }
+
+  /**
+   * Applies the invalid-packet policy to a failed framed stream packet
+   * @param error decode error raised for the frame
+   * @param raw copy of the offending frame payload bytes
+   * @param start reader index where the frame began
+   * @param out decoded output batch
+   * @param framed whether a stream length header precedes the payload
+   */
+  protected handleStreamInvalid(
+    error: DecoderError,
+    raw: Uint8Array,
+    start: number,
+    out: O[],
+    framed: boolean,
+  ): void {
+    const policy = this.protocol.policyFor(raw, framed)
+    if (policy.action === 'close') throw error
+
+    this.invalidHits += 1
+    const count = this.invalidHits
+    if (policy.action === 'emit') {
+      this.push(out, Invalid.of(error, raw, count) as O, start)
+    }
+
+    if (policy.maxPerSession > 0 && count >= policy.maxPerSession) {
+      throw new DecoderError('Too many invalid packets')
+    }
+  }
+
+  /**
+   * Applies the invalid-packet policy to a single WebSocket message, returning a fatal error or null
+   * @param context the connection
+   * @param error decode error raised for the message
+   * @param raw copy of the offending message payload bytes
+   * @param framed whether a stream length header precedes the payload
+   */
+  protected handleMessageInvalid(
+    context: HandlerContext,
+    error: unknown,
+    raw: Uint8Array,
+    framed: boolean,
+  ): DecoderError | null {
+    if (!(error instanceof DecoderError)) {
+      return new DecoderError('Decoding failed', { cause: error })
+    }
+
+    const policy = this.protocol.policyFor(raw, framed)
+    if (policy.action === 'close') return error
+
+    this.invalidHits += 1
+    const count = this.invalidHits
+    if (policy.action === 'emit') {
+      context.fireChannelRead(Invalid.of(error, raw, count))
+    }
+
+    if (policy.maxPerSession > 0 && count >= policy.maxPerSession) {
+      return new DecoderError('Too many invalid packets')
+    }
+
+    return null
   }
 
   /**

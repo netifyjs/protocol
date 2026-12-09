@@ -168,22 +168,28 @@ export class XmlShape {
    * A plain value tree as elements
    * @param name the element's name
    * @param value a string, a list or a plain object
+   * @param depth current nesting level
    */
-  public static write(name: string, value: unknown): string {
+  public static write(name: string, value: unknown, depth = 0): string {
     if (typeof value === 'string') {
       return `<${name}>${XmlShape.escape(value)}</${name}>`
     }
 
+    if (depth >= XmlShape.deepest) {
+      throw new EncoderError('Value is too deep')
+    }
+
+    const next = depth + 1
     let inner = ''
     if (value instanceof TreeTag) {
-      inner = XmlShape.write(`_${String(value.index)}`, value.value)
+      inner = XmlShape.write(`_${String(value.index)}`, value.value, next)
     } else if (Array.isArray(value)) {
       for (const item of value as unknown[]) {
-        inner += XmlShape.write('item', item)
+        inner += XmlShape.write('item', item, next)
       }
     } else {
       const record = value as Record<string, unknown>
-      for (const key in record) inner += XmlShape.write(key, record[key])
+      for (const key in record) inner += XmlShape.write(key, record[key], next)
     }
 
     return `<${name}>${inner}</${name}>`

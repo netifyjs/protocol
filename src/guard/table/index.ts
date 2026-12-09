@@ -26,7 +26,7 @@ export type Guard = (session: Session, packet: unknown) => Verdict
 /**
  * Builds a guard for one handler
  */
-export type GuardPlan = (label: string) => Guard
+export type GuardPlan = (label: string, slot?: number) => Guard
 
 /**
  * Decorator that puts a guard in front of a handler
@@ -36,7 +36,7 @@ export type GuardDecorator<P> = <
   S extends Session,
   Q extends P,
 >(
-  method: (this: T, session: S, packet: Q) => void | Promise<void>,
+  method: (this: T, session: S, packet: Q) => unknown,
   context: ClassMethodDecoratorContext<T>,
 ) => void
 
@@ -84,7 +84,7 @@ export class Guards {
    */
   public decorator<P>(plan: GuardPlan): GuardDecorator<P> {
     return <T extends object, S extends Session, Q extends P>(
-      method: (this: T, session: S, packet: Q) => void | Promise<void>,
+      method: (this: T, session: S, packet: Q) => unknown,
     ): void => {
       const plans = this.table.get(method) ?? []
       plans.unshift(plan)

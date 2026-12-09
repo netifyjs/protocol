@@ -3,6 +3,26 @@ import { ByteBuf, EncoderError, type Endian } from '@netifyjs/netify'
 import type { PrefixSize } from '../../field/text/index.ts'
 
 /**
+ * Writes UTF-8 straight into a byte array
+ */
+type Utf8Write = (
+  this: Uint8Array,
+  text: string,
+  offset: number,
+  length: number,
+) => number
+
+/**
+ * Where Bun keeps its native UTF-8 writer
+ */
+type Utf8Source = {
+  /**
+   * Writes text at an offset
+   */
+  readonly utf8Write: Utf8Write
+}
+
+/**
  * Writes the fields of one packet into its own reused buffer or into room made for it
  * @class
  */
@@ -17,9 +37,11 @@ export class PacketWriter {
   }
 
   /**
-   * Turns text that isn't plain ASCII into UTF-8
+   * Bun's native UTF-8 writer on plain byte arrays
    */
-  private static readonly encoder: TextEncoder = new TextEncoder()
+  private static readonly utf8Write: Utf8Write = (
+    Buffer.prototype as unknown as Utf8Source
+  ).utf8Write
 
   /**
    * Most bytes one packet can take
@@ -100,6 +122,14 @@ export class PacketWriter {
    */
   public copy(): Uint8Array {
     return this.own.slice(0, this.position)
+  }
+
+  /**
+   * Zero-copy view of bytes written into its own buffer from an offset
+   * @param start first byte offset
+   */
+  public slice(start = 0): Uint8Array {
+    return this.own.subarray(start, this.position)
   }
 
   /**
@@ -255,6 +285,11 @@ export class PacketWriter {
    * @param value a count or id
    */
   public varUint(value: number): this {
+    if (value >= 0 && value < 0x80 && (value | 0) === value) {
+      this.buffer[this.room(1)] = value
+      return this
+    }
+
     if (!Number.isSafeInteger(value) || value < 0) {
       throw new EncoderError('Varint is out of range')
     }
@@ -331,8 +366,13 @@ export class PacketWriter {
       return this
     }
 
-    const encoded = PacketWriter.encoder.encode(value)
-    return this.size(prefix, encoded.length).bytes(encoded)
+    const byteLength = Buffer.byteLength(value)
+    const wideAt = this.room(prefix + byteLength)
+    PacketWriter.utf8Write.call(this.buffer, value, wideAt + prefix, byteLength)
+    this.position = wideAt
+    this.size(prefix, byteLength)
+    this.position = wideAt + prefix + byteLength
+    return this
   }
 
   /**

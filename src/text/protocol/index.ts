@@ -5,6 +5,7 @@ import {
   type DecoderOptions,
 } from '@netifyjs/netify'
 
+import type { InvalidOptions } from '../../invalid/index.ts'
 import { Protocol, type DirectWriter, type Role } from '../../protocol/index.ts'
 import { TextCodec } from '../codec/index.ts'
 import { TextFrameCodec } from '../frames/index.ts'
@@ -32,6 +33,11 @@ export type TextFraming = {
    * Which end this is, the server by default
    */
   readonly role?: Role
+
+  /**
+   * Policy for invalid framed inbound packets
+   */
+  readonly invalid?: InvalidOptions
 }
 
 /**
@@ -45,13 +51,23 @@ type Utf8Write = (
 ) => number
 
 /**
- * Where Bun keeps its UTF-8 writer
+ * Reads UTF-8 bytes from a range of a byte array
+ */
+type Utf8Slice = (this: Uint8Array, start?: number, end?: number) => string
+
+/**
+ * Where Bun keeps its UTF-8 helpers
  */
 type Utf8Source = {
   /**
    * Writes text as UTF-8 at an offset
    */
   readonly utf8Write: Utf8Write
+
+  /**
+   * Decodes a byte slice as UTF-8
+   */
+  readonly utf8Slice: Utf8Slice
 }
 
 /**
@@ -75,6 +91,13 @@ export abstract class TextProtocol extends Protocol {
   protected static readonly utf8Write: Utf8Write = (
     Buffer.prototype as Utf8Source
   ).utf8Write
+
+  /**
+   * Bun's native UTF-8 slice reader
+   */
+  protected static readonly utf8Slice: Utf8Slice = (
+    Buffer.prototype as Utf8Source
+  ).utf8Slice
 
   /**
    * Most bytes a packet takes before its delimiter
@@ -106,7 +129,7 @@ export abstract class TextProtocol extends Protocol {
    * @param delimiter what ends each packet by default
    */
   protected constructor(framing: TextFraming, delimiter: Delimiter) {
-    super(framing.role ?? 'server')
+    super(framing.role ?? 'server', framing.invalid)
 
     const maxFrameLength =
       framing.maxFrameLength ?? TextProtocol.defaultMaxFrameLength
@@ -142,13 +165,33 @@ export abstract class TextProtocol extends Protocol {
   public encode(packet: unknown): Uint8Array | null {
     const text = this.formatted(packet)
     if (text === null) return null
-
-    const bytes = TextProtocol.encoder.encode(text + this.tail)
-    if (bytes.length - 1 > this.maxFrameLength) {
+    if (Buffer.byteLength(text) > this.maxFrameLength) {
       throw new EncoderError('Packet is too large')
     }
 
-    return bytes
+    return TextProtocol.encoder.encode(text + this.tail)
+  }
+
+  /**
+   * A packet's UTF-8 bytes without its delimiter, or null for anything else
+   * @param packet what's being sent
+   */
+  public encodeBody(packet: unknown): Uint8Array | null {
+    const text = this.text(packet)
+    return text === null ? null : TextProtocol.encoder.encode(text)
+  }
+
+  /**
+   * Reads one whole packet straight off UTF-8 bytes without its delimiter
+   * @param bytes backing array
+   * @param start first byte of the packet
+   * @param end index just past the packet
+   */
+  public decodeBytes(bytes: Uint8Array, start: number, end: number): object {
+    const fast = this.parseBytes(bytes, start, end)
+    if (fast !== null) return fast
+
+    return this.message(TextProtocol.utf8Slice.call(bytes, start, end))
   }
 
   /**
@@ -260,7 +303,18 @@ export abstract class TextProtocol extends Protocol {
     }
 
     const start = input.arrayOffset + input.readerIndex
-    const fast = this.parseBytes(input.array, start, start + size)
+    const bytes = input.array
+    let contentEnd = start + size
+    if (this.delimiter === 0x0a && bytes[contentEnd - 1] === 0x0d) {
+      if (size === 1) {
+        input.skipBytes(2)
+        return null
+      }
+
+      contentEnd -= 1
+    }
+
+    const fast = this.parseBytes(bytes, start, contentEnd)
     if (fast !== null) {
       input.skipBytes(size + 1)
       return fast
@@ -274,7 +328,7 @@ export abstract class TextProtocol extends Protocol {
   }
 
   /**
-   * Fast-path byte parser for one packet without its delimiter, or null
+   * Reads one packet straight off raw bytes without its delimiter, or null
    * @param bytes backing array
    * @param start first byte of the packet
    * @param end index just past the packet

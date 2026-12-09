@@ -122,32 +122,68 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
     let count = 0
 
     if (this.streams.size > 0) {
-      if (skipped === null) {
-        count += this.streams.broadcast(bytes, null)
-      } else {
-        for (const channel of this.streams) {
-          if (channel === skipped) continue
-
-          channel.send(bytes)
-          count += 1
-        }
-      }
+      count +=
+        skipped === null
+          ? this.streams.broadcast(bytes, null)
+          : this.streams.broadcastExcept(bytes, skipped)
     }
 
     if (this.messages.size > 0) {
+      let lastCodecClass: unknown = null
+      let lastFrame: unknown = null
+      let frames: Map<unknown, unknown> | null = null
+
       for (const channel of this.messages) {
         if (channel === skipped) continue
 
         const codec = PacketCodec.on(channel)
-        channel.writeAndFlush(codec === null ? bytes : codec.frame(bytes))
+        if (codec === null) {
+          channel.writeAndFlush(bytes)
+          count += 1
+          continue
+        }
+
+        const codecClass: unknown = codec.constructor
+        let framed: unknown
+        const cached = frames === null ? undefined : frames.get(codecClass)
+        if (codecClass === lastCodecClass) {
+          framed = lastFrame
+        } else if (cached !== undefined) {
+          framed = cached
+        } else {
+          framed = codec.frame(bytes)
+          if (lastCodecClass === null) {
+            lastCodecClass = codecClass
+            lastFrame = framed
+          } else {
+            frames ??= new Map<unknown, unknown>([[lastCodecClass, lastFrame]])
+            frames.set(codecClass, framed)
+          }
+        }
+
+        channel.writeAndFlush(framed)
         count += 1
       }
     }
 
     if (this.peers.size > 0) {
+      let lastChannel: unknown = null
+      let lastCodec: ReliableCodec | null = null
+      let lastLane = 0
+
       for (const session of this.peers) {
         if (session === except) continue
-        if (PacketGroup.relay(session, packet, bytes)) count += 1
+
+        const channel = session.channel
+        if (channel !== lastChannel) {
+          lastChannel = channel
+          lastCodec = ReliableCodec.on(channel)
+          lastLane = lastCodec === null ? 0 : lastCodec.laneOf(packet)
+        }
+
+        if (lastCodec !== null && PacketGroup.relay(session, lastLane, bytes)) {
+          count += 1
+        }
       }
     }
 
@@ -155,21 +191,108 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
   }
 
   /**
+   * Encodes a packet once and sends it to members matching a predicate
+   * @param packet what matching members hear
+   * @param predicate chooses which members receive the packet
+   */
+  public sendWhere(
+    packet: object,
+    predicate: (session: Session<U>) => boolean,
+  ): void {
+    let bytes: Uint8Array | null = null
+    const encode = (): Uint8Array => {
+      if (bytes !== null) return bytes
+
+      bytes = this.protocol.encode(packet)
+      if (bytes === null) throw new EncoderError('Packet is unknown')
+
+      return bytes
+    }
+
+    if (this.streams.size > 0) {
+      for (const channel of this.streams) {
+        if (!predicate(Session.of<U>(channel))) continue
+
+        channel.send(encode())
+      }
+    }
+
+    if (this.messages.size > 0) {
+      let lastCodecClass: unknown = null
+      let lastFrame: unknown = null
+      let frames: Map<unknown, unknown> | null = null
+
+      for (const channel of this.messages) {
+        if (!predicate(Session.of<U>(channel))) continue
+
+        const encoded = encode()
+        const codec = PacketCodec.on(channel)
+        if (codec === null) {
+          channel.writeAndFlush(encoded)
+          continue
+        }
+
+        const codecClass: unknown = codec.constructor
+        let framed: unknown
+        const cached = frames === null ? undefined : frames.get(codecClass)
+        if (codecClass === lastCodecClass) {
+          framed = lastFrame
+        } else if (cached !== undefined) {
+          framed = cached
+        } else {
+          framed = codec.frame(encoded)
+          if (lastCodecClass === null) {
+            lastCodecClass = codecClass
+            lastFrame = framed
+          } else {
+            frames ??= new Map<unknown, unknown>([[lastCodecClass, lastFrame]])
+            frames.set(codecClass, framed)
+          }
+        }
+
+        channel.writeAndFlush(framed)
+      }
+    }
+
+    if (this.peers.size > 0) {
+      let lastChannel: unknown = null
+      let lastCodec: ReliableCodec | null = null
+      let lastLane = 0
+
+      for (const session of this.peers) {
+        if (!predicate(session)) continue
+
+        const encoded = encode()
+        const channel = session.channel
+        if (channel !== lastChannel) {
+          lastChannel = channel
+          lastCodec = ReliableCodec.on(channel)
+          lastLane = lastCodec === null ? 0 : lastCodec.laneOf(packet)
+        }
+
+        if (lastCodec !== null) {
+          PacketGroup.relay(session, lastLane, encoded)
+        }
+      }
+    }
+  }
+
+  /**
    * Hands a peer the encoded packet, hanging up on one too far behind to take it
    * @param session a reliable UDP peer
-   * @param packet what everyone hears
+   * @param lane which lane the packet goes out on
    * @param bytes the packet, encoded once for everyone
    */
   private static relay(
     session: Session,
-    packet: object,
+    lane: number,
     bytes: Uint8Array,
   ): boolean {
-    const codec = ReliableCodec.on(session.channel)
-    if (codec === null) return false
+    const peer = session.peer
+    if (peer === null) return false
 
     try {
-      codec.deliver(session, packet, bytes)
+      peer.send(lane, bytes)
     } catch (error) {
       if (
         !(error instanceof RangeError) ||

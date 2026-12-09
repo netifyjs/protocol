@@ -505,3 +505,116 @@ test('refuses custom list items that read nothing and validators that are async'
   ).toBe('Check is async')
   await Bun.sleep(1)
 })
+
+test('packs quantised floats into fixed widths across all four formats', (): void => {
+  /**
+   * Coordinates packed at 8, 12 and 20 bit precision
+   * @class
+   */
+  class Pose extends Packet.of({
+    yaw: Field.quantized({
+      /**
+       * Minimum angle
+       */
+      min: 0,
+      /**
+       * Maximum angle
+       */
+      max: 360,
+      /**
+       * Eight bit precision
+       */
+      bits: 8,
+    }),
+    pitch: Field.quantized({
+      /**
+       * Minimum pitch
+       */
+      min: -90,
+      /**
+       * Maximum pitch
+       */
+      max: 90,
+      /**
+       * Twelve bit precision
+       */
+      bits: 12,
+    }),
+    x: Field.quantized({
+      /**
+       * Minimum position
+       */
+      min: -1024,
+      /**
+       * Maximum position
+       */
+      max: 1024,
+      /**
+       * Twenty bit precision
+       */
+      bits: 20,
+    }),
+  }) {}
+
+  const binary = BinaryProtocol.of({ length: 2, opcode: 1 }).add<Pose>(1, Pose)
+  const msgpack = MessagePackProtocol.of().add<Pose>('pose', Pose)
+  const json = JsonProtocol.of().add<Pose>('pose', Pose)
+  const xml = XmlProtocol.of().add<Pose>('pose', Pose)
+
+  const input = Pose.of({ yaw: 180.5, pitch: -120, x: 512.125 })
+  const encodedBinary = binary.encode(input)
+  if (encodedBinary === null) throw new Error('Packet did not encode')
+
+  expect<number>(encodedBinary.length).toBe(2 + 1 + 1 + 2 + 4)
+
+  const expected = binary.decode(ByteBuf.wrap(encodedBinary)) as Pose
+  expect<number>(expected.pitch).toBe(-90)
+  expect<number>(Math.abs(expected.yaw - 180.5)).toBeLessThan(2)
+  expect<number>(Math.abs(expected.x - 512.125)).toBeLessThan(0.01)
+
+  for (const format of [msgpack, json, xml]) {
+    expect<unknown>(trip(format, input)).toEqual(expected)
+  }
+
+  expect<unknown>(
+    json.decode(
+      ByteBuf.wrap(
+        new TextEncoder().encode(
+          '{"type":"pose","yaw":999,"pitch":-999,"x":9999}\n',
+        ),
+      ),
+    ),
+  ).toEqual(Pose.of({ yaw: 360, pitch: -90, x: 1024 }))
+
+  const overflowStep = encodedBinary.slice()
+  overflowStep[4] = 0xff
+  overflowStep[5] = 0xff
+  expect<string | null>(
+    failure((): unknown => binary.decode(ByteBuf.wrap(overflowStep))),
+  ).toBe('Number is out of range')
+
+  expect<string | null>(
+    failure((): unknown =>
+      binary.encode(Pose.of({ yaw: Number.NaN, pitch: 0, x: 0 })),
+    ),
+  ).toBe('Number is not finite')
+
+  expect<string | null>(
+    failure((): unknown =>
+      Field.quantized({
+        /**
+         * Invalid empty range min
+         */
+        min: 10,
+        /**
+         * Invalid empty range max
+         */
+        max: 10,
+        /**
+         * Eight bit precision
+         */
+        bits: 8,
+      }),
+    ),
+  ).toBe('Range is empty')
+})

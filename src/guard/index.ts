@@ -4,6 +4,12 @@ export { Clock } from './clock/index.ts'
 export { RateLimit } from './limit/index.ts'
 export type { LimitOptions, LimitStore, LimitWindow } from './limit/index.ts'
 export { MemoryLimitStore } from './memory/index.ts'
+export { RedisLimitStore } from './redis/index.ts'
+export type {
+  RedisLimitClient,
+  RedisLimitFailure,
+  RedisLimitStoreOptions,
+} from './redis/index.ts'
 export { Guards, guard, limit } from './table/index.ts'
 export type {
   Guard,

@@ -11,7 +11,9 @@ import {
 import { decode, encode } from '@msgpack/msgpack'
 
 import {
+  Field,
   MessagePackProtocol,
+  Packet,
   type MessagePackFrameCodec,
 } from '../../src/index.ts'
 import { MessagePackReader } from '../../src/msgpack/reader/index.ts'
@@ -23,6 +25,7 @@ import {
   sample,
   serve,
   trickle,
+  values,
 } from '../fixtures/packets/index.ts'
 import { Notes } from '../fixtures/tally/index.ts'
 import { Wire } from '../fixtures/wire/index.ts'
@@ -245,4 +248,115 @@ test('reads and writes what another MessagePack library does', (): void => {
   expect<() => unknown>((): unknown =>
     reader.read(new Uint8Array([0x82, 0xa1, 0x61, 0x01, 0xa1, 0x61, 0x02])),
   ).toThrow('Key is repeated')
+
+  const capped = new MessagePackWriter(16)
+  expect<() => unknown>((): unknown =>
+    capped.write({ text: 'a'.repeat(32) }),
+  ).toThrow('Frame is too large')
+})
+
+test('compiles extended MessagePack types including map16, str32, bigints, tuples and maps', (): void => {
+  const wide = MessagePackProtocol.of({
+    length: 4,
+    maxFrameLength: 128 * 1024,
+  })
+    .add<Sample>('sample', Sample)
+    .add<Chat>('chat', Chat)
+
+  const encodedSample = wide.encode(sample) ?? new Uint8Array()
+  expect<unknown>(wide.decode(ByteBuf.wrap(encodedSample))).toEqual(sample)
+
+  const bigString = 'x'.repeat(70_000)
+  const bigPacket = Sample.of({ ...values, text: bigString })
+  const bigWire = wide.encode(bigPacket) ?? new Uint8Array()
+  expect<unknown>(wide.decode(ByteBuf.wrap(bigWire))).toEqual(bigPacket)
+})
+
+test('strips unknown MessagePack fields under strip mode and rejects duplicate and prototype keys', (): void => {
+  /**
+   * Inner detail packet
+   * @class
+   */
+  class Detail extends Packet.of({ count: Field.uint16() }) {}
+
+  /**
+   * Outer packet holding a nested detail
+   * @class
+   */
+  class Envelope extends Packet.of({
+    name: Field.string({ max: 16 }),
+    detail: Field.packet<Detail>(Detail),
+  }) {}
+
+  const stripping = MessagePackProtocol.of({
+    /**
+     * Strip undeclared keys for forward compatibility
+     */
+    unknownFields: 'strip',
+  }).add<Envelope>('env', Envelope)
+
+  const known = Envelope.of({ name: 'ada', detail: Detail.of({ count: 5 }) })
+  const canonical = stripping.encode(known) ?? new Uint8Array()
+  expect<unknown>(stripping.decode(ByteBuf.wrap(canonical))).toEqual(known)
+
+  const forward = encode({
+    /**
+     * Packet name
+     */
+    type: 'env',
+    /**
+     * Known string field
+     */
+    name: 'ada',
+    /**
+     * Unknown top-level field
+     */
+    future: 99,
+    /**
+     * Nested packet with unknown field
+     */
+    detail: {
+      /**
+       * Known nested count
+       */
+      count: 5,
+      /**
+       * Unknown nested field
+       */
+      extra: true,
+    },
+  })
+  expect<unknown>(stripping.read(forward)).toEqual(known)
+
+  const duplicate = new Uint8Array([
+    0x83, 0xa4, 0x74, 0x79, 0x70, 0x65, 0xa3, 0x65, 0x6e, 0x76, 0xa4, 0x6e,
+    0x61, 0x6d, 0x65, 0xa1, 0x61, 0xa4, 0x6e, 0x61, 0x6d, 0x65, 0xa1, 0x62,
+  ])
+  expect<() => unknown>((): unknown => stripping.read(duplicate)).toThrow(
+    'Key is repeated',
+  )
+
+  for (const dangerous of ['__proto__', 'constructor', 'prototype']) {
+    const encoder = new TextEncoder()
+    const keyBytes = encoder.encode(dangerous)
+    const body = new Uint8Array(
+      1 + 5 + 4 + 5 + 4 + 1 + keyBytes.length + 1 + 7 + 1 + 6 + 1,
+    )
+    let at = 0
+    body[at++] = 0x84
+    body.set([0xa4, 0x74, 0x79, 0x70, 0x65, 0xa3, 0x65, 0x6e, 0x76], at)
+    at += 9
+    body.set([0xa4, 0x6e, 0x61, 0x6d, 0x65, 0xa3, 0x61, 0x64, 0x61], at)
+    at += 9
+    body[at++] = 0xa0 | keyBytes.length
+    body.set(keyBytes, at)
+    at += keyBytes.length
+    body[at++] = 1
+    body.set([0xa6, 0x64, 0x65, 0x74, 0x61, 0x69, 0x6c, 0x81], at)
+    at += 8
+    body.set([0xa5, 0x63, 0x6f, 0x75, 0x6e, 0x74, 5], at)
+    expect<() => unknown>((): unknown => stripping.read(body)).toThrow(
+      'Key is invalid',
+    )
+  }
 })
