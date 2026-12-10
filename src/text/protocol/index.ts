@@ -81,11 +81,6 @@ export abstract class TextProtocol extends Protocol {
   public static readonly defaultMaxFrameLength: number = 64 * 1024
 
   /**
-   * Turns text into bytes for every connection
-   */
-  private static readonly encoder: TextEncoder = new TextEncoder()
-
-  /**
    * Bun's native UTF-8 writer, called on plain byte arrays
    */
   protected static readonly utf8Write: Utf8Write = (
@@ -108,11 +103,6 @@ export abstract class TextProtocol extends Protocol {
    * Byte that ends each packet
    */
   protected readonly delimiter: number
-
-  /**
-   * Single character string matching the delimiter
-   */
-  private readonly tail: string
 
   /**
    * Text measure made, kept for the write that follows
@@ -139,7 +129,6 @@ export abstract class TextProtocol extends Protocol {
 
     this.maxFrameLength = maxFrameLength
     this.delimiter = (framing.delimiter ?? delimiter) === 'line' ? 0x0a : 0x00
-    this.tail = this.delimiter === 0x0a ? '\n' : '\0'
     this.measured = null
     this.measuredFor = null
   }
@@ -165,11 +154,16 @@ export abstract class TextProtocol extends Protocol {
   public encode(packet: unknown): Uint8Array | null {
     const text = this.formatted(packet)
     if (text === null) return null
-    if (Buffer.byteLength(text) > this.maxFrameLength) {
+
+    const size = Buffer.byteLength(text)
+    if (size > this.maxFrameLength) {
       throw new EncoderError('Packet is too large')
     }
 
-    return TextProtocol.encoder.encode(text + this.tail)
+    const bytes = new Uint8Array(size + 1)
+    if (size > 0) TextProtocol.utf8Write.call(bytes, text, 0, size)
+    bytes[size] = this.delimiter
+    return bytes
   }
 
   /**
@@ -177,8 +171,17 @@ export abstract class TextProtocol extends Protocol {
    * @param packet what's being sent
    */
   public encodeBody(packet: unknown): Uint8Array | null {
-    const text = this.text(packet)
-    return text === null ? null : TextProtocol.encoder.encode(text)
+    const text = this.format(packet)
+    if (text === null) return null
+
+    const size = Buffer.byteLength(text)
+    if (size > this.maxFrameLength) {
+      throw new EncoderError('Packet is too large')
+    }
+
+    const bytes = new Uint8Array(size)
+    if (size > 0) TextProtocol.utf8Write.call(bytes, text, 0, size)
+    return bytes
   }
 
   /**

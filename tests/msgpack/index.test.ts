@@ -5,6 +5,7 @@ import {
   ByteBuf,
   Channel,
   ContinuationWebSocketFrame,
+  EmbeddedChannel,
   InboundHandlerAdapter,
   type HandlerContext,
 } from '@netifyjs/netify'
@@ -371,5 +372,39 @@ test('strips unknown MessagePack fields under strip mode and rejects duplicate a
     expect<() => unknown>((): unknown => stripping.read(body)).toThrow(
       'Key is invalid',
     )
+  }
+})
+
+test('stitches straddling MessagePack frames and ignores inherited keys in MessagePackWriter', (): void => {
+  const protocol = MessagePackProtocol.of({ length: 2 }).add<Chat>('chat', Chat)
+  const first = protocol.encode(Chat.of({ room: 1, text: 'one' }))
+  const second = protocol.encode(Chat.of({ room: 2, text: 'two' }))
+  if (first === null || second === null) {
+    throw new Error('Chat packets did not encode')
+  }
+
+  const combined = joined(first, second)
+  const channel = EmbeddedChannel.of(protocol.codec())
+  channel.writeInbound(combined.subarray(0, 1))
+  channel.writeInbound(combined.subarray(1))
+
+  expect<Chat | null>(channel.readInbound<Chat>()).toEqual(
+    Chat.of({ room: 1, text: 'one' }),
+  )
+  expect<Chat | null>(channel.readInbound<Chat>()).toEqual(
+    Chat.of({ room: 2, text: 'two' }),
+  )
+
+  const writer = new MessagePackWriter()
+  Object.defineProperty(Object.prototype, '__netifyTestProtoKey', {
+    value: 'polluted',
+    enumerable: true,
+    configurable: true,
+  })
+  try {
+    const encoded = writer.write({ room: 7 })
+    expect<unknown>(decode(encoded)).toEqual({ room: 7 })
+  } finally {
+    delete (Object.prototype as Record<string, unknown>)['__netifyTestProtoKey']
   }
 })

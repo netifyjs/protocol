@@ -595,5 +595,74 @@ describe('PacketDispatcher', (): void => {
     }
 
     expect<number[]>(decoded).toEqual([20, 30, 40])
+    expect<number[]>(session.meters).toEqual([])
+    session.meters.push(42)
+    expect<number[]>(session.meters).toEqual([42])
+  })
+
+  test('runs pre-composed 1, 2 and 3 middleware layers and blocks repeated next calls', (): void => {
+    const order: string[] = []
+    const makeLayer =
+      (name: string) =>
+      (
+        context: MiddlewareContext<unknown>,
+        next: () => void | Promise<void>,
+      ): void | Promise<void> => {
+        order.push(`${name}:in:${context.route}`)
+        const result = next()
+        if (result instanceof Promise) {
+          return result.then((): void => {
+            order.push(`${name}:out`)
+          })
+        }
+
+        order.push(`${name}:out`)
+        return
+      }
+
+    for (const count of [1, 2, 3]) {
+      order.length = 0
+      const handler = new First()
+      const dispatcher = PacketDispatcher.of<unknown>().add<First>(handler)
+      for (let index = 1; index <= count; index++) {
+        dispatcher.use(makeLayer(`m${String(index)}`))
+      }
+
+      const channel = quietChannel()
+      channel.pipeline.addLast<PacketDispatcher>('dispatcher', dispatcher)
+      channel.activate()
+      channel.pipeline.fireChannelRead(new Ping())
+
+      const expected: string[] = []
+      for (let index = 1; index <= count; index++) {
+        expected.push(`m${String(index)}:in:First.ping`)
+      }
+
+      for (let index = count; index >= 1; index--) {
+        expected.push(`m${String(index)}:out`)
+      }
+
+      expect<string[]>(order).toEqual(expected)
+    }
+
+    const catcher = new Catcher()
+    const badDispatcher = PacketDispatcher.of<unknown>()
+      .add<First>(new First())
+      .use(
+        (
+          _context: MiddlewareContext<unknown>,
+          next: () => void | Promise<void>,
+        ): void => {
+          void next()
+          void next()
+        },
+      )
+    const badChannel = quietChannel()
+    badChannel.pipeline
+      .addLast<PacketDispatcher>('dispatcher', badDispatcher)
+      .addLast<Catcher>('catcher', catcher)
+    badChannel.activate()
+    badChannel.pipeline.fireChannelRead(new Ping())
+    expect<string[]>(catcher.errors).toEqual(['Next is already called'])
   })
 })

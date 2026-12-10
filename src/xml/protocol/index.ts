@@ -541,14 +541,17 @@ export class XmlProtocol extends TextProtocol {
    * @param packet what's being sent
    */
   public override measure(packet: unknown): number {
+    const bypassed = this.bypassFor === packet
     this.bypassFor = null
-    const entry = this.entryForWrite(packet)
-    const fast = entry?.fastBytes ?? null
-    if (fast !== null) {
-      const room = fast.bound(packet as object)
-      if (room >= 0 && room <= 3 * this.maxFrameLength + 64) {
-        this.measuredEntry = entry
-        return room
+    if (!bypassed) {
+      const entry = this.entryForWrite(packet)
+      const fast = entry?.fastBytes ?? null
+      if (fast !== null) {
+        const room = fast.bound(packet as object)
+        if (room >= 0 && room <= 3 * this.maxFrameLength + 64) {
+          this.measuredEntry = entry
+          return room
+        }
       }
     }
 

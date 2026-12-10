@@ -19,6 +19,17 @@ import { RpcReply, RpcRequest } from '../../rpc/packets/index.ts'
 import type { AskOptions } from '../../rpc/terms/index.ts'
 
 /**
+ * A group that removes a session on disconnect
+ */
+type GroupMembership = {
+  /**
+   * Takes the session out of the group
+   * @param session who disconnected
+   */
+  remove(session: Session): boolean
+}
+
+/**
  * Pending RPC request callbacks waiting on a reply
  */
 type PendingCall = {
@@ -110,9 +121,9 @@ export class Session<U = unknown> {
   public readonly handoff: Handoff | null
 
   /**
-   * When each rate limit on this session frees up again, in ms
+   * Rate limit slots allocated on first access, or null
    */
-  public readonly meters: number[]
+  private meterSlots: number[] | null
 
   /**
    * Whether handshake, arrival or departure intercepts normal packet dispatch
@@ -148,6 +159,11 @@ export class Session<U = unknown> {
    * Whether a peer session has ended
    */
   private gone: boolean
+
+  /**
+   * Whether the Closed lifecycle event has already been emitted
+   */
+  private closedEmitted: boolean
 
   /**
    * Active async handlers running for a peer session
@@ -210,6 +226,16 @@ export class Session<U = unknown> {
   private bag: AttributeMap | null
 
   /**
+   * Active groups this session belongs to, allocated on first join, or null
+   */
+  private groups: Set<GroupMembership> | null
+
+  /**
+   * Whether session close cleanup has been wired for group memberships
+   */
+  private groupsCloseWired: boolean
+
+  /**
    * Starts with nobody logged in
    * @param channel the channel underneath
    * @param peer the reliable UDP peer, or null
@@ -235,7 +261,7 @@ export class Session<U = unknown> {
     this.handshake = handshake
     this.handoff = handoff
     this.protocol = protocol
-    this.meters = []
+    this.meterSlots = null
     this.user = null
     this.agreed = null
     this.extras = Session.noExtras
@@ -244,6 +270,7 @@ export class Session<U = unknown> {
     this.claiming = false
     this.gated = handshake !== null
     this.gone = false
+    this.closedEmitted = false
     this.work = 0
     this.queued = null
     this.nextRpcId = 0
@@ -253,6 +280,8 @@ export class Session<U = unknown> {
     this.directCodec = null
     this.directVersion = -1
     this.bag = null
+    this.groups = null
+    this.groupsCloseWired = false
     this.ending = peer === null ? null : Promise.withResolvers<undefined>()
     this.closed =
       this.ending?.promise ??
@@ -277,6 +306,8 @@ export class Session<U = unknown> {
       codec?.handoff ?? null,
       codec?.protocol ?? null,
     )
+    if (codec !== null) session.invalidHits = codec.bindInvalid(session)
+
     channel.attributes.set<Session>(Session.key, session)
     return session
   }
@@ -356,6 +387,19 @@ export class Session<U = unknown> {
    */
   public has(feature: string): boolean {
     return this.extras.has(feature)
+  }
+
+  /**
+   * When each rate limit on this session frees up again, in ms
+   */
+  public get meters(): number[] {
+    let slots = this.meterSlots
+    if (slots === null) {
+      slots = []
+      this.meterSlots = slots
+    }
+
+    return slots
   }
 
   /**
@@ -453,6 +497,25 @@ export class Session<U = unknown> {
 
     const codec = this.resolveDirectCodec()
     if (codec?.sendDirect(this.channel, packet) === true) return
+
+    this.channel.writeAndFlush(packet)
+  }
+
+  /**
+   * Sends a packet that has already been encoded and validated for the wire
+   * @param packet packet instance for framed or reliable links
+   * @param encoded pre-encoded wire bytes
+   */
+  public sendEncoded(packet: unknown, encoded: Uint8Array): void {
+    if (this.link !== null) {
+      this.link.deliver(this, packet, encoded)
+      return
+    }
+
+    if (this.resolveDirectCodec() !== null) {
+      this.channel.send(encoded)
+      return
+    }
 
     this.channel.writeAndFlush(packet)
   }
@@ -571,15 +634,33 @@ export class Session<U = unknown> {
       return Promise.reject(new Error('Request is too large'))
     }
 
-    const pending = existing ?? new Map<number, PendingCall>()
-    if (existing === null) this.pendingRpc = pending
-
     let id = (this.nextRpcId + 1) >>> 0
     if (id === 0) id = 1
-    while (pending.has(id)) {
-      id = (id + 1) >>> 0
-      if (id === 0) id = 1
+    if (existing !== null) {
+      while (existing.has(id)) {
+        id = (id + 1) >>> 0
+        if (id === 0) id = 1
+      }
     }
+
+    const envelope = RpcRequest.of({ id, body })
+    let encoded: Uint8Array | null
+    try {
+      encoded = protocol.encode(envelope)
+    } catch (cause) {
+      return Promise.reject(
+        cause instanceof Error
+          ? cause
+          : new Error('Encoding failed', { cause }),
+      )
+    }
+
+    if (encoded === null) {
+      return Promise.reject(new Error('Packet is unknown'))
+    }
+
+    const pending = existing ?? new Map<number, PendingCall>()
+    if (existing === null) this.pendingRpc = pending
 
     this.nextRpcId = id
     if (!this.rpcCloseWired) {
@@ -644,7 +725,7 @@ export class Session<U = unknown> {
     })
 
     try {
-      this.send(RpcRequest.of({ id, body }))
+      this.sendEncoded(envelope, encoded)
     } catch (cause) {
       pending.delete(id)
       cleanup()
@@ -734,6 +815,48 @@ export class Session<U = unknown> {
   public recordInvalid(): number {
     this.invalidHits += 1
     return this.invalidHits
+  }
+
+  /**
+   * Registers an active group membership for disconnect cleanup
+   * @param group group this session joined
+   */
+  public trackGroup(group: GroupMembership): void {
+    let groups = this.groups
+    if (groups === null) {
+      groups = new Set<GroupMembership>()
+      this.groups = groups
+    }
+
+    groups.add(group)
+    if (!this.groupsCloseWired) {
+      this.groupsCloseWired = true
+      void this.closed.then((): void => {
+        const active = this.groups
+        if (active === null || active.size === 0) return
+
+        this.groups = null
+        for (const member of active) member.remove(this)
+      })
+    }
+  }
+
+  /**
+   * Detaches a group membership after leaving it
+   * @param group group this session left
+   */
+  public untrackGroup(group: GroupMembership): void {
+    this.groups?.delete(group)
+  }
+
+  /**
+   * Claims single emission of the Closed lifecycle event, false if already emitted
+   */
+  public markClosed(): boolean {
+    if (this.closedEmitted) return false
+
+    this.closedEmitted = true
+    return true
   }
 
   /**

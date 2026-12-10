@@ -318,6 +318,8 @@ export class MessagePackWriter {
 
     this.count(total, 0x80, 0xde)
     for (const key in value) {
+      if (!Object.hasOwn(value, key)) continue
+
       this.string(key)
       this.value(value[key], depth + 1)
     }

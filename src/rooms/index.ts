@@ -320,6 +320,12 @@ export class PacketRooms<U = unknown> {
    * Empties every room and clears all tracked memberships
    */
   public clear(): void {
+    for (const [session, joined] of this.memberships) {
+      for (const room of joined) {
+        this.rooms.get(room)?.remove(session)
+      }
+    }
+
     this.rooms.clear()
     this.memberships.clear()
   }

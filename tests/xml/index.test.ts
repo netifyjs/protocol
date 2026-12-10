@@ -3,6 +3,7 @@ import { expect, test } from 'bun:test'
 import { ByteBuf, EmbeddedChannel } from '@netifyjs/netify'
 
 import { Field, Packet, Session, XmlProtocol } from '../../src/index.ts'
+import { XmlShape } from '../../src/xml/shape/index.ts'
 import {
   Chat,
   Sample,
@@ -189,4 +190,42 @@ test('compiles extended XML fields and rejects deep XML and bad JSON fields', ()
   const received = receiver.readInbound<Precise>()
   expect<number | undefined>(received?.value).toBe(-0.0000012345678901234567)
   expect<string | undefined>(received?.text).toBe('b'.repeat(120))
+
+  const escaped = Precise.of({
+    value: 2.5,
+    quant: -0.25,
+    text: 'a < b & c > d 🎉',
+  })
+  const originalEncode = preciseProtocol.encode.bind(preciseProtocol)
+  let fallbackEncodes = 0
+  preciseProtocol.encode = (packet: unknown): Uint8Array | null => {
+    fallbackEncodes += 1
+    return originalEncode(packet)
+  }
+
+  Session.of<unknown>(sender).send(escaped)
+  expect<number>(fallbackEncodes).toBe(0)
+  preciseProtocol.encode = originalEncode
+
+  for (;;) {
+    const chunk = sender.readOutbound()
+    if (chunk === null) break
+    if (chunk.length > 0) receiver.writeInbound(chunk)
+  }
+
+  const decodedEscaped = receiver.readInbound<Precise>()
+  expect<string | undefined>(decodedEscaped?.text).toBe(escaped.text)
+
+  Object.defineProperty(Object.prototype, '__netifyXmlProtoKey', {
+    value: 'polluted',
+    enumerable: true,
+    configurable: true,
+  })
+  try {
+    expect<string>(XmlShape.write('root', { keep: 'ok' })).toBe(
+      '<root><keep>ok</keep></root>',
+    )
+  } finally {
+    delete (Object.prototype as Record<string, unknown>)['__netifyXmlProtoKey']
+  }
 })

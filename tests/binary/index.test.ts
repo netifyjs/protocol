@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test'
 
 import {
   ByteBuf,
+  EmbeddedChannel,
   WebSocketBootstrap,
   type WebSocketChannel,
 } from '@netifyjs/netify'
@@ -515,4 +516,60 @@ test('compresses large binary frames above threshold with Zstd and blocks zip bo
   expect<() => unknown>((): unknown =>
     protocol.decode(ByteBuf.wrap(wrapCompressed(concatenated))),
   ).toThrow('Compressed frame is invalid')
+})
+
+test('sends highly-compressible binary payloads uncompressed and stitches straddling stream frames', (): void => {
+  /**
+   * Packet holding a 4 KiB binary buffer
+   * @class
+   */
+  class Chunk extends Packet.of({
+    data: Field.bytes({ max: 8192, prefix: 2 }),
+  }) {}
+
+  const compressed = BinaryProtocol.of({
+    /**
+     * Two byte frame length
+     */
+    length: 2,
+    /**
+     * One byte opcode
+     */
+    opcode: 1,
+    /**
+     * Default Zstd compression settings
+     */
+    compression: {},
+  }).add<Chunk>(1, Chunk)
+
+  const zeros = Chunk.of({ data: new Uint8Array(4096) })
+  const wire = compressed.encode(zeros)
+  if (wire === null) throw new Error('Zeros packet did not encode')
+
+  expect<number | undefined>(wire[2]).toBe(0)
+  expect<unknown>(compressed.decode(ByteBuf.wrap(wire))).toEqual(zeros)
+
+  const stream = BinaryProtocol.of({ length: 2, opcode: 1 }).add<Chat>(1, Chat)
+  const first = stream.encode(Chat.of({ room: 1, text: 'first-frame' }))
+  const second = stream.encode(Chat.of({ room: 2, text: 'second-frame' }))
+  const third = stream.encode(Chat.of({ room: 3, text: 'third-frame' }))
+  if (first === null || second === null || third === null) {
+    throw new Error('Chat packets did not encode')
+  }
+
+  const all = joined(first, second, third)
+  const channel = EmbeddedChannel.of(stream.codec())
+  channel.writeInbound(all.subarray(0, 1))
+  channel.writeInbound(all.subarray(1, first.length + 3))
+  channel.writeInbound(all.subarray(first.length + 3))
+
+  expect<Chat | null>(channel.readInbound<Chat>()).toEqual(
+    Chat.of({ room: 1, text: 'first-frame' }),
+  )
+  expect<Chat | null>(channel.readInbound<Chat>()).toEqual(
+    Chat.of({ room: 2, text: 'second-frame' }),
+  )
+  expect<Chat | null>(channel.readInbound<Chat>()).toEqual(
+    Chat.of({ room: 3, text: 'third-frame' }),
+  )
 })

@@ -13,6 +13,7 @@ import {
   Field,
   JsonProtocol,
   Packet,
+  PacketRooms,
   Session,
 } from '../../src/index.ts'
 import { Notes } from '../fixtures/tally/index.ts'
@@ -193,4 +194,43 @@ test('encodes once for matching members in sendWhere and skips encoding on empty
   expect<boolean>(captures[0]?.sent[0] instanceof TextWebSocketFrame).toBe(true)
   expect<number>(captures[1]?.sent.length ?? 0).toBe(0)
   expect<unknown>(captures[0]?.sent[0]).toBe(captures[2]?.sent[0])
+})
+
+test('ignores closed sessions and detaches retired groups on leave', async (): Promise<void> => {
+  const protocol = BinaryProtocol.of({ length: 2, opcode: 1 }).add<Score>(
+    1,
+    Score,
+  )
+  const channel = EmbeddedChannel.of(protocol.codec())
+  const session = Session.of<string>(channel)
+  const temporary = protocol.group<string>()
+  const kept = protocol.group<string>()
+
+  temporary.add(session)
+  kept.add(session)
+  expect<boolean>(temporary.remove(session)).toBe(true)
+  expect<boolean>(temporary.has(session)).toBe(false)
+  expect<boolean>(kept.has(session)).toBe(true)
+
+  const rooms = PacketRooms.of<string>({ protocol })
+  expect<boolean>(rooms.join('lobby', session)).toBe(true)
+  rooms.clear()
+  expect<number>(rooms.size).toBe(0)
+
+  const originalRemove = temporary.remove.bind(temporary)
+  let retiredRemoves = 0
+  temporary.remove = (member: Session<string>): boolean => {
+    retiredRemoves += 1
+    return originalRemove(member)
+  }
+
+  await session.close()
+  expect<number>(retiredRemoves).toBe(0)
+  expect<boolean>(kept.has(session)).toBe(false)
+  expect<number>(kept.size).toBe(0)
+
+  const fresh = protocol.group<string>()
+  fresh.add(session)
+  expect<number>(fresh.size).toBe(0)
+  expect<boolean>(fresh.has(session)).toBe(false)
 })

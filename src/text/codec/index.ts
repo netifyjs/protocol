@@ -51,6 +51,7 @@ export class TextCodec extends PacketCodec<object> {
         const end = this.text.find(input, start + this.searched)
         if (end < 0) {
           this.searched = input.readableBytes
+          this.markExhausted()
           return
         }
 
@@ -65,6 +66,7 @@ export class TextCodec extends PacketCodec<object> {
       const end = this.text.find(input, start + this.searched)
       if (end < 0) {
         this.searched = input.readableBytes
+        this.markExhausted()
         return
       }
 

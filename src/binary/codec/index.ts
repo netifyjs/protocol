@@ -17,6 +17,13 @@ export type FrameReader = Protocol & {
    * @param input bytes so far
    */
   decode(input: ByteBuf): object | null
+
+  /**
+   * Total byte size of the next frame across prefix and incoming, or -1
+   * @param prefix leftover bytes from earlier reads
+   * @param incoming newly arrived bytes
+   */
+  frameLength?(prefix: ByteBuf, incoming: ByteBuf): number
 }
 
 /**
@@ -54,7 +61,10 @@ export class BinaryCodec extends PacketCodec<object> {
       for (;;) {
         const start = input.readerIndex
         const packet = this.frames.decode(input)
-        if (packet === null) return
+        if (packet === null) {
+          this.markExhausted()
+          return
+        }
 
         this.push(out, packet, start)
       }
@@ -64,7 +74,10 @@ export class BinaryCodec extends PacketCodec<object> {
       const start = input.readerIndex
       try {
         const packet = this.frames.decode(input)
-        if (packet === null) return
+        if (packet === null) {
+          this.markExhausted()
+          return
+        }
 
         this.push(out, packet, start)
       } catch (error) {
@@ -84,5 +97,19 @@ export class BinaryCodec extends PacketCodec<object> {
         )
       }
     }
+  }
+
+  /**
+   * Total byte size of the next frame across prefix and incoming, or -1
+   * @param prefix leftover bytes from earlier reads
+   * @param incoming newly arrived bytes
+   */
+  protected override nextFrameLength(
+    prefix: ByteBuf,
+    incoming: ByteBuf,
+  ): number {
+    if (this.framed() || this.frames.frameLength === undefined) return -1
+
+    return this.frames.frameLength(prefix, incoming)
   }
 }

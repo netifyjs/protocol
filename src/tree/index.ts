@@ -915,7 +915,7 @@ export class TreeShape<P> {
         throw new DecoderError('Field is invalid', { cause })
       }
 
-      if (typeof field.wireOf(value) === 'string') {
+      if (field.wireFault(value) !== null) {
         throw new DecoderError('Field is invalid')
       }
 
@@ -936,15 +936,7 @@ export class TreeShape<P> {
   ): Write {
     const inner = TreeShape.plainWriter(field.inner, style, known)
 
-    return (value: unknown): unknown => {
-      const found = field.wireOf(value)
-      if (typeof found === 'string') throw new EncoderError(found)
-
-      const reason = field.breach(value)
-      if (reason !== null) throw new EncoderError(reason)
-
-      return inner(found.wire)
-    }
+    return (value: unknown): unknown => inner(field.toWire(value))
   }
 
   /**

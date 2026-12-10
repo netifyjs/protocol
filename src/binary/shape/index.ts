@@ -144,6 +144,26 @@ type DirectReadContext = {
 }
 
 /**
+ * Single-slot wire value cached between sizing and writing a transformed field
+ */
+type WireCache = {
+  /**
+   * Whether a validated wire value is waiting
+   */
+  has: boolean
+
+  /**
+   * Input value the cached wire form belongs to
+   */
+  input: unknown
+
+  /**
+   * Validated wire value for the input
+   */
+  wire: unknown
+}
+
+/**
  * Shared state while compiling a direct byte writer
  */
 type DirectWriteContext = {
@@ -168,12 +188,9 @@ type DirectWriteContext = {
   readonly helpers: string[]
 
   /**
-   * Check and write helper names by nested schema class
+   * Write helper name by nested schema class
    */
-  readonly helperNames: Map<
-    unknown,
-    { readonly check: string; readonly write: string }
-  >
+  readonly helperNames: Map<unknown, string>
 
   /**
    * Counter for unique helper names
@@ -327,6 +344,11 @@ export class BinaryShape<P> {
   public exact: boolean
 
   /**
+   * Per-transform caches populated during bound and cleared after writing
+   */
+  private readonly caches: WireCache[]
+
+  /**
    * @param type the packet class it builds
    */
   private constructor(type: SchemaType<P>) {
@@ -342,6 +364,18 @@ export class BinaryShape<P> {
     this.encoder = BinaryShape.unready
     this.measurer = BinaryShape.unready
     this.exact = true
+    this.caches = []
+  }
+
+  /**
+   * Clears cached transform wire values so stale entries never survive skipped or failed writes
+   */
+  public clearCaches(): void {
+    for (const cache of this.caches) {
+      cache.has = false
+      cache.input = undefined
+      cache.wire = undefined
+    }
   }
 
   /**
@@ -568,20 +602,16 @@ export class BinaryShape<P> {
       parameters,
       values,
       helpers: [],
-      helperNames: new Map<
-        unknown,
-        { readonly check: string; readonly write: string }
-      >(),
+      helperNames: new Map<unknown, string>(),
       nextHelper: 0,
     }
-    const checks: string[] =
+    const steps: string[] =
       schema.rules.length > 0
         ? [
             'const reason = schema.breach(packet)',
             'if (reason !== null) throw new Failure(reason)',
           ]
         : []
-    const writes: string[] = []
 
     for (let index = 0; index < entries.length; index++) {
       const entry = entries[index]
@@ -598,12 +628,11 @@ export class BinaryShape<P> {
       )
       if (step === null) return null
 
-      checks.push(`const ${valueName} = packet[${key}]`)
-      if (step.check.length > 0) checks.push(step.check)
-      if (step.write.length > 0) writes.push(step.write)
+      steps.push(`const ${valueName} = packet[${key}]`)
+      if (step.length > 0) steps.push(step)
     }
 
-    writes.push(
+    steps.push(
       'const total = at - offset',
       `const body = total - ${String(lengthSize)}`,
       `if (body > ${String(maxFrameLength)}) throw new Failure('Packet is too large')`,
@@ -631,8 +660,7 @@ export class BinaryShape<P> {
       [
         'return function fastWrite(packet, target, offset) {',
         ...preamble,
-        ...checks,
-        ...writes,
+        ...steps,
         '}',
       ].join('\n'),
     )
@@ -1329,7 +1357,7 @@ export class BinaryShape<P> {
     value: string,
     tag: string,
     context: DirectWriteContext,
-  ): { readonly check: string; readonly write: string } | null {
+  ): string | null {
     const little = context.little
     const parameters = context.parameters
     const values = context.values
@@ -1342,63 +1370,67 @@ export class BinaryShape<P> {
       parameters.push(owner)
       values.push(field)
     }
-    const withRule = (step: {
-      readonly check: string
-      readonly write: string
-    }): { readonly check: string; readonly write: string } => {
-      if (field.rules.length === 0) return step
+    const ruleLines = (): string[] => {
+      if (field.rules.length === 0) return []
 
       bindField()
-      const ruleCheck = `const rr_${tag} = ${owner}.breach(${value})\nif (rr_${tag} !== null) throw new Failure(rr_${tag})`
-      return {
-        check:
-          step.check.length === 0 ? ruleCheck : `${step.check}\n${ruleCheck}`,
-        write: step.write,
-      }
+      return [
+        `const rr_${tag} = ${owner}.breach(${value})`,
+        `if (rr_${tag} !== null) throw new Failure(rr_${tag})`,
+      ]
+    }
+    const fuse = (check: string, write: string): string => {
+      const lines: string[] = []
+      if (check.length > 0) lines.push(check)
+
+      lines.push(...ruleLines())
+      if (write.length > 0) lines.push(write)
+
+      return lines.join('\n')
     }
 
     if (field instanceof NumberField) {
       bindField()
       const check = `if (${BinaryShape.numberCheck(field, value)}) throw new Failure(${owner}.refusal(${value}) ?? 'Number is invalid')`
       if (field.kind === 'float32') {
-        return withRule({
+        return fuse(
           check,
-          write: [
+          [
             `sv.setFloat32(0, ${value}, ${String(little)})`,
             'target[at] = sb[0]; target[at + 1] = sb[1]; target[at + 2] = sb[2]; target[at + 3] = sb[3]',
             'at += 4',
           ].join('\n'),
-        })
+        )
       }
 
       if (field.kind === 'float64') {
-        return withRule({
+        return fuse(
           check,
-          write: [
+          [
             `sv.setFloat64(0, ${value}, ${String(little)})`,
             'target[at] = sb[0]; target[at + 1] = sb[1]; target[at + 2] = sb[2]; target[at + 3] = sb[3]; target[at + 4] = sb[4]; target[at + 5] = sb[5]; target[at + 6] = sb[6]; target[at + 7] = sb[7]',
             'at += 8',
           ].join('\n'),
-        })
+        )
       }
 
       if (field.kind === 'varuint') {
-        return withRule({
+        return fuse(
           check,
-          write: [
+          [
             `if (${value} < 0x80) { target[at++] = ${value} } else {`,
             `let vr_${tag} = ${value}`,
             `while (vr_${tag} > 0x7f) { target[at++] = (vr_${tag} % 0x80) | 0x80; vr_${tag} = Math.floor(vr_${tag} / 0x80) }`,
             `target[at++] = vr_${tag}`,
             '}',
           ].join('\n'),
-        })
+        )
       }
 
       if (field.kind === 'varint') {
-        return withRule({
+        return fuse(
           check,
-          write: [
+          [
             `if (${value} >= -64 && ${value} <= 63) { target[at++] = ${value} < 0 ? -${value} * 2 - 1 : ${value} * 2 }`,
             `else if (${value} >= -4503599627370496 && ${value} <= 4503599627370495) {`,
             `let vr_${tag} = ${value} < 0 ? -${value} * 2 - 1 : ${value} * 2`,
@@ -1410,69 +1442,70 @@ export class BinaryShape<P> {
             `target[at++] = Number(vb_${tag})`,
             '}',
           ].join('\n'),
-        })
+        )
       }
 
       const width = BinaryShape.integerWidth(field.kind)
       if (width === null) return null
 
-      return withRule({
+      return fuse(
         check,
-        write: `${BinaryShape.emitPutInteger('at', width, value, little)}\nat += ${String(width)}`,
-      })
+        `${BinaryShape.emitPutInteger('at', width, value, little)}\nat += ${String(width)}`,
+      )
     }
 
     if (field instanceof BigIntField) {
       bindField()
       const min = `${String(field.min)}n`
       const max = `${String(field.max)}n`
-      return withRule({
-        check: `if (typeof ${value} !== 'bigint' || ${value} < ${min} || ${value} > ${max}) throw new Failure(${owner}.refusal(${value}) ?? 'Number is invalid')`,
-        write: [
+      return fuse(
+        `if (typeof ${value} !== 'bigint' || ${value} < ${min} || ${value} > ${max}) throw new Failure(${owner}.refusal(${value}) ?? 'Number is invalid')`,
+        [
           `sv.${field.kind === 'int64' ? 'setBigInt64' : 'setBigUint64'}(0, ${value}, ${String(little)})`,
           'target[at] = sb[0]; target[at + 1] = sb[1]; target[at + 2] = sb[2]; target[at + 3] = sb[3]; target[at + 4] = sb[4]; target[at + 5] = sb[5]; target[at + 6] = sb[6]; target[at + 7] = sb[7]',
           'at += 8',
         ].join('\n'),
-      })
+      )
     }
 
     if (field instanceof QuantizedField) {
       bindField()
       const rawVar = `qw_${tag}`
-      return withRule({
-        check: `if (typeof ${value} !== 'number' || !Number.isFinite(${value})) throw new Failure(${owner}.refusal(${value}) ?? 'Number is invalid')`,
-        write: [
+      return fuse(
+        `if (typeof ${value} !== 'number' || !Number.isFinite(${value})) throw new Failure(${owner}.refusal(${value}) ?? 'Number is invalid')`,
+        [
           `const ${rawVar} = ${owner}.pack(${value})`,
           BinaryShape.emitPutInteger('at', field.width, rawVar, little),
           `at += ${String(field.width)}`,
         ].join('\n'),
-      })
+      )
     }
 
     if (field instanceof BooleanField) {
       bindField()
-      return withRule({
-        check: `if (typeof ${value} !== 'boolean') throw new Failure(${owner}.refusal(${value}) ?? 'Boolean is invalid')`,
-        write: `target[at++] = ${value} ? 1 : 0`,
-      })
+      return fuse(
+        `if (typeof ${value} !== 'boolean') throw new Failure(${owner}.refusal(${value}) ?? 'Boolean is invalid')`,
+        `target[at++] = ${value} ? 1 : 0`,
+      )
     }
 
     if (ChoiceField.is(field)) {
       bindField()
-      return withRule({
-        check: `if (typeof ${value} !== 'string' || ${owner}.indexOf(${value}) < 0) throw new Failure('Choice is unknown')`,
-        write: `${BinaryShape.emitPutInteger('at', field.width, `${owner}.indexOf(${value})`, little)}\nat += ${String(field.width)}`,
-      })
+      const idxVar = `ci_${tag}`
+      return fuse(
+        `const ${idxVar} = typeof ${value} === 'string' ? ${owner}.indexOf(${value}) : -1\nif (${idxVar} < 0) throw new Failure('Choice is unknown')`,
+        `${BinaryShape.emitPutInteger('at', field.width, idxVar, little)}\nat += ${String(field.width)}`,
+      )
     }
 
     if (field instanceof LiteralField) {
       const literalVar = `lt_${tag}`
       parameters.push(literalVar)
       values.push(field.value)
-      return withRule({
-        check: `if (${value} !== ${literalVar}) throw new Failure('Value is unexpected')`,
-        write: '',
-      })
+      return fuse(
+        `if (${value} !== ${literalVar}) throw new Failure('Value is unexpected')`,
+        '',
+      )
     }
 
     if (FallbackField.is(field)) {
@@ -1482,7 +1515,9 @@ export class BinaryShape<P> {
         `${tag}_d`,
         context,
       )
-      return inner === null ? null : withRule(inner)
+      if (inner === null) return null
+
+      return fuse(inner, '')
     }
 
     if (field instanceof BytesField) {
@@ -1509,10 +1544,10 @@ export class BinaryShape<P> {
         `else Buf.copyBytes(${value}, 0, target, at, ${lenVar})`,
         `at += ${lenVar}`,
       )
-      return withRule({
-        check: `if (${checks.join(' || ')}) throw new Failure(${owner}.refusal(${value}) ?? 'Bytes are invalid')`,
-        write: lines.join('\n'),
-      })
+      return fuse(
+        `if (${checks.join(' || ')}) throw new Failure(${owner}.refusal(${value}) ?? 'Bytes are invalid')`,
+        lines.join('\n'),
+      )
     }
 
     if (field instanceof TextField) {
@@ -1554,10 +1589,10 @@ export class BinaryShape<P> {
         BinaryShape.emitPutInteger('at', prefix, lenVar, little),
         `at += ${String(prefix)} + ${lenVar}`,
       ]
-      return withRule({
-        check: `if (${checks.join(' || ')}) throw new Failure(${owner}.refusal(${value}) ?? 'Text is invalid')`,
-        write: lines.join('\n'),
-      })
+      return fuse(
+        `if (${checks.join(' || ')}) throw new Failure(${owner}.refusal(${value}) ?? 'Text is invalid')`,
+        lines.join('\n'),
+      )
     }
 
     if (field instanceof OptionalField) {
@@ -1569,13 +1604,10 @@ export class BinaryShape<P> {
       )
       if (inner === null) return null
 
-      return withRule({
-        check:
-          inner.check.length === 0
-            ? ''
-            : `if (${value} !== null) {\n${inner.check}\n}`,
-        write: `if (${value} === null) { target[at++] = 0 } else {\ntarget[at++] = 1\n${inner.write}\n}`,
-      })
+      return fuse(
+        `if (${value} === null) { target[at++] = 0 } else {\ntarget[at++] = 1\n${inner}\n}`,
+        '',
+      )
     }
 
     if (field instanceof ListField) {
@@ -1599,16 +1631,10 @@ export class BinaryShape<P> {
 
       bindField()
       const largest = 2 ** (8 * field.prefix) - 1
-      return withRule({
-        check: [
+      return fuse(
+        [
           `if (${listChecks.join(' || ')}) throw new Failure(${owner}.refusal(${value}) ?? 'List is invalid')`,
           `if (${value}.length > ${String(largest)}) throw new Failure('Length is too large')`,
-          `for (let ck_${tag} = 0; ck_${tag} < ${value}.length; ck_${tag}++) {`,
-          `const ${itemVar} = ${value}[ck_${tag}]`,
-          inner.check,
-          '}',
-        ].join('\n'),
-        write: [
           BinaryShape.emitPutInteger(
             'at',
             field.prefix,
@@ -1618,17 +1644,17 @@ export class BinaryShape<P> {
           `at += ${String(field.prefix)}`,
           `for (let idx_${tag} = 0; idx_${tag} < ${value}.length; idx_${tag}++) {`,
           `const ${itemVar} = ${value}[idx_${tag}]`,
-          inner.write,
+          inner,
           '}',
         ].join('\n'),
-      })
+        '',
+      )
     }
 
     if (TupleField.is(field)) {
-      const checkLines: string[] = [
+      const lines: string[] = [
         `if (!Array.isArray(${value}) || ${value}.length !== ${String(field.items.length)}) throw new Failure('Tuple is invalid')`,
       ]
-      const writeLines: string[] = []
       for (let index = 0; index < field.items.length; index++) {
         const item = field.items[index]
         if (item === undefined) continue
@@ -1642,15 +1668,11 @@ export class BinaryShape<P> {
         )
         if (inner === null) return null
 
-        checkLines.push(`const ${itemVar} = ${value}[${String(index)}]`)
-        if (inner.check.length > 0) checkLines.push(inner.check)
-        if (inner.write.length > 0) writeLines.push(inner.write)
+        lines.push(`const ${itemVar} = ${value}[${String(index)}]`)
+        if (inner.length > 0) lines.push(inner)
       }
 
-      return withRule({
-        check: checkLines.join('\n'),
-        write: writeLines.join('\n'),
-      })
+      return fuse(lines.join('\n'), '')
     }
 
     if (field instanceof MapField) {
@@ -1680,17 +1702,10 @@ export class BinaryShape<P> {
 
       bindField()
       const largest = 2 ** (8 * field.prefix) - 1
-      return withRule({
-        check: [
+      return fuse(
+        [
           `if (${mapChecks.join(' || ')}) throw new Failure(${owner}.refusal(${value}) ?? 'Map is invalid')`,
           `if (${value}.size > ${String(largest)}) throw new Failure('Length is too large')`,
-          `for (const [${keyVar}, ${itemVar}] of ${value}) {`,
-          `if (${keyVar} === '__proto__') throw new Failure('Key is invalid')`,
-          keyInner.check,
-          valInner.check,
-          '}',
-        ].join('\n'),
-        write: [
           BinaryShape.emitPutInteger(
             'at',
             field.prefix,
@@ -1699,20 +1714,20 @@ export class BinaryShape<P> {
           ),
           `at += ${String(field.prefix)}`,
           `for (const [${keyVar}, ${itemVar}] of ${value}) {`,
-          keyInner.write,
-          valInner.write,
+          `if (${keyVar} === '__proto__') throw new Failure('Key is invalid')`,
+          keyInner,
+          valInner,
           '}',
         ].join('\n'),
-      })
+        '',
+      )
     }
 
     if (field instanceof NestedField) {
       let helper = context.helperNames.get(field.type)
       if (helper === undefined) {
         const helperId = context.nextHelper++
-        const checkName = `cn_${String(helperId)}`
-        const writeName = `wn_${String(helperId)}`
-        helper = { check: checkName, write: writeName }
+        helper = `wn_${String(helperId)}`
         context.helperNames.set(field.type, helper)
 
         const nestedSchema = field.type.schema
@@ -1722,19 +1737,18 @@ export class BinaryShape<P> {
           values.push(nestedSchema)
         }
 
-        const nestedChecks: string[] = [
+        const nestedSteps: string[] = [
           "if (typeof packet !== 'object' || packet === null) throw new Failure('Packet is invalid')",
           `if (depth >= ${String(BinaryShape.deepest)}) throw new Failure('Value is too deep')`,
           'depth += 1',
         ]
         if (nestedSchema.rules.length > 0) {
-          nestedChecks.push(
+          nestedSteps.push(
             `const nr = ${schemaParam}.breach(packet)`,
             'if (nr !== null) throw new Failure(nr)',
           )
         }
 
-        const nestedWrites: string[] = []
         for (let index = 0; index < nestedSchema.entries.length; index++) {
           const entry = nestedSchema.entries[index]
           if (entry === undefined) continue
@@ -1749,35 +1763,28 @@ export class BinaryShape<P> {
           )
           if (step === null) return null
 
-          nestedChecks.push(`const ${fieldVar} = packet[${key}]`)
-          if (step.check.length > 0) nestedChecks.push(step.check)
-          if (step.write.length > 0) {
-            nestedWrites.push(`const ${fieldVar} = packet[${key}]`, step.write)
-          }
+          nestedSteps.push(`const ${fieldVar} = packet[${key}]`)
+          if (step.length > 0) nestedSteps.push(step)
         }
 
-        nestedChecks.push('depth -= 1')
+        nestedSteps.push('depth -= 1')
         context.helpers.push(
-          [`function ${checkName}(packet) {`, ...nestedChecks, '}'].join('\n'),
-          [`function ${writeName}(packet) {`, ...nestedWrites, '}'].join('\n'),
+          [`function ${helper}(packet) {`, ...nestedSteps, '}'].join('\n'),
         )
       }
 
-      const checkLines: string[] = []
+      const lines: string[] = []
       if (field.rules.length > 0) {
         bindField()
-        checkLines.push(
+        lines.push(
           `if (typeof ${value} !== 'object' || ${value} === null) throw new Failure('Packet is invalid')`,
           `const rr_${tag} = ${owner}.breach(${value})`,
           `if (rr_${tag} !== null) throw new Failure(rr_${tag})`,
         )
       }
 
-      checkLines.push(`${helper.check}(${value})`)
-      return {
-        check: checkLines.join('\n'),
-        write: `${helper.write}(${value})`,
-      }
+      lines.push(`${helper}(${value})`)
+      return lines.join('\n')
     }
 
     return null
@@ -2019,11 +2026,16 @@ export class BinaryShape<P> {
     entry: SchemaEntry,
     known: Map<unknown, BinaryShape<unknown>>,
   ): void {
+    const cache: WireCache | null = TransformField.is(entry.field)
+      ? { has: false, input: undefined, wire: undefined }
+      : null
+    if (cache !== null) this.caches.push(cache)
+
     this.names.push(entry.name)
     this.reads.push(BinaryShape.reader(entry.field, known))
-    this.writes.push(BinaryShape.writer(entry.field, known))
+    this.writes.push(BinaryShape.writer(entry.field, known, cache))
 
-    const size = BinaryShape.sizer(entry.field, known)
+    const size = BinaryShape.sizer(entry.field, known, cache)
     if (!(
       (entry.field instanceof NumberField &&
         entry.field.kind !== 'varint' &&
@@ -2052,10 +2064,12 @@ export class BinaryShape<P> {
    * Bytes a field takes, or how to bound them from its value
    * @param field what it holds
    * @param known shapes compiled so far
+   * @param cache optional wire value slot shared with the writer
    */
   private static sizer(
     field: FieldType<unknown>,
     known: Map<unknown, BinaryShape<unknown>>,
+    cache: WireCache | null = null,
   ): number | Size {
     if (field instanceof NumberField) return BinaryShape.widths[field.kind]
     if (field instanceof QuantizedField) return field.width
@@ -2105,7 +2119,7 @@ export class BinaryShape<P> {
     if (field instanceof UnionField) return BinaryShape.unionSizer(field, known)
     if (FallbackField.is(field)) return BinaryShape.sizer(field.inner, known)
     if (TransformField.is(field)) {
-      return BinaryShape.transformSizer(field, known)
+      return BinaryShape.transformSizer(field, known, cache)
     }
 
     return Number.POSITIVE_INFINITY
@@ -2276,17 +2290,47 @@ export class BinaryShape<P> {
    * Most bytes a transformed value takes once it's encoded
    * @param field what it holds
    * @param known shapes compiled so far
+   * @param cache optional wire value slot shared with the writer
    */
   private static transformSizer(
     field: TransformField<unknown, unknown>,
     known: Map<unknown, BinaryShape<unknown>>,
+    cache: WireCache | null,
   ): number | Size {
     const inner = BinaryShape.sizer(field.inner, known)
     if (typeof inner === 'number') return inner
 
     return (value: unknown): number => {
-      const found = field.wireOf(value)
-      return typeof found === 'string' ? 0 : inner(found.wire)
+      let wire: unknown
+      try {
+        wire = field.encode(value)
+      } catch {
+        if (cache !== null) {
+          cache.has = false
+          cache.input = undefined
+          cache.wire = undefined
+        }
+
+        return 0
+      }
+
+      if (field.inner.refusal(wire) !== null) {
+        if (cache !== null) {
+          cache.has = false
+          cache.input = undefined
+          cache.wire = undefined
+        }
+
+        return 0
+      }
+
+      if (cache !== null) {
+        cache.has = true
+        cache.input = value
+        cache.wire = wire
+      }
+
+      return inner(wire)
     }
   }
 
@@ -2517,7 +2561,7 @@ export class BinaryShape<P> {
         throw new DecoderError('Field is invalid', { cause })
       }
 
-      if (typeof field.wireOf(value) === 'string') {
+      if (field.wireFault(value) !== null) {
         throw new DecoderError('Field is invalid')
       }
 
@@ -2578,13 +2622,15 @@ export class BinaryShape<P> {
    * How a field is written, after its rules are checked
    * @param field what it holds
    * @param known shapes compiled so far
+   * @param cache optional wire value slot shared with the sizer
    */
   private static writer(
     field: FieldType<unknown>,
     known: Map<unknown, BinaryShape<unknown>>,
+    cache: WireCache | null = null,
   ): Write {
     if (TransformField.is(field)) {
-      return BinaryShape.transformWriter(field, known)
+      return BinaryShape.transformWriter(field, known, cache)
     }
 
     const write = BinaryShape.plainWriter(field, known)
@@ -2745,21 +2791,37 @@ export class BinaryShape<P> {
    * Encodes a value once, checks both forms, then writes the wire form
    * @param field what it holds
    * @param known shapes compiled so far
+   * @param cache optional wire value slot shared with the sizer
    */
   private static transformWriter(
     field: TransformField<unknown, unknown>,
     known: Map<unknown, BinaryShape<unknown>>,
+    cache: WireCache | null,
   ): Write {
     const inner = BinaryShape.plainWriter(field.inner, known)
+    if (cache === null) {
+      return (value: unknown, writer: PacketWriter): void => {
+        inner(field.toWire(value), writer)
+      }
+    }
 
     return (value: unknown, writer: PacketWriter): void => {
-      const found = field.wireOf(value)
-      if (typeof found === 'string') throw new EncoderError(found)
+      let wire: unknown
+      if (cache.has && Object.is(cache.input, value)) {
+        wire = cache.wire
+        cache.has = false
+        cache.input = undefined
+        cache.wire = undefined
+        const reason = field.breach(value)
+        if (reason !== null) throw new EncoderError(reason)
+      } else {
+        cache.has = false
+        cache.input = undefined
+        cache.wire = undefined
+        wire = field.toWire(value)
+      }
 
-      const reason = field.breach(value)
-      if (reason !== null) throw new EncoderError(reason)
-
-      inner(found.wire, writer)
+      inner(wire, writer)
     }
   }
 

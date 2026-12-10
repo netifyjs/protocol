@@ -410,4 +410,41 @@ test('strips unknown JSON fields under strip mode and rejects duplicate and prot
   const received = receiver.readInbound<Precise>()
   expect<number | undefined>(received?.value).toBe(-0.0000012345678901234567)
   expect<string | undefined>(received?.text).toBe('a'.repeat(120))
+
+  const escaped = Precise.of({
+    value: 1.5,
+    quant: 1,
+    text: 'line "1"\nwith emoji 🎉',
+  })
+  const originalEncode = preciseProtocol.encode.bind(preciseProtocol)
+  let fallbackEncodes = 0
+  preciseProtocol.encode = (packet: unknown): Uint8Array | null => {
+    fallbackEncodes += 1
+    return originalEncode(packet)
+  }
+
+  Session.of<unknown>(sender).send(escaped)
+  expect<number>(fallbackEncodes).toBe(0)
+  preciseProtocol.encode = originalEncode
+
+  for (;;) {
+    const chunk = sender.readOutbound()
+    if (chunk === null) break
+    if (chunk.length > 0) receiver.writeInbound(chunk)
+  }
+
+  const decodedEscaped = receiver.readInbound<Precise>()
+  expect<string | undefined>(decodedEscaped?.text).toBe(escaped.text)
+
+  const encodedStream = preciseProtocol.encode(escaped)
+  const encodedBody = preciseProtocol.encodeBody(escaped)
+  if (encodedStream === null || encodedBody === null) {
+    throw new Error('Escaped JSON did not encode')
+  }
+
+  expect<number>(encodedStream.length).toBe(encodedBody.length + 1)
+  expect<number | undefined>(encodedStream[encodedBody.length]).toBe(0x0a)
+  expect<unknown>(
+    preciseProtocol.decodeBytes(encodedBody, 0, encodedBody.length),
+  ).toEqual(escaped)
 })

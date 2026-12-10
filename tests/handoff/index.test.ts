@@ -448,3 +448,89 @@ test('rate limits arrival claims per address and refuses repeated moves', async 
   expect<boolean>(deniedArrival.isActive).toBe(false)
   expect<number>(sharedCalls.length).toBe(2)
 })
+
+test('emits Closed once on disconnect during in-flight shard handoff', async (): Promise<void> => {
+  const [first, second, map] = await shards()
+  const client = game('client').sharded()
+
+  const firstClosed: (string | null)[] = []
+  /**
+   * Records every Closed event and the user attached to it
+   * @class
+   */
+  class CloseWatcher {
+    /**
+     * Notes the user on disconnect
+     * @param session disconnected session
+     */
+    @when<Closed>(Closed)
+    public closed(session: Session<Player>): void {
+      firstClosed.push(session.user?.name ?? null)
+    }
+  }
+
+  const landingDeferred = Promise.withResolvers<{
+    readonly arrived: boolean
+    readonly state: unknown
+    readonly move: null
+    readonly cause: null
+  }>()
+  const arrivedProtocol = game('server').sharded({ link: second, shards: map })
+  const handoff = arrivedProtocol.handoff
+  if (handoff === null) throw new Error('Handoff is missing')
+
+  handoff.land = (): Promise<never> =>
+    landingDeferred.promise as unknown as Promise<never>
+  const arrivedChannel = EmbeddedChannel.of(
+    arrivedProtocol.codec(),
+    PacketDispatcher.of<Player>().add<CloseWatcher>(new CloseWatcher()),
+  )
+  arrivedChannel.writeInbound(client.encode(Arrive.of({ token: '0.live' })))
+  await arrivedChannel.close()
+  expect<readonly (string | null)[]>(firstClosed).toEqual([])
+
+  landingDeferred.resolve({
+    arrived: true,
+    state: { name: 'ada', health: 9 },
+    move: null,
+    cause: null,
+  })
+  await arrivedChannel.settle()
+  expect<readonly (string | null)[]>(firstClosed).toEqual(['ada'])
+
+  const failedClosed: (string | null)[] = []
+  /**
+   * Records Closed events on a failed arrival
+   * @class
+   */
+  class FailedWatcher {
+    /**
+     * Notes the user on disconnect
+     * @param session disconnected session
+     */
+    @when<Closed>(Closed)
+    public closed(session: Session<Player>): void {
+      failedClosed.push(session.user?.name ?? null)
+    }
+  }
+
+  const failDeferred = Promise.withResolvers<boolean>()
+  const failedProtocol = game('server').sharded({
+    link: first,
+    shards: map,
+    store: {
+      take: (): Promise<boolean> => failDeferred.promise,
+    },
+  })
+  const failedChannel = EmbeddedChannel.of(
+    failedProtocol.codec(),
+    PacketDispatcher.of<Player>().add<FailedWatcher>(new FailedWatcher()),
+  )
+  failedChannel.writeInbound(client.encode(Arrive.of({ token: '0.fail' })))
+  await failedChannel.close()
+  expect<readonly (string | null)[]>(failedClosed).toEqual([])
+
+  failDeferred.resolve(false)
+  await failedChannel.settle()
+  expect<readonly (string | null)[]>(failedClosed).toEqual([null])
+})

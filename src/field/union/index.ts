@@ -24,8 +24,21 @@ export class UnionField<T> extends FieldType<T> {
     super('union', rules)
 
     const flat = members.flatMap(
-      (member: FieldType<unknown>): readonly FieldType<unknown>[] =>
-        member instanceof UnionField ? member.members : [member],
+      (member: FieldType<unknown>): readonly FieldType<unknown>[] => {
+        if (!(member instanceof UnionField)) return [member]
+        if (member.rules.length === 0) return member.members
+
+        return member.members.map(
+          (each: FieldType<unknown>): FieldType<unknown> => {
+            let checked = each
+            for (const rule of member.rules) {
+              checked = checked.check(rule as Rule<unknown>)
+            }
+
+            return checked
+          },
+        )
+      },
     )
 
     const reason = UnionField.limits(flat)

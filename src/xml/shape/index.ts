@@ -189,7 +189,11 @@ export class XmlShape {
       }
     } else {
       const record = value as Record<string, unknown>
-      for (const key in record) inner += XmlShape.write(key, record[key], next)
+      for (const key in record) {
+        if (!Object.hasOwn(record, key)) continue
+
+        inner += XmlShape.write(key, record[key], next)
+      }
     }
 
     return `<${name}>${inner}</${name}>`

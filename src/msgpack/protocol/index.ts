@@ -215,6 +215,11 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
   private scratch: Uint8Array
 
   /**
+   * Tiny buffer for reading a length prefix split across two chunks
+   */
+  private readonly splitScratch: Uint8Array
+
+  /**
    * What the last measure encoded on the fallback path, a view into the writer
    */
   private staged: Uint8Array
@@ -282,6 +287,7 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
     this.scratch = new Uint8Array(
       Math.min(maxFrameLength + this.lengthSize, 2048),
     )
+    this.splitScratch = new Uint8Array(4)
     this.staged = new Uint8Array(0)
     this.measuredEntry = null
     this.measuredFast = false
@@ -549,6 +555,45 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
   }
 
   /**
+   * Total byte size of the next frame across prefix and incoming, or -1
+   * @param prefix leftover bytes from earlier reads
+   * @param incoming newly arrived bytes
+   */
+  public frameLength(prefix: ByteBuf, incoming: ByteBuf): number {
+    const prefixLength = prefix.readableBytes
+    const total = prefixLength + incoming.readableBytes
+    const lengthSize = this.lengthSize
+    if (total < lengthSize) return -1
+
+    let size: number
+    if (prefixLength >= lengthSize) {
+      size = this.readLength(
+        prefix.array,
+        prefix.arrayOffset + prefix.readerIndex,
+      )
+    } else {
+      const scratch = this.splitScratch
+      const prefixBytes = prefix.array
+      const prefixStart = prefix.arrayOffset + prefix.readerIndex
+      const incomingBytes = incoming.array
+      const incomingStart = incoming.arrayOffset + incoming.readerIndex
+      for (let index = 0; index < lengthSize; index++) {
+        scratch[index] =
+          index < prefixLength
+            ? (prefixBytes[prefixStart + index] ?? 0)
+            : (incomingBytes[incomingStart + (index - prefixLength)] ?? 0)
+      }
+
+      size = this.readLength(scratch, 0)
+    }
+
+    if (size === 0 || size > this.maxFrameLength) return -1
+
+    const frameLength = lengthSize + size
+    return total < frameLength ? -1 : frameLength
+  }
+
+  /**
    * The next whole packet in the buffer, or null
    * @param input bytes so far
    */
@@ -735,6 +780,29 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
     }
 
     return true
+  }
+
+  /**
+   * Reads the frame length prefix at an offset
+   * @param bytes source array
+   * @param offset first byte of the length
+   */
+  private readLength(bytes: Uint8Array, offset: number): number {
+    const lengthSize = this.lengthSize
+    if (lengthSize === 1) return bytes[offset] ?? 0
+    if (lengthSize === 2) {
+      const first = bytes[offset] ?? 0
+      const second = bytes[offset + 1] ?? 0
+      return this.little ? first | (second << 8) : (first << 8) | second
+    }
+
+    const first = bytes[offset] ?? 0
+    const second = bytes[offset + 1] ?? 0
+    const third = bytes[offset + 2] ?? 0
+    const fourth = bytes[offset + 3] ?? 0
+    return this.little
+      ? (first | (second << 8) | (third << 16) | (fourth << 24)) >>> 0
+      : ((first << 24) | (second << 16) | (third << 8) | fourth) >>> 0
   }
 
   /**

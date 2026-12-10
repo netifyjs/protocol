@@ -1,3 +1,5 @@
+import { EncoderError } from '@netifyjs/netify'
+
 import { FieldType } from '../base/index.ts'
 import type { Rule } from '../rule/index.ts'
 
@@ -102,6 +104,39 @@ export class TransformField<W, T> extends FieldType<T> {
   }
 
   /**
+   * Why a packet value cannot turn into a valid wire value, or null
+   * @param value what the packet holds
+   */
+  public wireFault(value: unknown): string | null {
+    let wire: unknown
+    try {
+      wire = this.encode(value as T)
+    } catch {
+      return 'Value is invalid'
+    }
+
+    return this.inner.refusal(wire)
+  }
+
+  /**
+   * Encodes and validates a packet value for writing
+   * @param value what the packet holds
+   */
+  public toWire(value: unknown): W {
+    let wire: W
+    try {
+      wire = this.encode(value as T)
+    } catch {
+      throw new EncoderError('Value is invalid')
+    }
+
+    const reason = this.inner.refusal(wire) ?? this.breach(value)
+    if (reason !== null) throw new EncoderError(reason)
+
+    return wire
+  }
+
+  /**
    * Its checks run on the wire value
    */
   protected limited(): boolean {
@@ -113,8 +148,7 @@ export class TransformField<W, T> extends FieldType<T> {
    * @param value what a packet holds
    */
   protected fault(value: unknown): string | null {
-    const found = this.wireOf(value)
-    return typeof found === 'string' ? found : null
+    return this.wireFault(value)
   }
 
   /**

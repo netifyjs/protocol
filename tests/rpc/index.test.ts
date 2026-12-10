@@ -702,4 +702,215 @@ test('hardens RPC against plain UDP, send failures, error leakage, reserved repl
     expect<boolean>(decoded.ok).toBe(false)
     expect<string>(decoded.error).toBe('Nested compression is not allowed')
   }
+
+  expect<boolean>(compServerChannel.isActive).toBe(false)
+})
+
+test('unifies invalid strikes, hides internal decode errors and rejects oversized RPC envelopes', async (): Promise<void> => {
+  /**
+   * Small payload packet for envelope limit checks
+   * @class
+   */
+  class Payload extends Packet.of({
+    data: Field.bytes({ max: 64, prefix: 2 }),
+  }) {}
+
+  /**
+   * Echoes payload packets for oversized reply testing
+   * @class
+   */
+  class PayloadService {
+    /**
+     * Returns a larger payload whose RPC reply exceeds the frame cap
+     * @param session caller session
+     * @param packet input payload
+     */
+    @on<Payload>(Payload)
+    public grow(session: Session, packet: Payload): Payload {
+      return Payload.of({
+        data: new Uint8Array(packet.data.length + 36).fill(7),
+      })
+    }
+  }
+
+  const tightClient = BinaryProtocol.of({
+    /**
+     * Two byte length
+     */
+    length: 2,
+    /**
+     * One byte opcode
+     */
+    opcode: 1,
+    /**
+     * Small frame cap for envelope checks
+     */
+    maxFrameLength: 48,
+    /**
+     * Client role
+     */
+    role: 'client',
+  })
+    .add<Payload>(1, Payload)
+    .rpc()
+  const tightServer = BinaryProtocol.of({
+    /**
+     * Two byte length
+     */
+    length: 2,
+    /**
+     * One byte opcode
+     */
+    opcode: 1,
+    /**
+     * Small frame cap
+     */
+    maxFrameLength: 48,
+    /**
+     * Server role
+     */
+    role: 'server',
+  })
+    .add<Payload>(1, Payload)
+    .rpc()
+
+  const tightServerChannel = EmbeddedChannel.of(
+    tightServer.codec(),
+    PacketDispatcher.of<unknown>().add<PayloadService>(new PayloadService()),
+  )
+  const tightClientChannel = EmbeddedChannel.of(
+    tightClient.codec(),
+    PacketDispatcher.of<unknown>(),
+  )
+  const tightSession = Session.of<unknown>(tightClientChannel)
+
+  const oversizedRequestError = await tightSession
+    .ask<Payload>(Payload.of({ data: new Uint8Array(40) }), {
+      /**
+       * Long timeout to verify immediate rejection
+       */
+      timeout: 5000,
+    })
+    .catch((error: unknown): unknown => error)
+  expect<string>(
+    oversizedRequestError instanceof Error ? oversizedRequestError.message : '',
+  ).toBe('Packet is too large')
+  expect<Uint8Array | null>(tightClientChannel.readOutbound()).toBeNull()
+
+  const oversizedReplyPromise = tightSession
+    .ask<Payload>(Payload.of({ data: new Uint8Array(4) }), {
+      /**
+       * Long timeout to verify server sends error reply immediately
+       */
+      timeout: 5000,
+    })
+    .catch((error: unknown): unknown => error)
+  const up = tightClientChannel.readOutbound()
+  if (up !== null) tightServerChannel.writeInbound(up)
+
+  const down = tightServerChannel.readOutbound()
+  if (down !== null) tightClientChannel.writeInbound(down)
+
+  const oversizedReplyError = await oversizedReplyPromise
+  expect<string>(
+    oversizedReplyError instanceof Error ? oversizedReplyError.message : '',
+  ).toBe('Packet is too large')
+
+  const sharedLimitServer = BinaryProtocol.of({
+    /**
+     * Two byte length
+     */
+    length: 2,
+    /**
+     * One byte opcode
+     */
+    opcode: 1,
+    /**
+     * Emit invalid frames up to two combined strikes
+     */
+    invalid: {
+      /**
+       * Emit invalid events instead of immediate close
+       */
+      action: 'emit',
+      /**
+       * Close on the second combined invalid hit
+       */
+      maxPerSession: 2,
+    },
+  })
+    .add<Double>(1, Double)
+    .rpc()
+  const sharedChannel = EmbeddedChannel.of(
+    sharedLimitServer.codec(),
+    PacketDispatcher.of<unknown>().add<Calculator>(new Calculator()),
+  )
+  sharedChannel.writeInbound(new Uint8Array([0, 2, 1, 0]))
+  expect<boolean>(sharedChannel.isActive).toBe(true)
+
+  const badRpcFrame = sharedLimitServer.encode(
+    RpcRequest.of({ id: 1, body: new Uint8Array([0, 2, 1, 0]) }),
+  )
+  expect<() => void>((): void => {
+    if (badRpcFrame !== null) sharedChannel.writeInbound(badRpcFrame)
+  }).toThrow('Too many invalid packets')
+  expect<boolean>(sharedChannel.isActive).toBe(false)
+
+  const faulty = BinaryProtocol.of({
+    /**
+     * Two byte length
+     */
+    length: 2,
+    /**
+     * One byte opcode
+     */
+    opcode: 1,
+    /**
+     * Drop invalid frames so the reply can be inspected
+     */
+    invalid: {
+      /**
+       * Drop invalid frames
+       */
+      action: 'drop',
+    },
+  })
+    .add<Double>(1, Double)
+    .rpc({
+      /**
+       * Hide unexpected internal errors
+       */
+      exposeErrors: false,
+    })
+  faulty.decodeInner = (): object | null => {
+    throw new Error('Secret database details')
+  }
+  const leaked: unknown[] = []
+  const faultyChannel = EmbeddedChannel.of(
+    faulty.codec(),
+    PacketDispatcher.of<unknown>().add<Calculator>(new Calculator()),
+    {
+      /**
+       * Captures unexpected decode errors
+       * @param _context unused context
+       * @param error internal decode error
+       */
+      exceptionCaught: (_context: unknown, error: unknown): void => {
+        leaked.push(error)
+      },
+    },
+  )
+  const trigger = faulty.encode(
+    RpcRequest.of({ id: 5, body: new Uint8Array([1, 2, 3]) }),
+  )
+  if (trigger !== null) faultyChannel.writeInbound(trigger)
+
+  const safeReplyBytes = faultyChannel.readOutbound()
+  expect<boolean>(safeReplyBytes !== null).toBe(true)
+  expect<number>(leaked.length).toBe(1)
+  if (safeReplyBytes !== null) {
+    const decoded = faulty.decode(ByteBuf.wrap(safeReplyBytes)) as RpcReply
+    expect<boolean>(decoded.ok).toBe(false)
+    expect<string>(decoded.error).toBe('Packet is invalid')
+  }
 })

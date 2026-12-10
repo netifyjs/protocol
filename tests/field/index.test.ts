@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test'
 
-import { ByteBuf } from '@netifyjs/netify'
+import { ByteBuf, Channel } from '@netifyjs/netify'
 
 import {
   BinaryProtocol,
@@ -8,13 +8,17 @@ import {
   JsonProtocol,
   MessagePackProtocol,
   Packet,
+  Session,
   XmlProtocol,
   type NestedField,
   type NumberField,
   type StandardResult,
   type StandardSchema,
   type TextField,
+  type TupleField,
 } from '../../src/index.ts'
+import { Notes } from '../fixtures/tally/index.ts'
+import { Wire } from '../fixtures/wire/index.ts'
 
 /**
  * Anything that turns packets into bytes and back
@@ -636,4 +640,212 @@ test('packs quantised floats into fixed widths across all four formats', (): voi
       }),
     ),
   ).toBe('Range is too small')
+})
+
+test('round-trips nested tuples across all formats and rolls back direct staging errors', async (): Promise<void> => {
+  const pair = (): TupleField<readonly [string, number]> =>
+    Field.tuple<[TextField, NumberField]>([
+      Field.string({ max: 12 }),
+      Field.int16(),
+    ])
+
+  /**
+   * Nested packet holding a tuple
+   * @class
+   */
+  class Box extends Packet.of({
+    bounds: pair(),
+  }) {}
+
+  /**
+   * Packet placing tuples inside optional, list, map and nested fields
+   * @class
+   */
+  class Layout extends Packet.of({
+    opt: Field.optional<readonly [string, number]>(pair()),
+    list: Field.list<readonly [string, number]>(pair(), { max: 8 }),
+    table: Field.map<string, readonly [string, number]>(
+      Field.string({ max: 8 }),
+      pair(),
+      { max: 8 },
+    ),
+    box: Field.packet<Box>(Box),
+    side: Field.choice<'left' | 'right'>(['left', 'right']),
+  }) {}
+
+  const full = Layout.of({
+    opt: ['head', -4],
+    list: [
+      ['a', 1],
+      ['b', 2],
+    ],
+    table: new Map<string, readonly [string, number]>([
+      ['k1', ['v1', 10]],
+      ['k2', ['v2', -20]],
+    ]),
+    box: Box.of({ bounds: ['box', 7] }),
+    side: 'right',
+  })
+  const sparse = Layout.of({
+    opt: null,
+    list: [],
+    table: new Map<string, readonly [string, number]>(),
+    box: Box.of({ bounds: ['zero', 0] }),
+    side: 'left',
+  })
+
+  const binary = BinaryProtocol.of({ length: 2, opcode: 1 }).add<Layout>(
+    1,
+    Layout,
+  )
+  const msgpack = MessagePackProtocol.of().add<Layout>('layout', Layout)
+  const json = JsonProtocol.of().add<Layout>('layout', Layout)
+  const xml = XmlProtocol.of().add<Layout>('layout', Layout)
+
+  for (const [name, format] of [
+    ['binary', binary],
+    ['msgpack', msgpack],
+    ['json', json],
+    ['xml', xml],
+  ] as const) {
+    for (const value of [full, sparse]) {
+      expect<unknown>([name, trip(format, value)]).toEqual([name, value])
+    }
+  }
+
+  const caught: unknown[] = []
+  const wire = new Wire()
+  const sender = new Channel(wire, {
+    /**
+     * Keeps test output quiet
+     */
+    logger: new Notes(),
+  })
+  sender.pipeline
+    .addLast<ReturnType<BinaryProtocol['codec']>>('codec', binary.codec())
+    .addLast<{
+      /**
+       * Records direct encoding errors
+       * @param _context unused context
+       * @param error failure raised on encode
+       */
+      exceptionCaught(_context: unknown, error: unknown): void
+    }>('catcher', {
+      /**
+       * Records direct encoding errors
+       * @param _context unused context
+       * @param error failure raised on encode
+       */
+      exceptionCaught: (_context: unknown, error: unknown): void => {
+        caught.push(error)
+      },
+    })
+  sender.activate()
+  const session = Session.of<unknown>(sender)
+  const bad = Object.assign(Object.create(Layout.prototype) as object, {
+    opt: full.opt,
+    list: [['a', 1], ['ok', 99_999] as unknown],
+    table: full.table,
+    box: full.box,
+    side: full.side,
+  })
+  session.send(bad)
+  await sender.flushed()
+  expect<number>(caught.length).toBe(1)
+  expect<number>(wire.bytes.length).toBe(0)
+
+  session.send(full)
+  await sender.flushed()
+  expect<number>(wire.bytes.length).toBeGreaterThan(0)
+  expect<unknown>(binary.decode(ByteBuf.wrap(wire.bytes))).toEqual(full)
+})
+
+test('preserves rules on flattened unions and encodes variable transforms once on direct writes', (): void => {
+  const inner = Field.union<[NumberField, TextField]>([
+    Field.uint8(),
+    Field.string({ max: 8 }),
+  ]).check((value: number | string): string | null =>
+    value === 0 || value === 'bad' ? 'Rule refused' : null,
+  )
+  const outer = Field.union<[typeof inner, ReturnType<typeof Field.boolean>]>([
+    inner,
+    Field.boolean(),
+  ])
+
+  /**
+   * Packet using a flattened union with inner rules
+   * @class
+   */
+  class Tagged extends Packet.of({ value: outer }) {}
+
+  const binary = BinaryProtocol.of({ length: 2, opcode: 1 }).add<Tagged>(
+    1,
+    Tagged,
+  )
+  const json = JsonProtocol.of().add<Tagged>('tagged', Tagged)
+  const msgpack = MessagePackProtocol.of().add<Tagged>('tagged', Tagged)
+  const xml = XmlProtocol.of().add<Tagged>('tagged', Tagged)
+
+  for (const format of [binary, json, msgpack, xml]) {
+    expect<unknown>(trip(format, Tagged.of({ value: 5 }))).toEqual(
+      Tagged.of({ value: 5 }),
+    )
+    expect<unknown>(trip(format, Tagged.of({ value: true }))).toEqual(
+      Tagged.of({ value: true }),
+    )
+    expect<string | null>(
+      failure((): unknown => format.encode(Tagged.of({ value: 0 }))),
+    ).toBe('Value matches no member')
+    expect<string | null>(
+      failure((): unknown => format.encode(Tagged.of({ value: 'bad' }))),
+    ).toBe('Value matches no member')
+  }
+
+  expect<string | null>(
+    failure((): unknown => json.message('{"type":"tagged","value":0}')),
+  ).toBe('Value matches no member')
+  expect<string | null>(
+    failure((): unknown =>
+      binary.decode(ByteBuf.wrap(new Uint8Array([0, 3, 1, 0, 0]))),
+    ),
+  ).toBe('Rule refused')
+
+  let encodes = 0
+  const label = Field.transform<string, { readonly name: string }>(
+    Field.string({ max: 16 }),
+    {
+      decode: (wire: string): { readonly name: string } => ({ name: wire }),
+      encode: (value: { readonly name: string }): string => {
+        encodes += 1
+        return value.name
+      },
+    },
+  )
+
+  /**
+   * Packet holding a variable-length transformed field
+   * @class
+   */
+  class Named extends Packet.of({ label }) {}
+
+  const direct = BinaryProtocol.of({ length: 2, opcode: 1 }).add<Named>(
+    1,
+    Named,
+  )
+  const holder = { name: 'ada' }
+  const packet = Named.of({ label: holder })
+  const room = direct.measure(packet)
+  const target = new Uint8Array(room)
+  const written = direct.write(packet, target, 0)
+  expect<number>(encodes).toBe(1)
+  expect<unknown>(
+    direct.decode(ByteBuf.wrap(target.subarray(0, written))),
+  ).toEqual(packet)
+
+  direct.measure(packet)
+  holder.name = 'grace'
+  const fresh = direct.encode(packet)
+  expect<unknown>(
+    direct.decode(ByteBuf.wrap(fresh ?? new Uint8Array())),
+  ).toEqual(Named.of({ label: { name: 'grace' } }))
 })

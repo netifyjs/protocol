@@ -240,6 +240,11 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
   private scratch: Uint8Array
 
   /**
+   * Tiny buffer for reading a length prefix split across two chunks
+   */
+  private readonly splitScratch: Uint8Array
+
+  /**
    * Class of the last packet encoded, or null
    */
   private lastType: unknown
@@ -304,6 +309,7 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
     this.scratch = new Uint8Array(
       Math.min(options.length + maxFrameLength, 512),
     )
+    this.splitScratch = new Uint8Array(4)
     this.lastType = null
     this.lastEntry = null
     this.measured = null
@@ -509,6 +515,7 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
     const lengthSize = this.lengthSize
     const prefixSize = lengthSize + 1
 
+    entry.shape.clearCaches()
     writer.start(prefixSize + this.opcodeSize)
     entry.shape.write(packet as object, writer)
     writer.put(prefixSize, this.opcodeSize, entry.opcode)
@@ -543,9 +550,19 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
     const entry = this.entryOf(packet)
     if (entry === null) return -1
 
-    const room =
-      this.lengthSize + this.opcodeSize + entry.shape.bound(packet as object)
-    if (!Number.isFinite(room)) return -1
+    let room: number
+    try {
+      room =
+        this.lengthSize + this.opcodeSize + entry.shape.bound(packet as object)
+    } catch (error) {
+      entry.shape.clearCaches()
+      throw error
+    }
+
+    if (!Number.isFinite(room)) {
+      entry.shape.clearCaches()
+      return -1
+    }
 
     this.measured = entry
     this.room = room
@@ -566,13 +583,58 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
     const fast = entry.fastWrite
     if (fast !== null) return fast(packet as object, target, offset)
 
-    this.writer.into(
-      target,
-      offset,
-      this.room,
-      this.lengthSize + this.opcodeSize,
-    )
-    return this.body(entry, packet as object)
+    try {
+      this.writer.into(
+        target,
+        offset,
+        this.room,
+        this.lengthSize + this.opcodeSize,
+      )
+      return this.body(entry, packet as object)
+    } finally {
+      entry.shape.clearCaches()
+    }
+  }
+
+  /**
+   * Total byte size of the next frame across prefix and incoming, or -1
+   * @param prefix leftover bytes from earlier reads
+   * @param incoming newly arrived bytes
+   */
+  public frameLength(prefix: ByteBuf, incoming: ByteBuf): number {
+    const prefixLength = prefix.readableBytes
+    const total = prefixLength + incoming.readableBytes
+    const lengthSize = this.lengthSize
+    if (total < lengthSize) return -1
+
+    let size: number
+    if (prefixLength >= lengthSize) {
+      size = this.readInteger(
+        prefix.array,
+        prefix.arrayOffset + prefix.readerIndex,
+        lengthSize,
+      )
+    } else {
+      const scratch = this.splitScratch
+      const prefixBytes = prefix.array
+      const prefixStart = prefix.arrayOffset + prefix.readerIndex
+      const incomingBytes = incoming.array
+      const incomingStart = incoming.arrayOffset + incoming.readerIndex
+      for (let index = 0; index < lengthSize; index++) {
+        scratch[index] =
+          index < prefixLength
+            ? (prefixBytes[prefixStart + index] ?? 0)
+            : (incomingBytes[incomingStart + (index - prefixLength)] ?? 0)
+      }
+
+      size = this.readInteger(scratch, 0, lengthSize)
+    }
+
+    const minSize = this.compression === null ? this.opcodeSize : 1
+    if (size < minSize || size > this.maxFrameLength) return -1
+
+    const frameLength = lengthSize + size
+    return total < frameLength ? -1 : frameLength
   }
 
   /**
@@ -680,6 +742,7 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
     const lengthSize = this.lengthSize
     const prefixSize = lengthSize + 1
 
+    entry.shape.clearCaches()
     writer.start(prefixSize + this.opcodeSize)
     entry.shape.write(packet, writer)
     writer.put(prefixSize, this.opcodeSize, entry.opcode)
@@ -701,7 +764,10 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
               level: config.level,
             })
 
-      if (compressed.length < rawLength) {
+      if (
+        compressed.length < rawLength &&
+        rawLength <= compressed.length * config.maxCompressionRatio
+      ) {
         const frameSize = 1 + compressed.length
         if (frameSize > this.maxFrameLength) {
           throw new EncoderError('Packet is too large')
@@ -1210,6 +1276,7 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
    * @param packet what's being sent
    */
   private fillEntry(entry: Entry, packet: object): number {
+    entry.shape.clearCaches()
     this.writer.start(this.lengthSize + this.opcodeSize)
     return this.body(entry, packet)
   }

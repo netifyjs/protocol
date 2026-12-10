@@ -16,6 +16,16 @@ import type { Handshake } from '../handshake/terms/index.ts'
 import type { DirectWriter, Protocol } from '../protocol/index.ts'
 
 /**
+ * Shared invalid-packet counter owned by a session
+ */
+type InvalidRecorder = {
+  /**
+   * Records one invalid inbound packet and returns the cumulative count
+   */
+  recordInvalid(): number
+}
+
+/**
  * Base for a protocol's pipeline handler, decoding packets in and encoding them out
  * @class
  */
@@ -50,9 +60,14 @@ export abstract class PacketCodec<O = unknown>
   private produced: readonly O[]
 
   /**
-   * Cumulative invalid inbound packets seen on this connection
+   * Cumulative invalid inbound packets seen on this connection before session binding
    */
   private invalidHits: number
+
+  /**
+   * Session invalid-packet counter shared across codec and RPC, or null
+   */
+  private invalidRecorder: InvalidRecorder | null
 
   /**
    * Pipeline context for this codec once attached, or null
@@ -78,6 +93,7 @@ export abstract class PacketCodec<O = unknown>
     this.starts = []
     this.produced = []
     this.invalidHits = 0
+    this.invalidRecorder = null
     this.context = null
     this.handshaking = protocol.handshake !== null
   }
@@ -119,6 +135,17 @@ export abstract class PacketCodec<O = unknown>
    */
   public markReady(): void {
     this.handshaking = false
+  }
+
+  /**
+   * Shares a session's invalid-packet counter and returns hits recorded prior to binding
+   * @param recorder session counter to increment on invalid frames
+   */
+  public bindInvalid(recorder: InvalidRecorder): number {
+    this.invalidRecorder = recorder
+    const previous = this.invalidHits
+    this.invalidHits = 0
+    return previous
   }
 
   /**
@@ -204,15 +231,22 @@ export abstract class PacketCodec<O = unknown>
     if (offset < 0) return false
 
     let taken = -1
+    let failed = false
+    let failure: unknown = null
     try {
       taken = writer.write(message, channel.stagingBuffer, offset)
     } catch (cause) {
-      this.context?.fireExceptionCaught(
-        new EncoderError('Encoding failed', { cause }),
-      )
-      return true
+      failed = true
+      failure = cause
     } finally {
       channel.commit(taken < 0 ? room : room - taken)
+    }
+
+    if (failed) {
+      this.context?.fireExceptionCaught(
+        new EncoderError('Encoding failed', { cause: failure }),
+      )
+      return true
     }
 
     if (taken < 0) return false
@@ -313,8 +347,7 @@ export abstract class PacketCodec<O = unknown>
     const policy = this.protocol.policyFor(bytes.subarray(from, to), framed)
     if (policy.action === 'close') throw error
 
-    this.invalidHits += 1
-    const count = this.invalidHits
+    const count = this.recordInvalidHit()
     if (policy.action === 'emit') {
       this.push(
         out,
@@ -358,8 +391,7 @@ export abstract class PacketCodec<O = unknown>
     const policy = this.protocol.policyFor(bytes.subarray(from, to), framed)
     if (policy.action === 'close') return error
 
-    this.invalidHits += 1
-    const count = this.invalidHits
+    const count = this.recordInvalidHit()
     if (policy.action === 'emit') {
       context.fireChannelRead(Invalid.of(error, bytes.slice(from, to), count))
     }
@@ -369,6 +401,18 @@ export abstract class PacketCodec<O = unknown>
     }
 
     return null
+  }
+
+  /**
+   * Increments the shared session invalid counter, or the local fallback
+   */
+  private recordInvalidHit(): number {
+    if (this.invalidRecorder !== null) {
+      return this.invalidRecorder.recordInvalid()
+    }
+
+    this.invalidHits += 1
+    return this.invalidHits
   }
 
   /**

@@ -66,6 +66,16 @@ type ClassGuardPlan = {
 type Bound = Handler
 
 /**
+ * Runs a pre-composed middleware chain around a matched route handler
+ */
+type MiddlewareRunner = (
+  bound: Bound,
+  session: Session,
+  message: object,
+  route: string,
+) => unknown
+
+/**
  * Hands each packet to the method decorated for it
  * @class
  */
@@ -99,6 +109,11 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
    * Registered middleware interceptors in execution order
    */
   private readonly middlewares: PacketMiddleware<never>[]
+
+  /**
+   * Pre-composed middleware runner rebuilt on use, or null
+   */
+  private middlewareChain: MiddlewareRunner | null
 
   /**
    * Whether any keyed routes have been registered
@@ -152,6 +167,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     this.keyed = new Map<unknown, Map<string | number, Bound>>()
     this.routeNames = new Map<Bound, string>()
     this.middlewares = []
+    this.middlewareChain = null
     this.labels = new Map<string, number>()
     this.slots = 0
   }
@@ -169,6 +185,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
    */
   public use(middleware: PacketMiddleware<U>): this {
     this.middlewares.push(middleware)
+    this.middlewareChain = PacketDispatcher.composeMiddleware(this.middlewares)
     return this
   }
 
@@ -286,10 +303,11 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
       return
     }
 
+    const chain = this.middlewareChain
     const outcome =
-      this.middlewares.length === 0
+      chain === null
         ? bound(session, message)
-        : this.runWithMiddleware(bound, session, message)
+        : chain(bound, session, message, this.routeNames.get(bound) ?? '')
     if (outcome !== undefined) this.settle(context, session, outcome)
   }
 
@@ -317,7 +335,9 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     if (!PacketDispatcher.shared(context.channel)) {
       const session = this.session(context.channel)
       session.abortPending('Session closed')
-      if (!session.waiting) this.emit(context, session, Closed.now())
+      if (!session.waiting && !session.arriving && session.markClosed()) {
+        this.emit(context, session, Closed.now())
+      }
     }
 
     if (this.lastSession?.channel === context.channel) this.lastSession = null
@@ -399,7 +419,9 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
       return
     }
 
-    if (session.arriving && !(message instanceof Closed)) {
+    if (session.arriving) {
+      if (message instanceof Closed) return
+
       PacketDispatcher.hangUp(
         context,
         session,
@@ -409,6 +431,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     }
 
     if (session.moving && !(message instanceof Closed)) return
+    if (message instanceof Closed && !session.markClosed()) return
 
     if (message.constructor === Invalid) {
       this.emit(context, session, message)
@@ -427,10 +450,11 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
       return
     }
 
+    const chain = this.middlewareChain
     const outcome =
-      this.middlewares.length === 0
+      chain === null
         ? bound(session, message)
-        : this.runWithMiddleware(bound, session as Session<U>, message)
+        : chain(bound, session, message, this.routeNames.get(bound) ?? '')
     if (outcome !== undefined) this.settle(context, session, outcome)
   }
 
@@ -660,13 +684,17 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
       inner = protocol.decodeInner(buffer)
     } catch (error) {
       protocol.clearFailurePolicy()
-      this.recordInvalidRpc(
-        context,
-        session,
-        protocol,
-        request.id,
-        error instanceof Error ? error.message : 'Packet is invalid',
-      )
+      let message: string
+      if (error instanceof DecoderError) {
+        message = error.message
+      } else if (terms.exposeErrors) {
+        message = error instanceof Error ? error.message : 'Packet is invalid'
+      } else {
+        message = 'Packet is invalid'
+        context.fireExceptionCaught(error)
+      }
+
+      this.recordInvalidRpc(context, session, protocol, request.id, message)
       return
     }
 
@@ -701,11 +729,12 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     }
 
     let outcome: unknown
+    const chain = this.middlewareChain
     try {
       outcome =
-        this.middlewares.length === 0
+        chain === null
           ? bound(session, inner)
-          : this.runWithMiddleware(bound, session, inner)
+          : chain(bound, session, inner, this.routeNames.get(bound) ?? '')
     } catch (error) {
       this.failRpc(context, session, terms.exposeErrors, request.id, error)
       return
@@ -778,7 +807,31 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
       return
     }
 
-    session.send(RpcReply.of({ id, ok: true, body, error: '' }))
+    const reply = RpcReply.of({ id, ok: true, body, error: '' })
+    let encoded: Uint8Array | null
+    try {
+      encoded = protocol.encode(reply)
+    } catch (error) {
+      if (protocol.calls?.exposeErrors === false) {
+        this.replyError(session, id, 'Request failed')
+        context.fireExceptionCaught(error)
+        return
+      }
+
+      this.replyError(
+        session,
+        id,
+        error instanceof Error ? error.message : 'Encoding failed',
+      )
+      return
+    }
+
+    if (encoded === null) {
+      this.replyError(session, id, 'Reply is unknown')
+      return
+    }
+
+    session.sendEncoded(reply, encoded)
   }
 
   /**
@@ -798,6 +851,11 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   ): void {
     const count = session.recordInvalid()
     this.replyError(session, id, message)
+
+    if (protocol.invalid.action === 'close') {
+      void session.close()
+      return
+    }
 
     const limit = protocol.invalid.maxPerSession
     if (limit > 0 && count >= limit) {
@@ -871,69 +929,173 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   }
 
   /**
-   * Chains registered middleware around a matched route handler
-   * @param bound matched route handler with its guards
-   * @param session who sent the packet
-   * @param message decoded packet
+   * Pre-composes middleware layers into one runner, specialising 1 and 2 layers
+   * @param middlewares registered middleware layers in execution order
    */
-  private runWithMiddleware(
-    bound: Bound,
-    session: Session<U>,
-    message: object,
-  ): unknown {
-    const middlewares = this.middlewares
-    const middlewareContext: MiddlewareContext<U> = {
-      session,
-      packet: message,
-      route: this.routeNames.get(bound) ?? '',
-    }
-    let handlerOutcome: unknown = undefined
-    let pending: Promise<void> | null = null
+  private static composeMiddleware(
+    middlewares: readonly PacketMiddleware<never>[],
+  ): MiddlewareRunner | null {
+    const count = middlewares.length
+    if (count === 0) return null
 
-    const invoke = (index: number): void | Promise<void> => {
-      if (index >= middlewares.length) {
-        const result = bound(session, message)
-        if (result instanceof Promise) {
-          const tracked = result.then((value: unknown): void => {
-            handlerOutcome = value
-          })
-          pending = tracked
-          return tracked
+    if (count === 1) {
+      const first = middlewares[0] as PacketMiddleware<unknown>
+      return (
+        bound: Bound,
+        session: Session,
+        message: object,
+        route: string,
+      ): unknown => {
+        const context: MiddlewareContext<unknown> = {
+          session,
+          packet: message,
+          route,
+        }
+        let outcome: unknown = undefined
+        let pending: Promise<void> | null = null
+        let called = false
+
+        const next = (): void | Promise<void> => {
+          if (called) throw new Error('Next is already called')
+
+          called = true
+          const result = bound(session, message)
+          if (result instanceof Promise) {
+            pending = result.then((value: unknown): void => {
+              outcome = value
+            })
+            return pending
+          }
+
+          outcome = result
+          return
         }
 
-        handlerOutcome = result
-        return
+        const result = first(context, next)
+        const finished = result instanceof Promise ? result : pending
+        if (finished instanceof Promise) {
+          return finished.then((): unknown => outcome)
+        }
+
+        return outcome
       }
-
-      const middleware = middlewares[index]
-      if (middleware === undefined) return invoke(index + 1)
-
-      let called = false
-      const next = (): void | Promise<void> => {
-        if (called) throw new Error('Next is already called')
-
-        called = true
-        return invoke(index + 1)
-      }
-
-      const result = (middleware as PacketMiddleware<U>)(
-        middlewareContext,
-        next,
-      )
-      if (result instanceof Promise) {
-        pending = result
-        return result
-      }
-
-      return pending ?? undefined
     }
 
-    const finished = invoke(0)
-    if (finished instanceof Promise) {
-      return finished.then((): unknown => handlerOutcome)
+    if (count === 2) {
+      const first = middlewares[0] as PacketMiddleware<unknown>
+      const second = middlewares[1] as PacketMiddleware<unknown>
+      return (
+        bound: Bound,
+        session: Session,
+        message: object,
+        route: string,
+      ): unknown => {
+        const context: MiddlewareContext<unknown> = {
+          session,
+          packet: message,
+          route,
+        }
+        let outcome: unknown = undefined
+        let pending: Promise<void> | null = null
+        let called1 = false
+        let called2 = false
+
+        const next2 = (): void | Promise<void> => {
+          if (called2) throw new Error('Next is already called')
+
+          called2 = true
+          const result = bound(session, message)
+          if (result instanceof Promise) {
+            pending = result.then((value: unknown): void => {
+              outcome = value
+            })
+            return pending
+          }
+
+          outcome = result
+          return
+        }
+
+        const next1 = (): void | Promise<void> => {
+          if (called1) throw new Error('Next is already called')
+
+          called1 = true
+          const result = second(context, next2)
+          if (result instanceof Promise) {
+            pending = result
+            return result
+          }
+
+          return pending ?? undefined
+        }
+
+        const result = first(context, next1)
+        const finished = result instanceof Promise ? result : pending
+        if (finished instanceof Promise) {
+          return finished.then((): unknown => outcome)
+        }
+
+        return outcome
+      }
     }
 
-    return handlerOutcome
+    const list = [...middlewares] as PacketMiddleware<unknown>[]
+    return (
+      bound: Bound,
+      session: Session,
+      message: object,
+      route: string,
+    ): unknown => {
+      const context: MiddlewareContext<unknown> = {
+        session,
+        packet: message,
+        route,
+      }
+      let outcome: unknown = undefined
+      let pending: Promise<void> | null = null
+
+      const invoke = (index: number): void | Promise<void> => {
+        if (index >= list.length) {
+          const result = bound(session, message)
+          if (result instanceof Promise) {
+            const tracked = result.then((value: unknown): void => {
+              outcome = value
+            })
+            pending = tracked
+            return tracked
+          }
+
+          outcome = result
+          return
+        }
+
+        const middleware = list[index]
+        if (middleware === undefined) return invoke(index + 1)
+
+        let called = false
+        const next = (): void | Promise<void> => {
+          if (called) throw new Error('Next is already called')
+
+          called = true
+          return invoke(index + 1)
+        }
+
+        const result = middleware(context, next)
+        if (result instanceof Promise) {
+          pending = result
+          return result
+        }
+
+        return pending ?? undefined
+      }
+
+      const finished = invoke(0)
+      if (finished instanceof Promise) {
+        return finished.then((): unknown => outcome)
+      }
+
+      return outcome
+    }
   }
 
   /**
@@ -1045,7 +1207,10 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
       ok = await allowed
     } catch (cause) {
       session.finishArrival()
-      if (!session.active) return
+      if (!session.active) {
+        if (session.markClosed()) this.emit(context, session, Closed.now())
+        return
+      }
 
       PacketDispatcher.hangUp(
         context,
@@ -1057,7 +1222,10 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
 
     if (!ok) {
       session.finishArrival()
-      if (!session.active) return
+      if (!session.active) {
+        if (session.markClosed()) this.emit(context, session, Closed.now())
+        return
+      }
 
       PacketDispatcher.hangUp(
         context,
@@ -1088,7 +1256,10 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
       landing = await handoff.land(token)
     } catch (cause) {
       session.finishArrival()
-      if (!session.active) return
+      if (!session.active) {
+        if (session.markClosed()) this.emit(context, session, Closed.now())
+        return
+      }
 
       PacketDispatcher.hangUp(
         context,
@@ -1102,9 +1273,9 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     if (!session.active) {
       if (landing.arrived && session.user === null) {
         session.user = landing.state as U
-        this.emit(context, session, Closed.now())
       }
 
+      if (session.markClosed()) this.emit(context, session, Closed.now())
       return
     }
 
