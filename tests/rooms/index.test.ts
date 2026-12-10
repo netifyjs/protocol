@@ -162,4 +162,21 @@ test('enforces room, member and per-session capacity caps and rejects invalid op
       maxRoomsPerSession: -2,
     }),
   ).toThrow('Max rooms per session is invalid')
+  expect<() => PacketRooms>((): PacketRooms =>
+    PacketRooms.of<unknown>({
+      /**
+       * Negative name length cap is invalid
+       */
+      maxNameLength: -1,
+    }),
+  ).toThrow('Max name length is invalid')
+
+  const bounded = PacketRooms.of<unknown>({
+    /**
+     * Short room name cap
+     */
+    maxNameLength: 4,
+  })
+  expect<boolean>(bounded.join('abcd', first)).toBe(true)
+  expect<boolean>(bounded.join('abcde', first)).toBe(false)
 })

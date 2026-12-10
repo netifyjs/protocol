@@ -25,6 +25,11 @@ export type PacketRoomsOptions = {
    * Most rooms a single session may belong to, 0 for unlimited
    */
   readonly maxRoomsPerSession?: number
+
+  /**
+   * Maximum room name length in UTF-16 code units, 256 by default, 0 for unlimited
+   */
+  readonly maxNameLength?: number
 }
 
 /**
@@ -42,6 +47,11 @@ export type RoomSendOptions<U = unknown> = {
  * @class
  */
 export class PacketRooms<U = unknown> {
+  /**
+   * Default maximum room name length in UTF-16 code units
+   */
+  public static readonly defaultMaxNameLength: number = 256
+
   /**
    * Optional protocol used to construct room groups, or null
    */
@@ -63,6 +73,11 @@ export class PacketRooms<U = unknown> {
   private readonly maxRoomsPerSession: number
 
   /**
+   * Maximum room name length, 0 for unlimited
+   */
+  private readonly maxNameLength: number
+
+  /**
    * Active rooms keyed by name
    */
   private readonly rooms: Map<string, PacketGroup<U>>
@@ -82,17 +97,20 @@ export class PacketRooms<U = unknown> {
    * @param maxRooms most active rooms allowed, 0 for unlimited
    * @param maxMembersPerRoom most members per room, 0 for unlimited
    * @param maxRoomsPerSession most rooms per session, 0 for unlimited
+   * @param maxNameLength maximum room name length, 0 for unlimited
    */
   private constructor(
     protocol: Protocol | null,
     maxRooms: number,
     maxMembersPerRoom: number,
     maxRoomsPerSession: number,
+    maxNameLength: number,
   ) {
     this.protocol = protocol
     this.maxRooms = maxRooms
     this.maxMembersPerRoom = maxMembersPerRoom
     this.maxRoomsPerSession = maxRoomsPerSession
+    this.maxNameLength = maxNameLength
     this.rooms = new Map<string, PacketGroup<U>>()
     this.memberships = new Map<Session<U>, Set<string>>()
     this.watched = new WeakSet<Session<U>>()
@@ -113,6 +131,7 @@ export class PacketRooms<U = unknown> {
       options.maxRooms ?? 0,
       options.maxMembersPerRoom ?? 0,
       options.maxRoomsPerSession ?? 0,
+      options.maxNameLength ?? PacketRooms.defaultMaxNameLength,
     )
   }
 
@@ -130,6 +149,7 @@ export class PacketRooms<U = unknown> {
    */
   public join(room: string, session: Session<U>): boolean {
     if (room.length === 0) throw new RangeError('Room name is invalid')
+    if (this.maxNameLength > 0 && room.length > this.maxNameLength) return false
     if (!session.active) return false
 
     const existing = this.rooms.get(room)
@@ -330,6 +350,13 @@ export class PacketRooms<U = unknown> {
         options.maxRoomsPerSession < 0)
     ) {
       return 'Max rooms per session is invalid'
+    }
+
+    if (
+      options.maxNameLength !== undefined &&
+      (!Number.isInteger(options.maxNameLength) || options.maxNameLength < 0)
+    ) {
+      return 'Max name length is invalid'
     }
 
     return null

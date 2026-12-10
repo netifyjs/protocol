@@ -256,7 +256,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
 
     if (this.streams.size > 0) {
       for (const session of this.streamSessions()) {
-        if (!predicate(session)) continue
+        if (!session.active || !predicate(session)) continue
 
         session.channel.send(encode())
       }
@@ -268,7 +268,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
       let frames: Map<unknown, unknown> | null = null
 
       for (const session of this.messageSessions()) {
-        if (!predicate(session)) continue
+        if (!session.active || !predicate(session)) continue
 
         const channel = session.channel
         const encoded = encode()
@@ -306,7 +306,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
       let lastLane = 0
 
       for (const session of this.peerSessions()) {
-        if (!predicate(session)) continue
+        if (!session.active || !predicate(session)) continue
 
         const encoded = encode()
         const channel = session.channel

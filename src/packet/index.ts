@@ -320,7 +320,10 @@ export class Packet {
         const record = values as Readonly<Record<string, unknown>>
         let needsFill = false
         for (const entry of defaults) {
-          if (Reflect.get(record, entry.name) === undefined) {
+          if (
+            !Object.hasOwn(record, entry.name) ||
+            record[entry.name] === undefined
+          ) {
             needsFill = true
             break
           }
@@ -341,12 +344,19 @@ export class Packet {
         this: new (values: Readonly<Record<string, unknown>>) => P,
         values: unknown,
       ): PacketAttempt<P> {
-        const reason = Defined.validate(values)
+        if (
+          typeof values !== 'object' ||
+          values === null ||
+          Array.isArray(values)
+        ) {
+          return Packet.refused('Packet is invalid')
+        }
+
+        const packet = new this(values as Readonly<Record<string, unknown>>)
+        const reason = schema.refusal(packet)
         if (reason !== null) return Packet.refused(reason)
 
-        return Packet.accepted<P>(
-          new this(values as Readonly<Record<string, unknown>>),
-        )
+        return Packet.accepted<P>(packet)
       }
     }
     Packet.bases.add(defined)

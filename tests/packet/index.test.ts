@@ -71,4 +71,36 @@ test('validates raw inputs and builds packets with validate and tryOf', (): void
       reason,
     })
   }
+
+  let reads = 0
+  const shifting = {
+    /**
+     * Returns valid text on first read and invalid text on subsequent reads
+     */
+    get name(): string {
+      reads += 1
+      return reads === 1 ? 'axe' : ''
+    },
+    /**
+     * Valid even number
+     */
+    low: 2,
+  }
+  const singleRead: PacketAttempt<Order> = Order.tryOf<Order>(shifting)
+  expect<number>(reads).toBe(1)
+  expect<boolean>(singleRead.ok).toBe(true)
+  if (singleRead.ok) expect<string>(singleRead.packet.name).toBe('axe')
+
+  const inherited: unknown = Object.create({ name: 'spoof', low: 2 })
+  expect<string | null>(Order.validate(inherited)).toBe('Text is invalid')
+  expect<PacketAttempt<Order>>(Order.tryOf<Order>(inherited)).toEqual({
+    /**
+     * Validation failed
+     */
+    ok: false,
+    /**
+     * Prototype properties are ignored
+     */
+    reason: 'Text is invalid',
+  })
 })

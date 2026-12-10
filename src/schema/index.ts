@@ -15,6 +15,11 @@ import type { InvalidOptions } from '../invalid/index.ts'
 type Fill = (target: object, values: Readonly<Record<string, unknown>>) => void
 
 /**
+ * Checks every own field against its schema rules, compiled for one schema
+ */
+type Check = (packet: object) => string | null
+
+/**
  * A packet's fields by name, in the order they go on the wire
  */
 export type Fields = Readonly<Record<string, FieldType<unknown>>>
@@ -115,6 +120,11 @@ export class Schema {
   public readonly fill: Fill
 
   /**
+   * Checks every field against its schema rules, compiled for these fields
+   */
+  private readonly check: Check
+
+  /**
    * Optional per-packet override for inbound invalid packet handling, or null
    */
   public readonly invalid: InvalidOptions | null
@@ -132,6 +142,7 @@ export class Schema {
     this.entries = entries
     this.rules = rules
     this.fill = Schema.filler(entries)
+    this.check = Schema.checker(entries)
     this.invalid = invalid
     this.ruled =
       rules.length > 0 ||
@@ -170,16 +181,15 @@ export class Schema {
    * @param packet anything claiming to fit it
    */
   public refusal(packet: unknown): string | null {
-    if (typeof packet !== 'object' || packet === null) {
+    if (
+      typeof packet !== 'object' ||
+      packet === null ||
+      Array.isArray(packet)
+    ) {
       return 'Packet is invalid'
     }
 
-    for (const entry of this.entries) {
-      const reason = entry.field.refusal(Reflect.get(packet, entry.name))
-      if (reason !== null) return reason
-    }
-
-    return this.breach(packet)
+    return this.check(packet) ?? this.breach(packet)
   }
 
   /**
@@ -211,17 +221,55 @@ export class Schema {
   private static filler(entries: readonly SchemaEntry[]): Fill {
     const steps = entries.map((entry: SchemaEntry, index: number): string => {
       const key = Compiled.key(entry.name)
+      const value = `v${String(index)}`
       return FallbackField.is(entry.field)
-        ? `t[${key}] = v[${key}] === undefined ? f${String(index)}.fresh() : v[${key}]`
-        : `t[${key}] = v[${key}]`
+        ? `const ${value} = hasOwn(v, ${key}) ? v[${key}] : undefined\nt[${key}] = ${value} === undefined ? f${String(index)}.fresh() : ${value}`
+        : `t[${key}] = hasOwn(v, ${key}) ? v[${key}] : undefined`
     })
 
     return Compiled.build<Fill>(
-      entries.map(
-        (entry: SchemaEntry, index: number): string => `f${String(index)}`,
-      ),
-      entries.map((entry: SchemaEntry): unknown => entry.field),
+      [
+        'hasOwn',
+        ...entries.map(
+          (_entry: SchemaEntry, index: number): string => `f${String(index)}`,
+        ),
+      ],
+      [
+        Object.hasOwn,
+        ...entries.map((entry: SchemaEntry): unknown => entry.field),
+      ],
       `return function fill(t, v) {\n${steps.join('\n')}\n}`,
+    )
+  }
+
+  /**
+   * A validator made for these fields, reading only own properties
+   * @param entries every field in wire order
+   */
+  private static checker(entries: readonly SchemaEntry[]): Check {
+    if (entries.length === 0) return (): string | null => null
+
+    const steps = entries.map((entry: SchemaEntry, index: number): string => {
+      const key = Compiled.key(entry.name)
+      const result = `r${String(index)}`
+      return (
+        `const ${result} = f${String(index)}.refusal(hasOwn(p, ${key}) ? p[${key}] : undefined)\n` +
+        `if (${result} !== null) return ${result}`
+      )
+    })
+
+    return Compiled.build<Check>(
+      [
+        'hasOwn',
+        ...entries.map(
+          (_entry: SchemaEntry, index: number): string => `f${String(index)}`,
+        ),
+      ],
+      [
+        Object.hasOwn,
+        ...entries.map((entry: SchemaEntry): unknown => entry.field),
+      ],
+      `return function check(p) {\n${steps.join('\n')}\nreturn null\n}`,
     )
   }
 }

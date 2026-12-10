@@ -463,7 +463,7 @@ export class Session<U = unknown> {
    */
   public sendMany(packets: readonly object[]): void {
     const length = packets.length
-    if (length === 0) return
+    if (length === 0 || !this.active) return
 
     if (length === 1) {
       const first = packets[0]
@@ -482,12 +482,18 @@ export class Session<U = unknown> {
     }
 
     const codec = this.resolveDirectCodec()
+    let allDirect = codec !== null
     for (let index = 0; index < length; index++) {
       const packet = packets[index]
-      if (packet !== undefined) this.writeOnly(packet, codec)
+      if (packet === undefined) continue
+      if (codec?.stageDirect(this.channel, packet) === true) continue
+
+      allDirect = false
+      this.channel.write(packet)
     }
 
-    this.channel.flush()
+    if (allDirect) this.channel.flushDirect()
+    else this.channel.flush()
   }
 
   /**
@@ -503,17 +509,6 @@ export class Session<U = unknown> {
     }
 
     return this.directCodec
-  }
-
-  /**
-   * Stages one packet onto the channel without flushing
-   * @param packet anything the protocol knows how to encode
-   * @param codec sole outbound codec for direct staging, or null
-   */
-  private writeOnly(packet: unknown, codec: PacketCodec | null): void {
-    if (codec?.stageDirect(this.channel, packet) === true) return
-
-    this.channel.write(packet)
   }
 
   /**
