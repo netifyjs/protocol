@@ -5,6 +5,7 @@ import {
   DecoderError,
   RingQueue,
   type Channel,
+  type HandlerContext,
   type PacketAddress,
   type ReliablePeer,
 } from '@netifyjs/netify'
@@ -44,6 +45,36 @@ type PendingCall = {
    * @param error why the request failed
    */
   readonly reject: (error: Error) => void
+}
+
+/**
+ * Reusable settlement callbacks for one in-flight async stream handler
+ */
+export type HoldSlot = {
+  /**
+   * Dispatcher instance owning the bound callbacks
+   */
+  readonly owner: object
+
+  /**
+   * Whether a promise is currently attached to this slot
+   */
+  busy: boolean
+
+  /**
+   * Pipeline context for the active promise, or null
+   */
+  context: HandlerContext | null
+
+  /**
+   * Bound fulfillment callback
+   */
+  readonly fulfilled: (value: unknown) => void
+
+  /**
+   * Bound rejection callback
+   */
+  readonly rejected: (error: unknown) => void
 }
 
 /**
@@ -231,6 +262,11 @@ export class Session<U = unknown> {
   private groups: Set<GroupMembership> | null
 
   /**
+   * Reusable async settlement slot for stream reads, or null
+   */
+  public holdSlot: HoldSlot | null
+
+  /**
    * Whether session close cleanup has been wired for group memberships
    */
   private groupsCloseWired: boolean
@@ -281,6 +317,7 @@ export class Session<U = unknown> {
     this.directVersion = -1
     this.bag = null
     this.groups = null
+    this.holdSlot = null
     this.groupsCloseWired = false
     this.ending = peer === null ? null : Promise.withResolvers<undefined>()
     this.closed =
@@ -490,6 +527,8 @@ export class Session<U = unknown> {
    * @param packet anything the protocol knows how to encode
    */
   public send(packet: unknown): void {
+    if (!this.active) return
+
     if (this.link !== null) {
       this.link.deliver(this, packet, null)
       return
@@ -507,6 +546,8 @@ export class Session<U = unknown> {
    * @param encoded pre-encoded wire bytes
    */
   public sendEncoded(packet: unknown, encoded: Uint8Array): void {
+    if (!this.active) return
+
     if (this.link !== null) {
       this.link.deliver(this, packet, encoded)
       return

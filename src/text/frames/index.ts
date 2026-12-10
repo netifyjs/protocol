@@ -52,6 +52,47 @@ export class TextFrameCodec extends PacketCodec<object> {
   public override channelRead(context: HandlerContext, message: unknown): void {
     if (message instanceof TextWebSocketFrame && !this.joining) {
       if (message.finalFragment) {
+        const raw = message.rawText
+        if (raw !== null) {
+          const cached = message.textByteLength
+          const size =
+            cached >= 0
+              ? cached
+              : raw.length * 3 <= this.text.maxFrameLength
+                ? -1
+                : Buffer.byteLength(raw, 'utf8')
+          if (size > this.text.maxFrameLength) {
+            this.fail(context, new DecoderError('Frame is too large'))
+            return
+          }
+
+          let decoded: object
+          try {
+            decoded = this.text.decodeString(raw, cached)
+          } catch (error) {
+            if (!this.protocol.handlesInvalid) {
+              this.protocol.clearFailurePolicy()
+              this.fail(context, error)
+              return
+            }
+
+            const bytes = Buffer.from(raw, 'utf8')
+            const fatal = this.handleMessageInvalid(
+              context,
+              error,
+              bytes,
+              0,
+              bytes.length,
+              false,
+            )
+            if (fatal !== null) this.fail(context, fatal)
+            return
+          }
+
+          context.fireChannelRead(decoded)
+          return
+        }
+
         const content = message.content
         const size = content.readableBytes
         if (size > this.text.maxFrameLength) {
@@ -143,7 +184,9 @@ export class TextFrameCodec extends PacketCodec<object> {
    * @param bytes the packet as the protocol encodes it, delimiter included
    */
   public override frame(bytes: Uint8Array): TextWebSocketFrame {
-    return new TextWebSocketFrame(bytes.subarray(0, bytes.length - 1))
+    const length = bytes.length > 0 ? bytes.length - 1 : 0
+    const text = this.text.decodeText(bytes, 0, length)
+    return TextWebSocketFrame.wrapInto(text, length, new TextWebSocketFrame(''))
   }
 
   /**
@@ -160,14 +203,14 @@ export class TextFrameCodec extends PacketCodec<object> {
       return
     }
 
-    let bytes: Uint8Array | null
+    let text: string | null
     try {
-      bytes = this.text.encodeBody(message)
+      text = this.text.text(message)
     } catch (cause) {
       throw new EncoderError('Encoding failed', { cause })
     }
 
-    context.write(bytes === null ? message : new TextWebSocketFrame(bytes))
+    context.write(text === null ? message : new TextWebSocketFrame(text))
   }
 
   /**

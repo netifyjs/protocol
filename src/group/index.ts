@@ -171,6 +171,10 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
    * @param except a member to leave out, or null
    */
   public send(packet: object, except: Session<U> | null = null): number {
+    const total = this.streams.size + this.messages.size + this.peers.size
+    if (total === 0) return 0
+    if (total === 1 && except !== null && this.has(except)) return 0
+
     const bytes = this.protocol.encode(packet)
     if (bytes === null) throw new EncoderError('Packet is unknown')
 

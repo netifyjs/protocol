@@ -228,7 +228,23 @@ export abstract class PacketCodec<O = unknown>
     if (room < 0) return false
 
     const offset = channel.reserve(room)
-    if (offset < 0) return false
+    if (offset < 0) {
+      let bytes: Uint8Array | null
+      try {
+        bytes = this.protocol.encode(message)
+      } catch (cause) {
+        this.context?.fireExceptionCaught(
+          new EncoderError('Encoding failed', { cause }),
+        )
+        return true
+      }
+
+      if (bytes === null) return false
+
+      channel.queueOutbound(bytes)
+      if (flush) channel.flushDirect()
+      return true
+    }
 
     let taken = -1
     let failed = false

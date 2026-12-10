@@ -28,7 +28,7 @@ import type {
   PacketMiddleware,
 } from '../middleware/index.ts'
 import { Routes, type Keyed, type Route } from '../route/index.ts'
-import { Session } from '../session/index.ts'
+import { Session, type HoldSlot } from '../session/index.ts'
 
 /**
  * One discovered route method awaiting registration
@@ -741,15 +741,41 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     }
 
     if (outcome instanceof Promise) {
-      const work = outcome.then(
+      const channel = context.channel
+      const shared = PacketDispatcher.shared(channel)
+      const paused = channel.isActive && !shared
+      const serializePeer = shared && session.peer !== null
+
+      if (paused) channel.pauseReads()
+      if (serializePeer) session.beginWork()
+      outcome.then(
         (value: unknown): void => {
-          this.finishRpc(context, session, protocol, request.id, value)
+          try {
+            this.finishRpc(context, session, protocol, request.id, value)
+          } catch (error) {
+            context.fireExceptionCaught(error)
+          } finally {
+            if (paused) channel.resumeReads()
+            else if (serializePeer) this.drainPeer(context, session)
+          }
         },
         (error: unknown): void => {
-          this.failRpc(context, session, terms.exposeErrors, request.id, error)
+          try {
+            this.failRpc(
+              context,
+              session,
+              terms.exposeErrors,
+              request.id,
+              error,
+            )
+          } catch (failure) {
+            context.fireExceptionCaught(failure)
+          } finally {
+            if (paused) channel.resumeReads()
+            else if (serializePeer) this.drainPeer(context, session)
+          }
         },
       )
-      this.hold(context, work, session)
       return
     }
 
@@ -1391,6 +1417,21 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
 
     if (paused) channel.pauseReads()
     if (serializePeer) session.beginWork()
+    if (paused && session !== null) {
+      let slot = session.holdSlot
+      if (slot === null) {
+        slot = this.createHoldSlot(session)
+        session.holdSlot = slot
+      }
+
+      if (!slot.busy && slot.owner === this) {
+        slot.busy = true
+        slot.context = context
+        outcome.then(slot.fulfilled, slot.rejected)
+        return
+      }
+    }
+
     outcome.then(
       (value: unknown): void => {
         try {
@@ -1413,6 +1454,45 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
         }
       },
     )
+  }
+
+  /**
+   * Builds reusable promise settlement callbacks for one stream session
+   * @param session connection owning the slot
+   */
+  private createHoldSlot(session: Session): HoldSlot {
+    const slot: HoldSlot = {
+      owner: this,
+      busy: false,
+      context: null,
+      fulfilled: (value: unknown): void => {
+        const active = slot.context
+        slot.context = null
+        slot.busy = false
+        if (active === null) return
+
+        try {
+          if (value instanceof Blocked) this.emit(active, session, value)
+        } catch (error) {
+          active.fireExceptionCaught(error)
+        } finally {
+          active.channel.resumeReads()
+        }
+      },
+      rejected: (error: unknown): void => {
+        const active = slot.context
+        slot.context = null
+        slot.busy = false
+        if (active === null) return
+
+        try {
+          active.fireExceptionCaught(error)
+        } finally {
+          active.channel.resumeReads()
+        }
+      },
+    }
+    return slot
   }
 
   /**

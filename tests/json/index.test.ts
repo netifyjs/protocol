@@ -447,4 +447,29 @@ test('strips unknown JSON fields under strip mode and rejects duplicate and prot
   expect<unknown>(
     preciseProtocol.decodeBytes(encodedBody, 0, encodedBody.length),
   ).toEqual(escaped)
+
+  /**
+   * Packet using a free JSON field so measure runs through TextProtocol.measure
+   * @class
+   */
+  class Dynamic extends Packet.of({
+    value: Field.uint8({ max: 10 }),
+    meta: Field.json(),
+  }) {}
+
+  const dynamicProtocol = JsonProtocol.of().add<Dynamic>('dynamic', Dynamic)
+  expect<() => number>((): number =>
+    dynamicProtocol.measure(Dynamic.of({ value: 99, meta: {} })),
+  ).toThrow('Number is out of range')
+
+  const tiny = JsonProtocol.of({ maxFrameLength: 30 }).add<Precise>(
+    'precise',
+    Precise,
+  )
+  expect<() => string | null>((): string | null =>
+    tiny.text(Precise.of({ value: 1, quant: 1, text: 'ok' })),
+  ).toThrow('Packet is too large')
+  expect<string | null>(
+    preciseProtocol.text(Precise.of({ value: 1, quant: 1, text: 'ok' })),
+  ).toBe('{"type":"precise","value":1,"quant":1,"text":"ok"}')
 })

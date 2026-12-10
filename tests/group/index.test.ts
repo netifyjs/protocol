@@ -106,6 +106,18 @@ test('encodes once for every member but the one left out and forgets those who l
   const frameB = captureB.sent[0]
   expect<boolean>(frameA instanceof TextWebSocketFrame).toBe(true)
   expect<unknown>(frameA).toBe(frameB)
+  if (frameA instanceof TextWebSocketFrame) {
+    expect<string | null>(frameA.rawText).toBe('{"type":"score","points":9}')
+    expect<number>(frameA.textByteLength).toBe(27)
+    expect<boolean>(frameA.hasContent).toBe(false)
+  }
+
+  const empty = json.group<string>()
+  expect<number>(empty.send(new Date())).toBe(0)
+  const solo = json.group<string>()
+  const soloSession = Session.of<string>(alpha)
+  solo.add(soloSession)
+  expect<number>(solo.send(new Date(), soloSession)).toBe(0)
 })
 
 test('encodes once for matching members in sendWhere and skips encoding on empty match', async (): Promise<void> => {
@@ -228,6 +240,15 @@ test('ignores closed sessions and detaches retired groups on leave', async (): P
   expect<number>(retiredRemoves).toBe(0)
   expect<boolean>(kept.has(session)).toBe(false)
   expect<number>(kept.size).toBe(0)
+
+  let encodesAfterClose = 0
+  const originalEncode = protocol.encode.bind(protocol)
+  protocol.encode = (packet: unknown): Uint8Array | null => {
+    encodesAfterClose += 1
+    return originalEncode(packet)
+  }
+  session.send(Score.of({ points: 5 }))
+  expect<number>(encodesAfterClose).toBe(0)
 
   const fresh = protocol.group<string>()
   fresh.add(session)

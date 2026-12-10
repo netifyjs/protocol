@@ -95,6 +95,11 @@ export abstract class TextProtocol extends Protocol {
   ).utf8Slice
 
   /**
+   * Shared scratch buffer for decoding short WebSocket text frames
+   */
+  private static readonly inboundScratch: Uint8Array = new Uint8Array(4096)
+
+  /**
    * Most bytes a packet takes before its delimiter
    */
   public readonly maxFrameLength: number
@@ -185,6 +190,37 @@ export abstract class TextProtocol extends Protocol {
   }
 
   /**
+   * Decodes a UTF-8 byte range into a string
+   * @param bytes backing array
+   * @param start first byte of the text
+   * @param end index just past the text
+   */
+  public decodeText(bytes: Uint8Array, start: number, end: number): string {
+    return TextProtocol.utf8Slice.call(bytes, start, end)
+  }
+
+  /**
+   * Reads one whole packet from a string, encoding short inputs into scratch bytes
+   * @param text the packet without its delimiter
+   * @param byteLength known UTF-8 byte length, or -1
+   */
+  public decodeString(text: string, byteLength: number): object {
+    this.clearFailurePolicy()
+    const scratch = TextProtocol.inboundScratch
+    const maxBytes = byteLength >= 0 ? byteLength : text.length * 3
+    if (maxBytes <= scratch.length) {
+      const written =
+        text.length === 0
+          ? 0
+          : TextProtocol.utf8Write.call(scratch, text, 0, maxBytes)
+      const parsed = this.parseBytes(scratch, 0, written)
+      if (parsed !== null) return parsed
+    }
+
+    return this.message(text)
+  }
+
+  /**
    * Reads one whole packet straight off UTF-8 bytes without its delimiter
    * @param bytes backing array
    * @param start first byte of the packet
@@ -210,13 +246,7 @@ export abstract class TextProtocol extends Protocol {
    * @param packet what's being sent
    */
   public measure(packet: unknown): number {
-    let text: string | null
-    try {
-      text = this.format(packet)
-    } catch {
-      return -1
-    }
-
+    const text = this.format(packet)
     if (text === null) return -1
 
     this.measured = text
@@ -254,7 +284,11 @@ export abstract class TextProtocol extends Protocol {
    */
   public text(packet: unknown): string | null {
     const text = this.format(packet)
-    if (text !== null && Buffer.byteLength(text) > this.maxFrameLength) {
+    if (
+      text !== null &&
+      text.length * 3 > this.maxFrameLength &&
+      Buffer.byteLength(text) > this.maxFrameLength
+    ) {
       throw new EncoderError('Packet is too large')
     }
 
