@@ -63,7 +63,7 @@ export class MessagePackFrameCodec extends PacketCodec<object> {
         content.skipBytes(size)
         let decoded: object
         try {
-          decoded = this.packets.read(content.array.subarray(from, from + size))
+          decoded = this.packets.readRange(content.array, from, from + size)
         } catch (error) {
           if (!this.protocol.handlesInvalid) {
             this.protocol.clearFailurePolicy()
@@ -137,6 +137,46 @@ export class MessagePackFrameCodec extends PacketCodec<object> {
    */
   public override framed(): boolean {
     return true
+  }
+
+  /**
+   * Supports raw binary writes on a native WebSocket
+   */
+  public override directFrame(): boolean {
+    return true
+  }
+
+  /**
+   * Encodes a packet into MessagePack bytes without a stream length prefix, or null
+   * @param message anything heading out
+   */
+  public override encodeRaw(message: unknown): Uint8Array | null {
+    if (
+      message instanceof BinaryWebSocketFrame ||
+      message instanceof TextWebSocketFrame
+    ) {
+      return null
+    }
+
+    return this.packets.message(message)
+  }
+
+  /**
+   * Wraps raw MessagePack bytes in a WebSocket binary frame
+   * @param payload raw MessagePack bytes
+   */
+  public override frameRaw(payload: Uint8Array | string): unknown {
+    return payload instanceof Uint8Array
+      ? new BinaryWebSocketFrame(payload)
+      : payload
+  }
+
+  /**
+   * Strips the stream length prefix for a native WebSocket binary message
+   * @param bytes the packet as the protocol encodes it for a stream
+   */
+  public override rawFrame(bytes: Uint8Array): Uint8Array {
+    return bytes.subarray(this.packets.lengthSize)
   }
 
   /**
@@ -229,6 +269,6 @@ export class MessagePackFrameCodec extends PacketCodec<object> {
 
     const from = content.arrayOffset + content.readerIndex
     content.skipBytes(size)
-    return this.packets.read(content.array.subarray(from, from + size))
+    return this.packets.readRange(content.array, from, from + size)
   }
 }

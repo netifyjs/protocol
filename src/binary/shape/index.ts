@@ -12,7 +12,14 @@ import { BooleanField } from '../../field/boolean/index.ts'
 import { BytesField } from '../../field/bytes/index.ts'
 import { ChoiceField } from '../../field/choice/index.ts'
 import { CustomField } from '../../field/custom/index.ts'
+import { DateField } from '../../field/date/index.ts'
+import {
+  DiscriminatedField,
+  type DiscriminatedEntry,
+  type DiscriminatedVariants,
+} from '../../field/discriminated/index.ts'
 import { FallbackField } from '../../field/fallback/index.ts'
+import { FlagsField } from '../../field/flags/index.ts'
 import { JsonField } from '../../field/json/index.ts'
 import { ListField } from '../../field/list/index.ts'
 import { LiteralField } from '../../field/literal/index.ts'
@@ -21,10 +28,12 @@ import { NestedField } from '../../field/nested/index.ts'
 import { NumberField, type NumberKind } from '../../field/number/index.ts'
 import { OptionalField } from '../../field/optional/index.ts'
 import { QuantizedField } from '../../field/quantized/index.ts'
+import { SetField } from '../../field/set/index.ts'
 import { TextField } from '../../field/text/index.ts'
 import { TransformField } from '../../field/transform/index.ts'
 import { TupleField } from '../../field/tuple/index.ts'
 import { UnionField } from '../../field/union/index.ts'
+import { UuidField } from '../../field/uuid/index.ts'
 import { Packet } from '../../packet/index.ts'
 import type { SchemaEntry, SchemaType } from '../../schema/index.ts'
 import type { PacketReader } from '../reader/index.ts'
@@ -207,6 +216,13 @@ export class BinaryShape<P> {
    * Shared 8-byte scratch array for float and 64-bit conversions
    */
   private static readonly scratchBytes: Uint8Array = new Uint8Array(8)
+
+  /**
+   * Shared 16-byte scratch array for UUID writes
+   */
+  private static readonly uuidBytes: Uint8Array = new Uint8Array(
+    UuidField.byteLength,
+  )
 
   /**
    * DataView over the shared 8-byte scratch array
@@ -479,6 +495,7 @@ export class BinaryShape<P> {
       'schema',
       'Failure',
       'Shape',
+      'Uuid',
       'utf8Slice',
       'sb',
       'sv',
@@ -488,6 +505,7 @@ export class BinaryShape<P> {
       schema,
       DecoderError,
       BinaryShape,
+      UuidField,
       BinaryShape.utf8Slice,
       BinaryShape.scratchBytes,
       BinaryShape.scratchView,
@@ -505,7 +523,11 @@ export class BinaryShape<P> {
       helperNames: new Map<unknown, string>(),
       nextHelper: 0,
     }
-    const steps: string[] = []
+    const sequence: {
+      readonly field: FieldType<unknown>
+      readonly valueName: string
+      readonly tag: string
+    }[] = []
     const fields: string[] = []
     const args: string[] = []
 
@@ -514,19 +536,13 @@ export class BinaryShape<P> {
       if (entry === undefined) continue
 
       const valueName = `v${String(index)}`
-      const tag = String(index)
-      const step = BinaryShape.emitDirectRead(
-        entry.field,
-        valueName,
-        tag,
-        context,
-      )
-      if (step === null) return null
-
-      steps.push(step)
+      sequence.push({ field: entry.field, valueName, tag: String(index) })
       fields.push(`${Compiled.key(entry.name)}: ${valueName}`)
       args.push(valueName)
     }
+
+    const steps = BinaryShape.emitDirectReadSequence(sequence, context)
+    if (steps === null) return null
 
     steps.push(
       "if (at !== end) throw new Failure('Packet has bytes left over')",
@@ -569,6 +585,7 @@ export class BinaryShape<P> {
    * @param opcodeSize bytes in the opcode
    * @param opcode packet opcode on the wire
    * @param maxFrameLength largest frame body allowed
+   * @param maxDecompressedBytes largest uncompressed payload allowed for compressed framing, or null
    */
   public compileFastWrite(
     endian: Endian,
@@ -576,15 +593,18 @@ export class BinaryShape<P> {
     opcodeSize: 1 | 2,
     opcode: number,
     maxFrameLength: number,
+    maxDecompressedBytes: number | null = null,
   ): DirectWrite | null {
     const schema = this.type.schema
     const little = endian === 'little'
-    const header = lengthSize + opcodeSize
+    const compressed = maxDecompressedBytes !== null
+    const header = lengthSize + (compressed ? 1 : 0) + opcodeSize
     const entries = schema.entries
     const parameters: string[] = [
       'schema',
       'Failure',
       'Buf',
+      'Uuid',
       'utf8Write',
       'sb',
       'sv',
@@ -593,6 +613,7 @@ export class BinaryShape<P> {
       schema,
       EncoderError,
       ByteBuf,
+      UuidField,
       BinaryShape.utf8Write,
       BinaryShape.scratchBytes,
       BinaryShape.scratchView,
@@ -632,19 +653,36 @@ export class BinaryShape<P> {
       if (step.length > 0) steps.push(step)
     }
 
-    steps.push(
-      'const total = at - offset',
-      `const body = total - ${String(lengthSize)}`,
-      `if (body > ${String(maxFrameLength)}) throw new Failure('Packet is too large')`,
-      BinaryShape.emitPutInteger('offset', lengthSize, 'body', little),
-      BinaryShape.emitPutInteger(
-        `offset + ${String(lengthSize)}`,
-        opcodeSize,
-        String(opcode),
-        little,
-      ),
-      'return total',
-    )
+    if (compressed) {
+      steps.push(
+        'const total = at - offset',
+        `const body = total - ${String(lengthSize)}`,
+        `if (body - 1 > ${String(maxDecompressedBytes)} || body > ${String(maxFrameLength)}) throw new Failure('Packet is too large')`,
+        BinaryShape.emitPutInteger('offset', lengthSize, 'body', little),
+        `target[offset + ${String(lengthSize)}] = 0`,
+        BinaryShape.emitPutInteger(
+          `offset + ${String(lengthSize + 1)}`,
+          opcodeSize,
+          String(opcode),
+          little,
+        ),
+        'return total',
+      )
+    } else {
+      steps.push(
+        'const total = at - offset',
+        `const body = total - ${String(lengthSize)}`,
+        `if (body > ${String(maxFrameLength)}) throw new Failure('Packet is too large')`,
+        BinaryShape.emitPutInteger('offset', lengthSize, 'body', little),
+        BinaryShape.emitPutInteger(
+          `offset + ${String(lengthSize)}`,
+          opcodeSize,
+          String(opcode),
+          little,
+        ),
+        'return total',
+      )
+    }
 
     const preamble =
       context.helpers.length > 0
@@ -833,7 +871,7 @@ export class BinaryShape<P> {
       return `if (typeof ${value} !== 'boolean') throw new Failure(${owner}.refusal(${value}) ?? 'Boolean is invalid')\nwriter.boolean(${value})`
     }
 
-    if (field instanceof TextField && field.pattern === null) {
+    if (field instanceof TextField && !field.hasContentCheck) {
       const checks = [`typeof ${value} !== 'string'`]
       if (field.min > 0) checks.push(`${value}.length < ${String(field.min)}`)
       if (field.max !== null) {
@@ -845,13 +883,17 @@ export class BinaryShape<P> {
 
     if (field instanceof BytesField) {
       const checks = [`!(${value} instanceof Uint8Array)`]
-      if (field.min > 0) checks.push(`${value}.length < ${String(field.min)}`)
-      if (field.max !== null) {
-        checks.push(`${value}.length > ${String(field.max)}`)
+      if (field.fixed !== null) {
+        checks.push(`${value}.length !== ${String(field.fixed)}`)
+      } else {
+        if (field.min > 0) checks.push(`${value}.length < ${String(field.min)}`)
+        if (field.max !== null) {
+          checks.push(`${value}.length > ${String(field.max)}`)
+        }
       }
 
       const call =
-        field.prefix === 0
+        field.fixed !== null || field.prefix === 0
           ? `writer.bytes(${value})`
           : `writer.blob(${value}, ${String(field.prefix)})`
       return `if (${checks.join(' || ')}) throw new Failure(${owner}.refusal(${value}) ?? 'Bytes are invalid')\n${call}`
@@ -881,17 +923,126 @@ export class BinaryShape<P> {
   }
 
   /**
+   * Fixed wire byte width of a field supported by direct reads, or null
+   * @param field field to inspect
+   */
+  private static directFixedWidth(field: FieldType<unknown>): number | null {
+    if (field instanceof NumberField) {
+      if (field.kind === 'varint' || field.kind === 'varuint') return null
+
+      return BinaryShape.widths[field.kind]
+    }
+
+    if (field instanceof BigIntField) return 8
+    if (field instanceof QuantizedField) return field.width
+    if (field instanceof BooleanField) return 1
+    if (ChoiceField.is(field)) return field.width
+    if (field instanceof LiteralField) return 0
+    if (FallbackField.is(field))
+      return BinaryShape.directFixedWidth(field.inner)
+    if (field instanceof BytesField) return field.fixed
+    if (field instanceof UuidField) return UuidField.byteLength
+    if (FlagsField.is(field)) return field.width
+    if (field instanceof DateField) return 8
+    return null
+  }
+
+  /**
+   * Emits direct byte read statements for a field sequence, coalescing fixed-width bounds checks
+   * @param items ordered fields and variable bindings
+   * @param context compilation state
+   */
+  private static emitDirectReadSequence(
+    items: readonly {
+      readonly field: FieldType<unknown>
+      readonly valueName: string
+      readonly tag: string
+    }[],
+    context: DirectReadContext,
+  ): string[] | null {
+    const steps: string[] = []
+    let index = 0
+
+    while (index < items.length) {
+      const item = items[index]
+      if (item === undefined) {
+        index += 1
+        continue
+      }
+
+      const firstWidth = BinaryShape.directFixedWidth(item.field)
+      if (firstWidth === null) {
+        const step = BinaryShape.emitDirectRead(
+          item.field,
+          item.valueName,
+          item.tag,
+          context,
+          false,
+        )
+        if (step === null) return null
+
+        steps.push(step)
+        index += 1
+        continue
+      }
+
+      let total = firstWidth
+      let runEnd = index + 1
+      while (runEnd < items.length) {
+        const next = items[runEnd]
+        if (next === undefined) break
+
+        const nextWidth = BinaryShape.directFixedWidth(next.field)
+        if (nextWidth === null) break
+
+        total += nextWidth
+        runEnd += 1
+      }
+
+      if (total === 1) {
+        steps.push("if (at >= end) throw new Failure('Packet is too short')")
+      } else if (total > 1) {
+        steps.push(
+          `if (at + ${String(total)} > end) throw new Failure('Packet is too short')`,
+        )
+      }
+
+      for (let cursor = index; cursor < runEnd; cursor++) {
+        const current = items[cursor]
+        if (current === undefined) continue
+
+        const step = BinaryShape.emitDirectRead(
+          current.field,
+          current.valueName,
+          current.tag,
+          context,
+          true,
+        )
+        if (step === null) return null
+
+        steps.push(step)
+      }
+
+      index = runEnd
+    }
+
+    return steps
+  }
+
+  /**
    * Direct byte read statements for one field, or null
    * @param field what it holds
    * @param value local variable to receive it
    * @param tag suffix for helper variables
    * @param context compilation state
+   * @param checked whether a coalesced bounds check already covers this field
    */
   private static emitDirectRead(
     field: FieldType<unknown>,
     value: string,
     tag: string,
     context: DirectReadContext,
+    checked = false,
   ): string | null {
     const little = context.little
     const parameters = context.parameters
@@ -915,19 +1066,33 @@ export class BinaryShape<P> {
     if (field instanceof NumberField) {
       let read: string | null
       if (field.kind === 'float32') {
-        read = [
-          "if (at + 4 > end) throw new Failure('Packet is too short')",
+        const lines: string[] = []
+        if (!checked) {
+          lines.push(
+            "if (at + 4 > end) throw new Failure('Packet is too short')",
+          )
+        }
+
+        lines.push(
           'sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]',
           `const ${value} = sv.getFloat32(0, ${String(little)})`,
           'at += 4',
-        ].join('\n')
+        )
+        read = lines.join('\n')
       } else if (field.kind === 'float64') {
-        read = [
-          "if (at + 8 > end) throw new Failure('Packet is too short')",
+        const lines: string[] = []
+        if (!checked) {
+          lines.push(
+            "if (at + 8 > end) throw new Failure('Packet is too short')",
+          )
+        }
+
+        lines.push(
           'sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]',
           `const ${value} = sv.getFloat64(0, ${String(little)})`,
           'at += 8',
-        ].join('\n')
+        )
+        read = lines.join('\n')
       } else if (field.kind === 'varuint') {
         read = [
           "if (at >= end) throw new Failure('Packet is too short')",
@@ -981,7 +1146,7 @@ export class BinaryShape<P> {
           '}',
         ].join('\n')
       } else {
-        read = BinaryShape.emitReadInteger(field.kind, value, little)
+        read = BinaryShape.emitReadInteger(field.kind, value, little, checked)
       }
 
       if (read === null) return null
@@ -997,12 +1162,17 @@ export class BinaryShape<P> {
     }
 
     if (field instanceof BigIntField) {
-      const read = [
-        "if (at + 8 > end) throw new Failure('Packet is too short')",
+      const lines: string[] = []
+      if (!checked) {
+        lines.push("if (at + 8 > end) throw new Failure('Packet is too short')")
+      }
+
+      lines.push(
         'sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]',
         `const ${value} = sv.${field.kind === 'int64' ? 'getBigInt64' : 'getBigUint64'}(0, ${String(little)})`,
         'at += 8',
-      ].join('\n')
+      )
+      const read = lines.join('\n')
       if (!field.ruled) return read
 
       bindField()
@@ -1014,7 +1184,9 @@ export class BinaryShape<P> {
     if (field instanceof QuantizedField) {
       bindField()
       const rawVar = `qr_${tag}`
-      const lines = [BinaryShape.emitReadPrefix(field.width, rawVar, little)]
+      const lines = [
+        BinaryShape.emitReadPrefix(field.width, rawVar, little, checked),
+      ]
       const maxWire = 2 ** (8 * field.width) - 1
       if (field.steps < maxWire) {
         lines.push(
@@ -1027,14 +1199,17 @@ export class BinaryShape<P> {
     }
 
     if (field instanceof BooleanField) {
-      return appendRule(
-        [
-          "if (at >= end) throw new Failure('Packet is too short')",
-          `const bf_${tag} = bytes[at++]`,
-          `if (bf_${tag} > 1) throw new Failure('Flag is invalid')`,
-          `const ${value} = bf_${tag} === 1`,
-        ].join('\n'),
+      const lines: string[] = []
+      if (!checked) {
+        lines.push("if (at >= end) throw new Failure('Packet is too short')")
+      }
+
+      lines.push(
+        `const bf_${tag} = bytes[at++]`,
+        `if (bf_${tag} > 1) throw new Failure('Flag is invalid')`,
+        `const ${value} = bf_${tag} === 1`,
       )
+      return appendRule(lines.join('\n'))
     }
 
     if (ChoiceField.is(field)) {
@@ -1042,7 +1217,12 @@ export class BinaryShape<P> {
       parameters.push(namesVar)
       values.push(field.names)
       const idxVar = `ci_${tag}`
-      const readIdx = BinaryShape.emitReadPrefix(field.width, idxVar, little)
+      const readIdx = BinaryShape.emitReadPrefix(
+        field.width,
+        idxVar,
+        little,
+        checked,
+      )
       return appendRule(
         [
           readIdx,
@@ -1065,11 +1245,28 @@ export class BinaryShape<P> {
         value,
         `${tag}_d`,
         context,
+        checked,
       )
       return inner === null ? null : appendRule(inner)
     }
 
     if (field instanceof BytesField) {
+      if (field.fixed !== null) {
+        const size = String(field.fixed)
+        const lines: string[] = []
+        if (!checked) {
+          lines.push(
+            `if (at + ${size} > end) throw new Failure('Packet is too short')`,
+          )
+        }
+
+        lines.push(
+          `const ${value} = Shape.copySlice(bytes, at, ${size})`,
+          `at += ${size}`,
+        )
+        return appendRule(lines.join('\n'))
+      }
+
       const lengthVar = `bl_${tag}`
       const readLength =
         field.prefix === 0
@@ -1091,6 +1288,56 @@ export class BinaryShape<P> {
       lines.push(
         `const ${value} = Shape.copySlice(bytes, at, ${lengthVar})`,
         `at += ${lengthVar}`,
+      )
+      return appendRule(lines.join('\n'))
+    }
+
+    if (field instanceof UuidField) {
+      const lines: string[] = []
+      if (!checked) {
+        lines.push(
+          "if (at + 16 > end) throw new Failure('Packet is too short')",
+        )
+      }
+
+      lines.push(`const ${value} = Uuid.readBytes(bytes, at)`, 'at += 16')
+      return appendRule(lines.join('\n'))
+    }
+
+    if (FlagsField.is(field)) {
+      bindField()
+      const maskVar = `fm_${tag}`
+      const lines = [
+        BinaryShape.emitReadPrefix(field.width, maskVar, little, checked),
+      ]
+      if (field.names.length < field.width * 8) {
+        lines.push(
+          `if (((${maskVar} >>> 0) & ~${String(field.validMask)}) !== 0) throw new Failure('Flags are invalid')`,
+        )
+      }
+
+      lines.push(`const ${value} = ${owner}.unpack(${maskVar})`)
+      return appendRule(lines.join('\n'))
+    }
+
+    if (field instanceof DateField) {
+      const hiExpr = little
+        ? '(bytes[at + 4] | (bytes[at + 5] << 8) | (bytes[at + 6] << 16) | (bytes[at + 7] << 24)) | 0'
+        : '((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) | 0'
+      const loExpr = little
+        ? '(bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16) | (bytes[at + 3] << 24)) >>> 0'
+        : '((bytes[at + 4] << 24) | (bytes[at + 5] << 16) | (bytes[at + 6] << 8) | bytes[at + 7]) >>> 0'
+      const msVar = `dm_${tag}`
+      const lines: string[] = []
+      if (!checked) {
+        lines.push("if (at + 8 > end) throw new Failure('Packet is too short')")
+      }
+
+      lines.push(
+        `const ${msVar} = (${hiExpr}) * 4294967296 + (${loExpr})`,
+        'at += 8',
+        `if (${msVar} < ${String(field.minMs)} || ${msVar} > ${String(field.maxMs)}) throw new Failure('Date is out of range')`,
+        `const ${value} = new Date(${msVar})`,
       )
       return appendRule(lines.join('\n'))
     }
@@ -1123,17 +1370,18 @@ export class BinaryShape<P> {
         checks.push(`${value}.length > ${String(field.max)}`)
       }
 
-      if (field.pattern !== null) {
-        const patternVar = `pt_${tag}`
-        parameters.push(patternVar)
-        values.push(field.pattern)
-        checks.push(`!${patternVar}.test(${value})`)
-      }
-
       if (checks.length > 0) {
         bindField()
         lines.push(
           `if (${checks.join(' || ')}) throw new Failure(${owner}.refusal(${value}) ?? 'Text is invalid')`,
+        )
+      }
+
+      if (field.hasContentCheck) {
+        bindField()
+        lines.push(
+          `const tc_${tag} = ${owner}.checkContent(${value})`,
+          `if (tc_${tag} !== null) throw new Failure(tc_${tag})`,
         )
       }
 
@@ -1204,25 +1452,67 @@ export class BinaryShape<P> {
       return appendRule(lines.join('\n'))
     }
 
+    if (field instanceof SetField) {
+      const minItem = BinaryShape.least(field.item, new Set<unknown>(), 0)
+      if (minItem === 0) return null
+
+      const itemVar = `si_${tag}`
+      const itemCode = BinaryShape.emitDirectRead(
+        field.item,
+        itemVar,
+        `${tag}_s`,
+        context,
+      )
+      if (itemCode === null) return null
+
+      const countVar = `ec_${tag}`
+      const lines = [BinaryShape.emitReadPrefix(field.prefix, countVar, little)]
+      if (field.min > 0) {
+        lines.push(
+          `if (${countVar} < ${String(field.min)}) throw new Failure('Set is too short')`,
+        )
+      }
+
+      if (field.max !== null) {
+        lines.push(
+          `if (${countVar} > ${String(field.max)}) throw new Failure('Set is too long')`,
+        )
+      }
+
+      lines.push(
+        `if (${countVar} * ${String(minItem)} > end - at) throw new Failure('Packet is too short')`,
+        `const ${value} = new Set()`,
+        `for (let idx_${tag} = 0; idx_${tag} < ${countVar}; idx_${tag}++) {`,
+        itemCode,
+        `if (${value}.has(${itemVar})) throw new Failure('Item is repeated')`,
+        `${value}.add(${itemVar})`,
+        '}',
+      )
+      return appendRule(lines.join('\n'))
+    }
+
     if (TupleField.is(field)) {
       const itemVars: string[] = []
-      const lines: string[] = []
+      const tupleItems: {
+        readonly field: FieldType<unknown>
+        readonly valueName: string
+        readonly tag: string
+      }[] = []
       for (let index = 0; index < field.items.length; index++) {
         const item = field.items[index]
         if (item === undefined) continue
 
         const itemVar = `ti_${tag}_${String(index)}`
-        const step = BinaryShape.emitDirectRead(
-          item,
-          itemVar,
-          `${tag}_t${String(index)}`,
-          context,
-        )
-        if (step === null) return null
-
-        lines.push(step)
+        tupleItems.push({
+          field: item,
+          valueName: itemVar,
+          tag: `${tag}_t${String(index)}`,
+        })
         itemVars.push(itemVar)
       }
+
+      const lines = BinaryShape.emitDirectReadSequence(tupleItems, context)
+      if (lines === null) return null
 
       lines.push(`const ${value} = [${itemVars.join(', ')}]`)
       return appendRule(lines.join('\n'))
@@ -1279,70 +1569,114 @@ export class BinaryShape<P> {
     }
 
     if (field instanceof NestedField) {
-      let helper = context.helperNames.get(field.type)
-      if (helper === undefined) {
-        const helperId = context.nextHelper++
-        helper = `rn_${String(helperId)}`
-        context.helperNames.set(field.type, helper)
-
-        const nestedSchema = field.type.schema
-        const nestedMaker = Packet.maker<unknown>(field.type)
-        const typeParam = `nt_${String(helperId)}`
-        const schemaParam = `ns_${String(helperId)}`
-        const makerParam = `nm_${String(helperId)}`
-        parameters.push(typeParam, schemaParam)
-        values.push(field.type, nestedSchema)
-        if (nestedMaker !== null) {
-          parameters.push(makerParam)
-          values.push(nestedMaker)
-        }
-
-        const nestedSteps: string[] = [
-          `if (depth >= ${String(BinaryShape.deepest)}) throw new Failure('Packet is too deep')`,
-          'depth += 1',
-        ]
-        const nestedFields: string[] = []
-        const nestedArgs: string[] = []
-        for (let index = 0; index < nestedSchema.entries.length; index++) {
-          const entry = nestedSchema.entries[index]
-          if (entry === undefined) continue
-
-          const fieldVar = `nv_${String(helperId)}_${String(index)}`
-          const step = BinaryShape.emitDirectRead(
-            entry.field,
-            fieldVar,
-            `n${String(helperId)}_${String(index)}`,
-            context,
-          )
-          if (step === null) return null
-
-          nestedSteps.push(step)
-          nestedFields.push(`${Compiled.key(entry.name)}: ${fieldVar}`)
-          nestedArgs.push(fieldVar)
-        }
-
-        const build =
-          nestedMaker === null
-            ? `${typeParam}.from({ ${nestedFields.join(', ')} })`
-            : `new ${makerParam}(${nestedArgs.join(', ')})`
-        nestedSteps.push(`const nested = ${build}`)
-        if (nestedSchema.rules.length > 0) {
-          nestedSteps.push(
-            `const nr = ${schemaParam}.breach(nested)`,
-            'if (nr !== null) throw new Failure(nr)',
-          )
-        }
-
-        nestedSteps.push('depth -= 1', 'return nested')
-        context.helpers.push(
-          [`function ${helper}() {`, ...nestedSteps, '}'].join('\n'),
-        )
-      }
+      const helper = BinaryShape.emitNestedReadHelper(field.type, context)
+      if (helper === null) return null
 
       return appendRule(`const ${value} = ${helper}()`)
     }
 
+    if (DiscriminatedField.is(field)) {
+      const cases: string[] = []
+      for (const entry of field.entries) {
+        const helper = BinaryShape.emitNestedReadHelper(entry.type, context)
+        if (helper === null) return null
+
+        cases.push(`case ${String(entry.index)}: ${value} = ${helper}(); break`)
+      }
+
+      return appendRule(
+        [
+          "if (at >= end) throw new Failure('Packet is too short')",
+          `let ${value}`,
+          'switch (bytes[at++]) {',
+          ...cases,
+          "default: throw new Failure('Variant is unknown')",
+          '}',
+        ].join('\n'),
+      )
+    }
+
     return null
+  }
+
+  /**
+   * Emits or reuses a direct byte reader helper for a nested packet class
+   * @param type nested packet class
+   * @param context compilation state
+   */
+  private static emitNestedReadHelper(
+    type: SchemaType<unknown>,
+    context: DirectReadContext,
+  ): string | null {
+    const existing = context.helperNames.get(type)
+    if (existing !== undefined) return existing
+
+    const helperId = context.nextHelper++
+    const helper = `rn_${String(helperId)}`
+    context.helperNames.set(type, helper)
+
+    const nestedSchema = type.schema
+    const nestedMaker = Packet.maker<unknown>(type)
+    const typeParam = `nt_${String(helperId)}`
+    const schemaParam = `ns_${String(helperId)}`
+    const makerParam = `nm_${String(helperId)}`
+    context.parameters.push(typeParam, schemaParam)
+    context.values.push(type, nestedSchema)
+    if (nestedMaker !== null) {
+      context.parameters.push(makerParam)
+      context.values.push(nestedMaker)
+    }
+
+    const nestedSteps: string[] = [
+      `if (depth >= ${String(BinaryShape.deepest)}) throw new Failure('Packet is too deep')`,
+      'depth += 1',
+    ]
+    const nestedSequence: {
+      readonly field: FieldType<unknown>
+      readonly valueName: string
+      readonly tag: string
+    }[] = []
+    const nestedFields: string[] = []
+    const nestedArgs: string[] = []
+    for (let index = 0; index < nestedSchema.entries.length; index++) {
+      const entry = nestedSchema.entries[index]
+      if (entry === undefined) continue
+
+      const fieldVar = `nv_${String(helperId)}_${String(index)}`
+      nestedSequence.push({
+        field: entry.field,
+        valueName: fieldVar,
+        tag: `n${String(helperId)}_${String(index)}`,
+      })
+      nestedFields.push(`${Compiled.key(entry.name)}: ${fieldVar}`)
+      nestedArgs.push(fieldVar)
+    }
+
+    const nestedBody = BinaryShape.emitDirectReadSequence(
+      nestedSequence,
+      context,
+    )
+    if (nestedBody === null) return null
+
+    nestedSteps.push(...nestedBody)
+
+    const build =
+      nestedMaker === null
+        ? `${typeParam}.from({ ${nestedFields.join(', ')} })`
+        : `new ${makerParam}(${nestedArgs.join(', ')})`
+    nestedSteps.push(`const nested = ${build}`)
+    if (nestedSchema.rules.length > 0) {
+      nestedSteps.push(
+        `const nr = ${schemaParam}.breach(nested)`,
+        'if (nr !== null) throw new Failure(nr)',
+      )
+    }
+
+    nestedSteps.push('depth -= 1', 'return nested')
+    context.helpers.push(
+      [`function ${helper}() {`, ...nestedSteps, '}'].join('\n'),
+    )
+    return helper
   }
 
   /**
@@ -1522,6 +1856,19 @@ export class BinaryShape<P> {
 
     if (field instanceof BytesField) {
       bindField()
+      if (field.fixed !== null) {
+        const size = String(field.fixed)
+        return fuse(
+          `if (!(${value} instanceof Uint8Array) || ${value}.length !== ${size}) throw new Failure(${owner}.refusal(${value}) ?? 'Bytes are invalid')`,
+          [
+            field.fixed >= 24
+              ? `target.set(${value}, at)`
+              : `Buf.copyBytes(${value}, 0, target, at, ${size})`,
+            `at += ${size}`,
+          ].join('\n'),
+        )
+      }
+
       const checks = [`!(${value} instanceof Uint8Array)`]
       if (field.min > 0) checks.push(`${value}.length < ${String(field.min)}`)
       if (field.max !== null) {
@@ -1550,6 +1897,45 @@ export class BinaryShape<P> {
       )
     }
 
+    if (field instanceof UuidField) {
+      return fuse(
+        `if (typeof ${value} !== 'string' || !Uuid.writeBytes(${value}, target, at)) throw new Failure('UUID is invalid')`,
+        'at += 16',
+      )
+    }
+
+    if (FlagsField.is(field)) {
+      bindField()
+      const maskVar = `fm_${tag}`
+      return fuse(
+        `const ${maskVar} = ${owner}.pack(${value})\nif (${maskVar} < 0) throw new Failure('Flags are invalid')`,
+        `${BinaryShape.emitPutInteger('at', field.width, maskVar, little)}\nat += ${String(field.width)}`,
+      )
+    }
+
+    if (field instanceof DateField) {
+      bindField()
+      const msVar = `dm_${tag}`
+      const hiVar = `dh_${tag}`
+      const loVar = `dl_${tag}`
+      const put = little
+        ? `${BinaryShape.emitPutInteger('at', 4, loVar, true)}\n${BinaryShape.emitPutInteger('at + 4', 4, hiVar, true)}`
+        : `${BinaryShape.emitPutInteger('at', 4, hiVar, false)}\n${BinaryShape.emitPutInteger('at + 4', 4, loVar, false)}`
+      return fuse(
+        [
+          `if (!(${value} instanceof Date)) throw new Failure('Date is invalid')`,
+          `const ${msVar} = ${value}.getTime()`,
+          `if (!Number.isFinite(${msVar}) || ${msVar} < ${String(field.minMs)} || ${msVar} > ${String(field.maxMs)}) throw new Failure(${owner}.refusal(${value}) ?? 'Date is out of range')`,
+        ].join('\n'),
+        [
+          `const ${hiVar} = Math.floor(${msVar} / 4294967296)`,
+          `const ${loVar} = ${msVar} >>> 0`,
+          put,
+          'at += 8',
+        ].join('\n'),
+      )
+    }
+
     if (field instanceof TextField) {
       bindField()
       const checks = [`typeof ${value} !== 'string'`]
@@ -1558,11 +1944,14 @@ export class BinaryShape<P> {
         checks.push(`${value}.length > ${String(field.max)}`)
       }
 
-      if (field.pattern !== null) {
-        const patternVar = `pt_${tag}`
-        parameters.push(patternVar)
-        values.push(field.pattern)
-        checks.push(`!${patternVar}.test(${value})`)
+      const checkLines = [
+        `if (${checks.join(' || ')}) throw new Failure(${owner}.refusal(${value}) ?? 'Text is invalid')`,
+      ]
+      if (field.hasContentCheck) {
+        checkLines.push(
+          `const tc_${tag} = ${owner}.checkContent(${value})`,
+          `if (tc_${tag} !== null) throw new Failure(tc_${tag})`,
+        )
       }
 
       const prefix = field.prefix
@@ -1589,10 +1978,7 @@ export class BinaryShape<P> {
         BinaryShape.emitPutInteger('at', prefix, lenVar, little),
         `at += ${String(prefix)} + ${lenVar}`,
       ]
-      return fuse(
-        `if (${checks.join(' || ')}) throw new Failure(${owner}.refusal(${value}) ?? 'Text is invalid')`,
-        lines.join('\n'),
-      )
+      return fuse(checkLines.join('\n'), lines.join('\n'))
     }
 
     if (field instanceof OptionalField) {
@@ -1648,6 +2034,42 @@ export class BinaryShape<P> {
           '}',
         ].join('\n'),
         '',
+      )
+    }
+
+    if (field instanceof SetField) {
+      const itemVar = `si_${tag}`
+      const inner = BinaryShape.emitDirectWrite(
+        field.item,
+        itemVar,
+        `${tag}_s`,
+        context,
+      )
+      if (inner === null) return null
+
+      const setChecks = [`!(${value} instanceof Set)`]
+      if (field.min > 0) setChecks.push(`${value}.size < ${String(field.min)}`)
+      if (field.max !== null) {
+        setChecks.push(`${value}.size > ${String(field.max)}`)
+      }
+
+      bindField()
+      const largest = 2 ** (8 * field.prefix) - 1
+      return fuse(
+        `if (${setChecks.join(' || ')}) throw new Failure(${owner}.refusal(${value}) ?? 'Set is invalid')`,
+        [
+          `if (${value}.size > ${String(largest)}) throw new Failure('Length is too large')`,
+          BinaryShape.emitPutInteger(
+            'at',
+            field.prefix,
+            `${value}.size`,
+            little,
+          ),
+          `at += ${String(field.prefix)}`,
+          `for (const ${itemVar} of ${value}) {`,
+          inner,
+          '}',
+        ].join('\n'),
       )
     }
 
@@ -1724,54 +2146,8 @@ export class BinaryShape<P> {
     }
 
     if (field instanceof NestedField) {
-      let helper = context.helperNames.get(field.type)
-      if (helper === undefined) {
-        const helperId = context.nextHelper++
-        helper = `wn_${String(helperId)}`
-        context.helperNames.set(field.type, helper)
-
-        const nestedSchema = field.type.schema
-        const schemaParam = `ns_${String(helperId)}`
-        if (nestedSchema.rules.length > 0) {
-          parameters.push(schemaParam)
-          values.push(nestedSchema)
-        }
-
-        const nestedSteps: string[] = [
-          "if (typeof packet !== 'object' || packet === null) throw new Failure('Packet is invalid')",
-          `if (depth >= ${String(BinaryShape.deepest)}) throw new Failure('Value is too deep')`,
-          'depth += 1',
-        ]
-        if (nestedSchema.rules.length > 0) {
-          nestedSteps.push(
-            `const nr = ${schemaParam}.breach(packet)`,
-            'if (nr !== null) throw new Failure(nr)',
-          )
-        }
-
-        for (let index = 0; index < nestedSchema.entries.length; index++) {
-          const entry = nestedSchema.entries[index]
-          if (entry === undefined) continue
-
-          const key = Compiled.key(entry.name)
-          const fieldVar = `nv_${String(helperId)}_${String(index)}`
-          const step = BinaryShape.emitDirectWrite(
-            entry.field,
-            fieldVar,
-            `n${String(helperId)}_${String(index)}`,
-            context,
-          )
-          if (step === null) return null
-
-          nestedSteps.push(`const ${fieldVar} = packet[${key}]`)
-          if (step.length > 0) nestedSteps.push(step)
-        }
-
-        nestedSteps.push('depth -= 1')
-        context.helpers.push(
-          [`function ${helper}(packet) {`, ...nestedSteps, '}'].join('\n'),
-        )
-      }
+      const helper = BinaryShape.emitNestedWriteHelper(field.type, context)
+      if (helper === null) return null
 
       const lines: string[] = []
       if (field.rules.length > 0) {
@@ -1787,7 +2163,89 @@ export class BinaryShape<P> {
       return lines.join('\n')
     }
 
+    if (DiscriminatedField.is(field)) {
+      const cases: string[] = []
+      for (const entry of field.entries) {
+        const helper = BinaryShape.emitNestedWriteHelper(entry.type, context)
+        if (helper === null) return null
+
+        cases.push(`case ${String(entry.index)}: ${helper}(${value}); break`)
+      }
+
+      bindField()
+      const entryVar = `de_${tag}`
+      return fuse(
+        `const ${entryVar} = ${owner}.of(${value})\nif (${entryVar} === null) throw new Failure('Variant is unknown')`,
+        [
+          `target[at++] = ${entryVar}.index`,
+          `switch (${entryVar}.index) {`,
+          ...cases,
+          '}',
+        ].join('\n'),
+      )
+    }
+
     return null
+  }
+
+  /**
+   * Emits or reuses a direct byte writer helper for a nested packet class
+   * @param type nested packet class
+   * @param context compilation state
+   */
+  private static emitNestedWriteHelper(
+    type: SchemaType<unknown>,
+    context: DirectWriteContext,
+  ): string | null {
+    const existing = context.helperNames.get(type)
+    if (existing !== undefined) return existing
+
+    const helperId = context.nextHelper++
+    const helper = `wn_${String(helperId)}`
+    context.helperNames.set(type, helper)
+
+    const nestedSchema = type.schema
+    const schemaParam = `ns_${String(helperId)}`
+    if (nestedSchema.rules.length > 0) {
+      context.parameters.push(schemaParam)
+      context.values.push(nestedSchema)
+    }
+
+    const nestedSteps: string[] = [
+      "if (typeof packet !== 'object' || packet === null) throw new Failure('Packet is invalid')",
+      `if (depth >= ${String(BinaryShape.deepest)}) throw new Failure('Value is too deep')`,
+      'depth += 1',
+    ]
+    if (nestedSchema.rules.length > 0) {
+      nestedSteps.push(
+        `const nr = ${schemaParam}.breach(packet)`,
+        'if (nr !== null) throw new Failure(nr)',
+      )
+    }
+
+    for (let index = 0; index < nestedSchema.entries.length; index++) {
+      const entry = nestedSchema.entries[index]
+      if (entry === undefined) continue
+
+      const key = Compiled.key(entry.name)
+      const fieldVar = `nv_${String(helperId)}_${String(index)}`
+      const step = BinaryShape.emitDirectWrite(
+        entry.field,
+        fieldVar,
+        `n${String(helperId)}_${String(index)}`,
+        context,
+      )
+      if (step === null) return null
+
+      nestedSteps.push(`const ${fieldVar} = packet[${key}]`)
+      if (step.length > 0) nestedSteps.push(step)
+    }
+
+    nestedSteps.push('depth -= 1')
+    context.helpers.push(
+      [`function ${helper}(packet) {`, ...nestedSteps, '}'].join('\n'),
+    )
+    return helper
   }
 
   /**
@@ -1806,46 +2264,60 @@ export class BinaryShape<P> {
    * @param kind number field kind
    * @param value local variable to receive it
    * @param little whether multi-byte numbers are little endian
+   * @param checked whether a coalesced bounds check already covers this field
    */
   private static emitReadInteger(
     kind: NumberKind,
     value: string,
     little: boolean,
+    checked = false,
   ): string | null {
     if (kind === 'uint8') {
-      return `if (at >= end) throw new Failure('Packet is too short')\nconst ${value} = bytes[at++]`
+      return checked
+        ? `const ${value} = bytes[at++]`
+        : `if (at >= end) throw new Failure('Packet is too short')\nconst ${value} = bytes[at++]`
     }
 
     if (kind === 'int8') {
-      return `if (at >= end) throw new Failure('Packet is too short')\nconst ${value} = (bytes[at++] << 24) >> 24`
+      return checked
+        ? `const ${value} = (bytes[at++] << 24) >> 24`
+        : `if (at >= end) throw new Failure('Packet is too short')\nconst ${value} = (bytes[at++] << 24) >> 24`
     }
 
     if (kind === 'uint16') {
       const expr = little
         ? 'bytes[at] | (bytes[at + 1] << 8)'
         : '(bytes[at] << 8) | bytes[at + 1]'
-      return `if (at + 2 > end) throw new Failure('Packet is too short')\nconst ${value} = ${expr}\nat += 2`
+      return checked
+        ? `const ${value} = ${expr}\nat += 2`
+        : `if (at + 2 > end) throw new Failure('Packet is too short')\nconst ${value} = ${expr}\nat += 2`
     }
 
     if (kind === 'int16') {
       const expr = little
         ? '((bytes[at] | (bytes[at + 1] << 8)) << 16) >> 16'
         : '(((bytes[at] << 8) | bytes[at + 1]) << 16) >> 16'
-      return `if (at + 2 > end) throw new Failure('Packet is too short')\nconst ${value} = ${expr}\nat += 2`
+      return checked
+        ? `const ${value} = ${expr}\nat += 2`
+        : `if (at + 2 > end) throw new Failure('Packet is too short')\nconst ${value} = ${expr}\nat += 2`
     }
 
     if (kind === 'uint32') {
       const expr = little
         ? '(bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16) | (bytes[at + 3] << 24)) >>> 0'
         : '((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0'
-      return `if (at + 4 > end) throw new Failure('Packet is too short')\nconst ${value} = ${expr}\nat += 4`
+      return checked
+        ? `const ${value} = ${expr}\nat += 4`
+        : `if (at + 4 > end) throw new Failure('Packet is too short')\nconst ${value} = ${expr}\nat += 4`
     }
 
     if (kind === 'int32') {
       const expr = little
         ? '(bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16) | (bytes[at + 3] << 24)) | 0'
         : '((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) | 0'
-      return `if (at + 4 > end) throw new Failure('Packet is too short')\nconst ${value} = ${expr}\nat += 4`
+      return checked
+        ? `const ${value} = ${expr}\nat += 4`
+        : `if (at + 4 > end) throw new Failure('Packet is too short')\nconst ${value} = ${expr}\nat += 4`
     }
 
     return null
@@ -1856,27 +2328,35 @@ export class BinaryShape<P> {
    * @param prefix prefix width in bytes
    * @param target local variable to receive the length
    * @param little whether multi-byte numbers are little endian
+   * @param checked whether a coalesced bounds check already covers this field
    */
   private static emitReadPrefix(
     prefix: 1 | 2 | 4,
     target: string,
     little: boolean,
+    checked = false,
   ): string {
     if (prefix === 1) {
-      return `if (at >= end) throw new Failure('Packet is too short')\nconst ${target} = bytes[at++]`
+      return checked
+        ? `const ${target} = bytes[at++]`
+        : `if (at >= end) throw new Failure('Packet is too short')\nconst ${target} = bytes[at++]`
     }
 
     if (prefix === 2) {
       const expr = little
         ? 'bytes[at] | (bytes[at + 1] << 8)'
         : '(bytes[at] << 8) | bytes[at + 1]'
-      return `if (at + 2 > end) throw new Failure('Packet is too short')\nconst ${target} = ${expr}\nat += 2`
+      return checked
+        ? `const ${target} = ${expr}\nat += 2`
+        : `if (at + 2 > end) throw new Failure('Packet is too short')\nconst ${target} = ${expr}\nat += 2`
     }
 
     const expr = little
       ? '(bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16) | (bytes[at + 3] << 24)) >>> 0'
       : '((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0'
-    return `if (at + 4 > end) throw new Failure('Packet is too short')\nconst ${target} = ${expr}\nat += 4`
+    return checked
+      ? `const ${target} = ${expr}\nat += 4`
+      : `if (at + 4 > end) throw new Failure('Packet is too short')\nconst ${target} = ${expr}\nat += 4`
   }
 
   /**
@@ -1945,7 +2425,9 @@ export class BinaryShape<P> {
     if (FallbackField.is(field)) return BinaryShape.rest(field.inner)
     if (TransformField.is(field)) return BinaryShape.rest(field.inner)
 
-    return field instanceof BytesField && field.prefix === 0
+    return (
+      field instanceof BytesField && field.prefix === 0 && field.fixed === null
+    )
   }
 
   /**
@@ -1971,9 +2453,11 @@ export class BinaryShape<P> {
   private static holder(field: FieldType<unknown>): boolean {
     switch (field.kind) {
       case 'list':
+      case 'set':
       case 'tuple':
       case 'map':
       case 'union':
+      case 'discriminated':
       case 'optional':
       case 'nested':
       case 'default':
@@ -1994,7 +2478,7 @@ export class BinaryShape<P> {
     seen: Set<unknown>,
   ): boolean {
     if (BinaryShape.rest(field)) return true
-    if (field instanceof ListField) {
+    if (field instanceof ListField || field instanceof SetField) {
       return BinaryShape.holdsRest(field.item, seen)
     }
 
@@ -2007,6 +2491,17 @@ export class BinaryShape<P> {
       return inside.some((each: FieldType<unknown>): boolean =>
         BinaryShape.holdsRest(each, seen),
       )
+    }
+
+    if (DiscriminatedField.is(field)) {
+      return field.entries.some((entry: DiscriminatedEntry): boolean => {
+        if (seen.has(entry.type)) return false
+
+        seen.add(entry.type)
+        return entry.type.schema.entries.some((child: SchemaEntry): boolean =>
+          BinaryShape.holdsRest(child.field, seen),
+        )
+      })
     }
 
     if (!(field instanceof NestedField) || seen.has(field.type)) return false
@@ -2043,6 +2538,9 @@ export class BinaryShape<P> {
       entry.field instanceof BigIntField ||
       entry.field instanceof QuantizedField ||
       entry.field instanceof BooleanField ||
+      entry.field instanceof UuidField ||
+      FlagsField.is(entry.field) ||
+      entry.field instanceof DateField ||
       ChoiceField.is(entry.field) ||
       entry.field instanceof LiteralField ||
       entry.field instanceof BytesField
@@ -2075,6 +2573,9 @@ export class BinaryShape<P> {
     if (field instanceof QuantizedField) return field.width
     if (field instanceof BigIntField) return 8
     if (field instanceof BooleanField) return 1
+    if (field instanceof UuidField) return UuidField.byteLength
+    if (FlagsField.is(field)) return field.width
+    if (field instanceof DateField) return 8
     if (ChoiceField.is(field)) return field.width
     if (field instanceof TextField) {
       const prefix = field.prefix
@@ -2083,12 +2584,15 @@ export class BinaryShape<P> {
     }
 
     if (field instanceof BytesField) {
+      if (field.fixed !== null) return field.fixed
+
       const prefix = field.prefix
       return (value: unknown): number =>
         prefix + (value instanceof Uint8Array ? value.length : 0)
     }
 
     if (field instanceof ListField) return BinaryShape.listSizer(field, known)
+    if (field instanceof SetField) return BinaryShape.setSizer(field, known)
     if (field instanceof OptionalField) {
       const inner = BinaryShape.sizer(field.inner, known)
       return typeof inner === 'number'
@@ -2117,6 +2621,10 @@ export class BinaryShape<P> {
     if (TupleField.is(field)) return BinaryShape.tupleSizer(field, known)
     if (field instanceof MapField) return BinaryShape.mapSizer(field, known)
     if (field instanceof UnionField) return BinaryShape.unionSizer(field, known)
+    if (DiscriminatedField.is(field)) {
+      return BinaryShape.discriminatedSizer(field, known)
+    }
+
     if (FallbackField.is(field)) return BinaryShape.sizer(field.inner, known)
     if (TransformField.is(field)) {
       return BinaryShape.transformSizer(field, known, cache)
@@ -2144,12 +2652,16 @@ export class BinaryShape<P> {
 
     if (field instanceof BigIntField) return 8
     if (field instanceof QuantizedField) return field.width
+    if (field instanceof UuidField) return UuidField.byteLength
+    if (FlagsField.is(field)) return field.width
+    if (field instanceof DateField) return 8
     if (ChoiceField.is(field)) return field.width
+    if (field instanceof BytesField) return field.fixed ?? field.prefix
     if (
       field instanceof TextField ||
-      field instanceof BytesField ||
       field instanceof JsonField ||
       field instanceof ListField ||
+      field instanceof SetField ||
       field instanceof MapField
     ) {
       return field.prefix
@@ -2166,6 +2678,24 @@ export class BinaryShape<P> {
 
     if (FallbackField.is(field) || TransformField.is(field)) {
       return BinaryShape.least(field.inner, seen, custom)
+    }
+
+    if (DiscriminatedField.is(field)) {
+      let smallest = Number.POSITIVE_INFINITY
+      for (const entry of field.entries) {
+        if (seen.has(entry.type)) return 1
+
+        seen.add(entry.type)
+        const total = entry.type.schema.entries.reduce(
+          (sum: number, child: SchemaEntry): number =>
+            sum + BinaryShape.least(child.field, seen, custom),
+          0,
+        )
+        seen.delete(entry.type)
+        if (total < smallest) smallest = total
+      }
+
+      return 1 + (smallest === Number.POSITIVE_INFINITY ? 0 : smallest)
     }
 
     if (field instanceof NestedField) {
@@ -2335,6 +2865,65 @@ export class BinaryShape<P> {
   }
 
   /**
+   * Most bytes a discriminated field can take, its variant index included
+   * @param field what it holds
+   * @param known shapes compiled so far
+   */
+  private static discriminatedSizer(
+    field: DiscriminatedField<DiscriminatedVariants>,
+    known: Map<unknown, BinaryShape<unknown>>,
+  ): Size {
+    const shapes = field.entries.map(
+      (entry: DiscriminatedEntry): BinaryShape<unknown> =>
+        BinaryShape.of<unknown>(entry.type, known),
+    )
+
+    return (value: unknown): number => {
+      const entry = field.of(value)
+      if (entry === null) return 1
+
+      const shape = shapes[entry.index]
+      if (shape === undefined) return 1
+      if (BinaryShape.boundDepth >= BinaryShape.deepest) {
+        throw new EncoderError('Value is too deep')
+      }
+
+      BinaryShape.boundDepth += 1
+      try {
+        return 1 + shape.bound(value as object)
+      } finally {
+        BinaryShape.boundDepth -= 1
+      }
+    }
+  }
+
+  /**
+   * Bounds a set from its count and items
+   * @param field the set
+   * @param known shapes compiled so far
+   */
+  private static setSizer(
+    field: SetField<unknown>,
+    known: Map<unknown, BinaryShape<unknown>>,
+  ): Size {
+    const item = BinaryShape.sizer(field.item, known)
+    const prefix = field.prefix
+
+    if (typeof item === 'number') {
+      return (value: unknown): number =>
+        prefix + (value instanceof Set ? value.size * item : 0)
+    }
+
+    return (value: unknown): number => {
+      if (!(value instanceof Set)) return prefix
+
+      let total = prefix
+      for (const each of value as ReadonlySet<unknown>) total += item(each)
+      return total
+    }
+  }
+
+  /**
    * Bounds a list from its count and items
    * @param field the list
    * @param known shapes compiled so far
@@ -2420,14 +3009,29 @@ export class BinaryShape<P> {
     }
 
     if (field instanceof BytesField) {
+      if (field.fixed !== null) {
+        const size = field.fixed
+        return (reader: PacketReader): Uint8Array => reader.bytes(size)
+      }
+
       const prefix = field.prefix
-      if (prefix === 0)
+      if (prefix === 0) {
         return (reader: PacketReader): Uint8Array => reader.rest()
+      }
+
       return (reader: PacketReader): Uint8Array => reader.blob(prefix)
     }
 
+    if (field instanceof UuidField) {
+      return (reader: PacketReader): string =>
+        UuidField.readBytes(reader.bytes(UuidField.byteLength), 0)
+    }
+
+    if (FlagsField.is(field)) return BinaryShape.flagsReader(field)
+    if (field instanceof DateField) return BinaryShape.dateReader(field)
     if (ChoiceField.is(field)) return BinaryShape.choiceReader(field)
     if (field instanceof ListField) return BinaryShape.listReader(field, known)
+    if (field instanceof SetField) return BinaryShape.setReader(field, known)
     if (field instanceof OptionalField) {
       const inner = BinaryShape.reader(field.inner, known)
       return (reader: PacketReader): unknown =>
@@ -2460,8 +3064,13 @@ export class BinaryShape<P> {
     }
 
     if (field instanceof MapField) return BinaryShape.mapReader(field, known)
-    if (field instanceof UnionField)
+    if (field instanceof UnionField) {
       return BinaryShape.unionReader(field, known)
+    }
+
+    if (DiscriminatedField.is(field)) {
+      return BinaryShape.discriminatedReader(field, known)
+    }
     if (field instanceof JsonField) return BinaryShape.jsonReader(field)
     if (FallbackField.is(field)) return BinaryShape.reader(field.inner, known)
     if (TransformField.is(field)) {
@@ -2656,6 +3265,19 @@ export class BinaryShape<P> {
       }
     }
 
+    if (DiscriminatedField.is(field)) {
+      return (value: unknown, writer: PacketWriter): void => {
+        if (field.of(value) === null) {
+          throw new EncoderError('Variant is unknown')
+        }
+
+        const reason = field.breach(value)
+        if (reason !== null) throw new EncoderError(reason)
+
+        write(value, writer)
+      }
+    }
+
     return (value: unknown, writer: PacketWriter): void => {
       const reason = field.refusal(value)
       if (reason !== null) throw new EncoderError(reason)
@@ -2702,20 +3324,41 @@ export class BinaryShape<P> {
     }
 
     if (field instanceof BytesField) {
-      const prefix = field.prefix
-      if (prefix === 0) {
+      if (field.fixed !== null || field.prefix === 0) {
         return (value: unknown, writer: PacketWriter): void => {
           writer.bytes(value as Uint8Array)
         }
       }
 
+      const prefix = field.prefix
       return (value: unknown, writer: PacketWriter): void => {
         writer.blob(value as Uint8Array, prefix)
       }
     }
 
+    if (field instanceof UuidField) {
+      return (value: unknown, writer: PacketWriter): void => {
+        if (
+          typeof value !== 'string' ||
+          !UuidField.writeBytes(value, BinaryShape.uuidBytes, 0)
+        ) {
+          throw new EncoderError('UUID is invalid')
+        }
+
+        writer.bytes(BinaryShape.uuidBytes)
+      }
+    }
+
+    if (FlagsField.is(field)) return BinaryShape.flagsWriter(field)
+    if (field instanceof DateField) {
+      return (value: unknown, writer: PacketWriter): void => {
+        writer.int64(BigInt((value as Date).getTime()))
+      }
+    }
+
     if (ChoiceField.is(field)) return BinaryShape.choiceWriter(field)
     if (field instanceof ListField) return BinaryShape.listWriter(field, known)
+    if (field instanceof SetField) return BinaryShape.setWriter(field, known)
     if (field instanceof OptionalField) {
       const inner = BinaryShape.plainWriter(field.inner, known)
       return (value: unknown, writer: PacketWriter): void => {
@@ -2759,8 +3402,13 @@ export class BinaryShape<P> {
     }
 
     if (field instanceof MapField) return BinaryShape.mapWriter(field, known)
-    if (field instanceof UnionField)
+    if (field instanceof UnionField) {
       return BinaryShape.unionWriter(field, known)
+    }
+
+    if (DiscriminatedField.is(field)) {
+      return BinaryShape.discriminatedWriter(field, known)
+    }
     if (field instanceof JsonField) {
       const prefix = field.prefix
       return (value: unknown, writer: PacketWriter): void => {
@@ -3029,6 +3677,186 @@ export class BinaryShape<P> {
       }
 
       return items
+    }
+  }
+
+  /**
+   * Reads a packed bitmask and unpacks it to a flag map
+   * @param field the flags field
+   */
+  private static flagsReader(field: FlagsField<string>): Read {
+    const width = field.width
+    const validMask = field.validMask
+
+    return (reader: PacketReader): unknown => {
+      const mask =
+        width === 1
+          ? reader.uint8()
+          : width === 2
+            ? reader.uint16()
+            : reader.uint32()
+      if (((mask >>> 0) & ~validMask) !== 0) {
+        throw new DecoderError('Flags are invalid')
+      }
+
+      return field.unpack(mask)
+    }
+  }
+
+  /**
+   * Packs a flag map into an unsigned bitmask and writes it
+   * @param field the flags field
+   */
+  private static flagsWriter(field: FlagsField<string>): Write {
+    const width = field.width
+
+    return (value: unknown, writer: PacketWriter): void => {
+      const mask = field.pack(value)
+      if (mask < 0) throw new EncoderError('Flags are invalid')
+
+      if (width === 1) writer.uint8(mask)
+      else if (width === 2) writer.uint16(mask)
+      else writer.uint32(mask)
+    }
+  }
+
+  /**
+   * Reads an epoch millisecond timestamp and checks its bounds
+   * @param field the date field
+   */
+  private static dateReader(field: DateField): Read {
+    const minBig = BigInt(field.minMs)
+    const maxBig = BigInt(field.maxMs)
+
+    return (reader: PacketReader): Date => {
+      const raw = reader.int64()
+      if (raw < minBig || raw > maxBig) {
+        throw new DecoderError('Date is out of range')
+      }
+
+      return new Date(Number(raw))
+    }
+  }
+
+  /**
+   * Reads a variant index, then that variant packet
+   * @param field what it holds
+   * @param known shapes compiled so far
+   */
+  private static discriminatedReader(
+    field: DiscriminatedField<DiscriminatedVariants>,
+    known: Map<unknown, BinaryShape<unknown>>,
+  ): Read {
+    const shapes = field.entries.map(
+      (entry: DiscriminatedEntry): BinaryShape<unknown> =>
+        BinaryShape.of<unknown>(entry.type, known),
+    )
+
+    return (reader: PacketReader): unknown => {
+      const shape = shapes[reader.uint8()]
+      if (shape === undefined) throw new DecoderError('Variant is unknown')
+
+      reader.enter()
+      try {
+        return shape.read(reader)
+      } finally {
+        reader.leave()
+      }
+    }
+  }
+
+  /**
+   * Writes a variant's index, then its packet fields
+   * @param field what it holds
+   * @param known shapes compiled so far
+   */
+  private static discriminatedWriter(
+    field: DiscriminatedField<DiscriminatedVariants>,
+    known: Map<unknown, BinaryShape<unknown>>,
+  ): Write {
+    const shapes = field.entries.map(
+      (entry: DiscriminatedEntry): BinaryShape<unknown> =>
+        BinaryShape.of<unknown>(entry.type, known),
+    )
+
+    return (value: unknown, writer: PacketWriter): void => {
+      const entry = field.of(value)
+      if (entry === null) throw new EncoderError('Variant is unknown')
+
+      const shape = shapes[entry.index]
+      if (shape === undefined) throw new EncoderError('Variant is unknown')
+      if (BinaryShape.encodeDepth >= BinaryShape.deepest) {
+        throw new EncoderError('Value is too deep')
+      }
+
+      writer.uint8(entry.index)
+      BinaryShape.encodeDepth += 1
+      try {
+        shape.write(value as object, writer)
+      } finally {
+        BinaryShape.encodeDepth -= 1
+      }
+    }
+  }
+
+  /**
+   * Reads a count, then that many distinct items
+   * @param field the set
+   * @param known shapes compiled so far
+   */
+  private static setReader(
+    field: SetField<unknown>,
+    known: Map<unknown, BinaryShape<unknown>>,
+  ): Read {
+    const item = BinaryShape.reader(field.item, known)
+    const prefix = field.prefix
+    const min = field.min
+    const max = field.max ?? Number.MAX_SAFE_INTEGER
+    const least = BinaryShape.least(field.item, new Set<unknown>(), 1)
+    if (least === 0) throw new Error('Set items take no bytes')
+
+    const trusting = BinaryShape.least(field.item, new Set<unknown>(), 0) === 0
+
+    return (reader: PacketReader): Set<unknown> => {
+      const count = reader.size(prefix)
+      if (count < min) throw new DecoderError('Set is too short')
+      if (count > max || count * least > reader.remaining) {
+        throw new DecoderError('Set is too long')
+      }
+
+      const items = new Set<unknown>()
+      for (let index = 0; index < count; index++) {
+        const before = reader.remaining
+        const each = item(reader)
+        if (items.has(each)) throw new DecoderError('Item is repeated')
+
+        items.add(each)
+        if (trusting && reader.remaining === before) {
+          throw new DecoderError('Set item is empty')
+        }
+      }
+
+      return items
+    }
+  }
+
+  /**
+   * Writes a set's count, then each item
+   * @param field the set
+   * @param known shapes compiled so far
+   */
+  private static setWriter(
+    field: SetField<unknown>,
+    known: Map<unknown, BinaryShape<unknown>>,
+  ): Write {
+    const item = BinaryShape.plainWriter(field.item, known)
+    const prefix = field.prefix
+
+    return (value: unknown, writer: PacketWriter): void => {
+      const items = value as ReadonlySet<unknown>
+
+      writer.size(prefix, items.size)
+      for (const each of items) item(each, writer)
     }
   }
 

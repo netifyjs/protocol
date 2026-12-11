@@ -7,6 +7,11 @@ import type { PrefixSize } from '../text/index.ts'
  */
 export type BytesOptions = {
   /**
+   * Exact byte length with no length prefix on binary wires
+   */
+  readonly length?: number
+
+  /**
    * Fewest bytes allowed
    */
   readonly min?: number
@@ -27,6 +32,11 @@ export type BytesOptions = {
  * @class
  */
 export class BytesField extends FieldType<Uint8Array> {
+  /**
+   * Exact fixed byte length on binary wires, or null
+   */
+  public readonly fixed: number | null
+
   /**
    * Fewest bytes allowed
    */
@@ -57,6 +67,26 @@ export class BytesField extends FieldType<Uint8Array> {
   ) {
     super('bytes', rules)
 
+    const fixed = options.length ?? null
+    if (fixed !== null) {
+      if (
+        !Number.isInteger(fixed) ||
+        fixed < 1 ||
+        options.min !== undefined ||
+        options.max !== undefined ||
+        options.prefix !== undefined
+      ) {
+        throw new Error('Limit is invalid')
+      }
+
+      this.fixed = fixed
+      this.min = fixed
+      this.max = fixed
+      this.prefix = 2
+      this.options = options
+      return
+    }
+
     const min = options.min ?? 0
     const max = options.max ?? Number.MAX_SAFE_INTEGER
     if (!Number.isInteger(min) || !Number.isInteger(max) || min < 0) {
@@ -68,6 +98,7 @@ export class BytesField extends FieldType<Uint8Array> {
       throw new Error('Prefix is invalid')
     }
 
+    this.fixed = null
     this.min = min
     this.max = options.max ?? null
     this.prefix = options.prefix ?? 2

@@ -646,7 +646,7 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
    * @param start first byte of the packet
    * @param end index just past the packet
    */
-  private readRange(bytes: Uint8Array, start: number, end: number): object {
+  public readRange(bytes: Uint8Array, start: number, end: number): object {
     this.clearFailurePolicy()
     const fast = this.tryFastRead(bytes, start, end)
     if (fast !== null) return fast

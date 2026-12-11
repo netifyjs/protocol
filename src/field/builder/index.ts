@@ -5,7 +5,13 @@ import { BooleanField } from '../boolean/index.ts'
 import { BytesField, type BytesOptions } from '../bytes/index.ts'
 import { ChoiceField } from '../choice/index.ts'
 import { CustomField, type CustomOptions } from '../custom/index.ts'
+import { DateField, type DateOptions } from '../date/index.ts'
+import {
+  DiscriminatedField,
+  type DiscriminatedVariants,
+} from '../discriminated/index.ts'
 import { FallbackField } from '../fallback/index.ts'
+import { FlagsField } from '../flags/index.ts'
 import { JsonField, type JsonLimits } from '../json/index.ts'
 import { ListField, type ListOptions } from '../list/index.ts'
 import { LiteralField, type LiteralValue } from '../literal/index.ts'
@@ -14,10 +20,12 @@ import { NestedField } from '../nested/index.ts'
 import { NumberField, type NumberOptions } from '../number/index.ts'
 import { OptionalField } from '../optional/index.ts'
 import { QuantizedField, type QuantizedOptions } from '../quantized/index.ts'
+import { SetField, type SetOptions } from '../set/index.ts'
 import { TextField, type TextOptions } from '../text/index.ts'
 import { TransformField, type TransformOptions } from '../transform/index.ts'
 import { TupleField } from '../tuple/index.ts'
 import { UnionField } from '../union/index.ts'
+import { UuidField } from '../uuid/index.ts'
 
 /**
  * Builds the fields a packet schema is made of
@@ -159,6 +167,31 @@ export class Field {
   }
 
   /**
+   * A 128 bit UUID stored as 16 raw bytes on binary wires
+   */
+  public static uuid(): UuidField {
+    return new UuidField()
+  }
+
+  /**
+   * Up to 32 named boolean flags packed into a 1, 2 or 4 byte bitmask
+   * @param names flag names in bit order
+   */
+  public static flags<const T extends string>(
+    names: readonly T[],
+  ): FlagsField<T> {
+    return new FlagsField<T>(names)
+  }
+
+  /**
+   * A UTC timestamp stored as 8 byte epoch ms on binary wires
+   * @param options earliest and latest bounds
+   */
+  public static date(options: DateOptions = {}): DateField {
+    return new DateField(options)
+  }
+
+  /**
    * One of a fixed set of names
    * @param names every name allowed, in wire order
    */
@@ -188,6 +221,18 @@ export class Field {
     options: ListOptions = {},
   ): ListField<T> {
     return new ListField<T>(item, options)
+  }
+
+  /**
+   * A deduplicated collection of values held in a Set
+   * @param item what every item is
+   * @param options count limits and prefix
+   */
+  public static set<T>(
+    item: FieldType<T>,
+    options: SetOptions = {},
+  ): SetField<T> {
+    return new SetField<T>(item, options)
   }
 
   /**
@@ -222,6 +267,18 @@ export class Field {
     members: M,
   ): UnionField<FieldValue<M[number]>> {
     return new UnionField<FieldValue<M[number]>>(members)
+  }
+
+  /**
+   * A tagged union of packet classes with O(1) dispatch
+   * @param tag property name carrying the variant name on named wires
+   * @param variants map of tag names to packet classes
+   */
+  public static discriminated<const V extends DiscriminatedVariants>(
+    tag: string,
+    variants: V,
+  ): DiscriminatedField<V> {
+    return new DiscriminatedField<V>(tag, variants)
   }
 
   /**

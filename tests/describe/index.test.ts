@@ -213,4 +213,61 @@ test('describes protocols and exports standard JSON Schema with recursive $defs'
     recursiveSchema.properties['next']?.anyOf?.[0]?.$ref,
   ).toBe('#/$defs/Root')
   expect<boolean>(recursiveSchema.$defs?.['Root'] !== undefined).toBe(true)
+
+  /**
+   * Discriminated variant A
+   * @class
+   */
+  class PingAction extends Packet.of({ seq: Field.uint32() }) {}
+
+  /**
+   * Discriminated variant B
+   * @class
+   */
+  class BanAction extends Packet.of({ reason: Field.string({ max: 64 }) }) {}
+
+  /**
+   * Packet using new field types for schema export checks
+   * @class
+   */
+  class RichSchema extends Packet.of({
+    id: Field.uuid(),
+    flags: Field.flags(['admin', 'muted']),
+    tags: Field.set<string>(Field.string({ max: 16 }), { min: 1, max: 4 }),
+    at: Field.date(),
+    email: Field.string({ format: 'email' }),
+    site: Field.string({ format: 'url' }),
+    action: Field.discriminated('kind', { ping: PingAction, ban: BanAction }),
+  }) {}
+
+  const richProto = JsonProtocol.of().add<RichSchema>('rich', RichSchema)
+  const richInfo = richProto.describe().packets[0]?.fields
+  expect<string | undefined>(richInfo?.['id']?.kind).toBe('uuid')
+  expect<readonly string[] | undefined>(richInfo?.['flags']?.flags).toEqual([
+    'admin',
+    'muted',
+  ])
+  expect<string | undefined>(richInfo?.['tags']?.kind).toBe('set')
+  expect<string | undefined>(richInfo?.['at']?.kind).toBe('date')
+  expect<string | undefined>(richInfo?.['email']?.format).toBe('email')
+  expect<string | undefined>(richInfo?.['action']?.tag).toBe('kind')
+
+  const richSchema = RichSchema.schema.toJsonSchema()
+  expect<string | undefined>(richSchema.properties['id']?.format).toBe('uuid')
+  expect<boolean | undefined>(
+    richSchema.properties['flags']?.additionalProperties as boolean | undefined,
+  ).toBe(false)
+  expect<boolean | undefined>(richSchema.properties['tags']?.uniqueItems).toBe(
+    true,
+  )
+  expect<string | undefined>(richSchema.properties['at']?.format).toBe(
+    'date-time',
+  )
+  expect<string | undefined>(richSchema.properties['email']?.format).toBe(
+    'email',
+  )
+  expect<string | undefined>(richSchema.properties['site']?.format).toBe('uri')
+  expect<number | undefined>(
+    richSchema.properties['action']?.oneOf?.length,
+  ).toBe(2)
 })

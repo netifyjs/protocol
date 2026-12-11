@@ -32,6 +32,7 @@ export class MapField<K, V> extends FieldType<ReadonlyMap<K, V>> {
    */
   private static readonly keys: ReadonlySet<string> = new Set<string>([
     'string',
+    'uuid',
     'choice',
     'literal',
     'int8',

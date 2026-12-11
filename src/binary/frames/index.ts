@@ -91,6 +91,40 @@ export class BinaryFrameCodec extends BinaryCodec {
   }
 
   /**
+   * Supports raw binary writes on a native WebSocket
+   */
+  public override directFrame(): boolean {
+    return true
+  }
+
+  /**
+   * Encodes a packet into raw binary message bytes, or null
+   * @param message anything heading out
+   */
+  public override encodeRaw(message: unknown): Uint8Array | null {
+    if (
+      message instanceof BinaryWebSocketFrame ||
+      message instanceof TextWebSocketFrame ||
+      message instanceof ByteBuf ||
+      message instanceof Uint8Array
+    ) {
+      return null
+    }
+
+    return this.packets.encode(message)
+  }
+
+  /**
+   * Wraps raw binary bytes in a WebSocket binary frame
+   * @param payload raw binary message bytes
+   */
+  public override frameRaw(payload: Uint8Array | string): unknown {
+    return payload instanceof Uint8Array
+      ? new BinaryWebSocketFrame(payload)
+      : payload
+  }
+
+  /**
    * Wraps an encoded packet in a binary message
    * @param bytes the packet as the protocol encodes it
    */

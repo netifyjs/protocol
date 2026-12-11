@@ -86,6 +86,11 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   private static readonly emptyBytes: Uint8Array = new Uint8Array(0)
 
   /**
+   * Reusable byte buffer for synchronous RPC request decoding
+   */
+  private static readonly rpcBuffer: ByteBuf = ByteBuf.wrap(new Uint8Array(0))
+
+  /**
    * Handlers by packet class
    */
   private readonly typed: Map<unknown, Bound>
@@ -136,6 +141,26 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   private lastTyped: Bound | null
 
   /**
+   * Route name of the last matched handler
+   */
+  private lastRouteName: string
+
+  /**
+   * Route name of the last packet class's unkeyed handler
+   */
+  private lastTypedName: string
+
+  /**
+   * Last matched keyed handler, or null
+   */
+  private lastKeyedBound: Bound | null
+
+  /**
+   * Route name of the last matched keyed handler
+   */
+  private lastKeyedName: string
+
+  /**
    * Session of the last connection read, or null
    */
   private lastSession: Session<U> | null
@@ -160,6 +185,10 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     this.lastType = null
     this.lastKeys = null
     this.lastTyped = null
+    this.lastRouteName = ''
+    this.lastTypedName = ''
+    this.lastKeyedBound = null
+    this.lastKeyedName = ''
     this.lastSession = null
 
     this.events = new Map<unknown, Bound[]>()
@@ -307,7 +336,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     const outcome =
       chain === null
         ? bound(session, message)
-        : chain(bound, session, message, this.routeNames.get(bound) ?? '')
+        : chain(bound, session, message, this.lastRouteName)
     if (outcome !== undefined) this.settle(context, session, outcome)
   }
 
@@ -454,7 +483,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     const outcome =
       chain === null
         ? bound(session, message)
-        : chain(bound, session, message, this.routeNames.get(bound) ?? '')
+        : chain(bound, session, message, this.lastRouteName)
     if (outcome !== undefined) this.settle(context, session, outcome)
   }
 
@@ -678,11 +707,14 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
       return
     }
 
-    const buffer = ByteBuf.wrap(request.body)
+    const buffer = ByteBuf.wrapInto(request.body, PacketDispatcher.rpcBuffer)
     let inner: object | null
+    let remaining: number
     try {
       inner = protocol.decodeInner(buffer)
+      remaining = buffer.readableBytes
     } catch (error) {
+      buffer.clearBacking()
       protocol.clearFailurePolicy()
       let message: string
       if (error instanceof DecoderError) {
@@ -698,7 +730,8 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
       return
     }
 
-    if (inner === null || buffer.readableBytes > 0) {
+    buffer.clearBacking()
+    if (inner === null || remaining > 0) {
       this.recordInvalidRpc(
         context,
         session,
@@ -734,7 +767,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
       outcome =
         chain === null
           ? bound(session, inner)
-          : chain(bound, session, inner, this.routeNames.get(bound) ?? '')
+          : chain(bound, session, inner, this.lastRouteName)
     } catch (error) {
       this.failRpc(context, session, terms.exposeErrors, request.id, error)
       return
@@ -1367,7 +1400,10 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     if (!this.hasKeyed) {
       if (type !== this.lastType) {
         this.lastType = type
-        this.lastTyped = this.typed.get(type) ?? null
+        const bound = this.typed.get(type) ?? null
+        this.lastTyped = bound
+        this.lastRouteName =
+          bound === null ? '' : (this.routeNames.get(bound) ?? '')
       }
 
       return this.lastTyped
@@ -1376,10 +1412,27 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     if (type !== this.lastType) {
       this.lastType = type
       this.lastKeys = this.keyed.get(type) ?? null
-      this.lastTyped = this.typed.get(type) ?? null
+      const typed = this.typed.get(type) ?? null
+      this.lastTyped = typed
+      this.lastTypedName =
+        typed === null ? '' : (this.routeNames.get(typed) ?? '')
     }
 
-    return this.lastKeys?.get((message as Keyed).route) ?? this.lastTyped
+    if (this.lastKeys !== null) {
+      const keyed = this.lastKeys.get((message as Keyed).route)
+      if (keyed !== undefined) {
+        if (keyed !== this.lastKeyedBound) {
+          this.lastKeyedBound = keyed
+          this.lastKeyedName = this.routeNames.get(keyed) ?? ''
+        }
+
+        this.lastRouteName = this.lastKeyedName
+        return keyed
+      }
+    }
+
+    this.lastRouteName = this.lastTypedName
+    return this.lastTyped
   }
 
   /**
@@ -1417,7 +1470,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
 
     if (paused) channel.pauseReads()
     if (serializePeer) session.beginWork()
-    if (paused && session !== null) {
+    if ((paused || serializePeer) && session !== null) {
       let slot = session.holdSlot
       if (slot === null) {
         slot = this.createHoldSlot(session)
@@ -1426,6 +1479,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
 
       if (!slot.busy && slot.owner === this) {
         slot.busy = true
+        slot.peer = serializePeer
         slot.context = context
         outcome.then(slot.fulfilled, slot.rejected)
         return
@@ -1457,17 +1511,20 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   }
 
   /**
-   * Builds reusable promise settlement callbacks for one stream session
-   * @param session connection owning the slot
+   * Builds reusable promise settlement callbacks for one session
+   * @param session connection or peer owning the slot
    */
   private createHoldSlot(session: Session): HoldSlot {
     const slot: HoldSlot = {
       owner: this,
       busy: false,
+      peer: false,
       context: null,
       fulfilled: (value: unknown): void => {
         const active = slot.context
+        const drain = slot.peer
         slot.context = null
+        slot.peer = false
         slot.busy = false
         if (active === null) return
 
@@ -1476,19 +1533,23 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
         } catch (error) {
           active.fireExceptionCaught(error)
         } finally {
-          active.channel.resumeReads()
+          if (drain) this.drainPeer(active, session)
+          else active.channel.resumeReads()
         }
       },
       rejected: (error: unknown): void => {
         const active = slot.context
+        const drain = slot.peer
         slot.context = null
+        slot.peer = false
         slot.busy = false
         if (active === null) return
 
         try {
           active.fireExceptionCaught(error)
         } finally {
-          active.channel.resumeReads()
+          if (drain) this.drainPeer(active, session)
+          else active.channel.resumeReads()
         }
       },
     }
@@ -1642,6 +1703,10 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     this.lastType = null
     this.lastKeys = null
     this.lastTyped = null
+    this.lastRouteName = ''
+    this.lastTypedName = ''
+    this.lastKeyedBound = null
+    this.lastKeyedName = ''
 
     if (route.event) {
       const listeners = this.events.get(route.type) ?? []

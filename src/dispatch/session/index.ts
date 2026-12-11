@@ -22,7 +22,7 @@ import type { AskOptions } from '../../rpc/terms/index.ts'
 /**
  * A group that removes a session on disconnect
  */
-type GroupMembership = {
+export type GroupMembership = {
   /**
    * Takes the session out of the group
    * @param session who disconnected
@@ -45,10 +45,25 @@ type PendingCall = {
    * @param error why the request failed
    */
   readonly reject: (error: Error) => void
+
+  /**
+   * Monotonic time in ms after which this request expires
+   */
+  readonly deadline: number
+
+  /**
+   * Caller abort signal, or null
+   */
+  readonly signal: AbortSignal | null
+
+  /**
+   * Bound abort listener attached to signal, or null
+   */
+  readonly onAbort: (() => void) | null
 }
 
 /**
- * Reusable settlement callbacks for one in-flight async stream handler
+ * Reusable settlement callbacks for one in-flight async handler
  */
 export type HoldSlot = {
   /**
@@ -60,6 +75,11 @@ export type HoldSlot = {
    * Whether a promise is currently attached to this slot
    */
   busy: boolean
+
+  /**
+   * Whether settlement drains a reliable UDP peer instead of resuming stream reads
+   */
+  peer: boolean
 
   /**
    * Pipeline context for the active promise, or null
@@ -115,6 +135,11 @@ export class Session<U = unknown> {
    * Shared resolved promise for connectionless UDP senders
    */
   private static readonly resolved: Promise<void> = Promise.resolve()
+
+  /**
+   * Reusable byte buffer for synchronous RPC reply decoding
+   */
+  private static readonly rpcBuffer: ByteBuf = ByteBuf.wrap(new Uint8Array(0))
 
   /**
    * The channel underneath, shared by every peer on UDP
@@ -232,6 +257,21 @@ export class Session<U = unknown> {
   private pendingRpc: Map<number, PendingCall> | null
 
   /**
+   * Shared timeout sweeper handle for in-flight RPC calls, or null
+   */
+  private rpcTimer: ReturnType<typeof setTimeout> | null
+
+  /**
+   * Monotonic deadline the shared RPC sweeper timer is armed for
+   */
+  private rpcNextDeadline: number
+
+  /**
+   * Bound callback driving the shared RPC sweeper timer, or null
+   */
+  private rpcSweep: (() => void) | null
+
+  /**
    * Whether session close rejection has been wired for RPC calls
    */
   private rpcCloseWired: boolean
@@ -311,6 +351,9 @@ export class Session<U = unknown> {
     this.queued = null
     this.nextRpcId = 0
     this.pendingRpc = null
+    this.rpcTimer = null
+    this.rpcNextDeadline = Number.POSITIVE_INFINITY
+    this.rpcSweep = null
     this.rpcCloseWired = false
     this.invalidHits = 0
     this.directCodec = null
@@ -553,9 +596,19 @@ export class Session<U = unknown> {
       return
     }
 
-    if (this.resolveDirectCodec() !== null) {
-      this.channel.send(encoded)
-      return
+    const codec = this.resolveDirectCodec()
+    if (codec !== null) {
+      if (!codec.framed()) {
+        this.channel.send(encoded)
+        return
+      }
+
+      const payload = codec.rawFrame(encoded)
+      if (payload !== null) {
+        this.channel.queueOutbound(payload)
+        this.channel.flushDirect()
+        return
+      }
     }
 
     this.channel.writeAndFlush(packet)
@@ -598,6 +651,13 @@ export class Session<U = unknown> {
 
     if (allDirect) this.channel.flushDirect()
     else this.channel.flush()
+  }
+
+  /**
+   * Cached sole outbound codec for direct writes, or null
+   */
+  public get directOutbound(): PacketCodec | null {
+    return this.resolveDirectCodec()
   }
 
   /**
@@ -712,29 +772,19 @@ export class Session<U = unknown> {
     }
 
     const deferred = Promise.withResolvers<R>()
+    const deadline = performance.now() + timeout
     let onAbort: (() => void) | null = null
-    const cleanup = (): void => {
-      clearTimeout(timer)
-      if (signal !== null && onAbort !== null) {
-        signal.removeEventListener('abort', onAbort)
-      }
-    }
-
-    const timer = setTimeout((): void => {
-      if (!pending.delete(id)) return
-
-      cleanup()
-      deferred.reject(new Error('Request timed out'))
-    }, timeout)
-    timer.unref()
 
     if (signal !== null) {
       onAbort = (): void => {
-        if (!pending.delete(id)) return
+        const removed = pending.get(id)
+        if (removed === undefined) return
 
-        cleanup()
+        pending.delete(id)
+        if (pending.size === 0) this.clearRpcTimer()
+
         const reason: unknown = signal.reason
-        deferred.reject(
+        removed.reject(
           reason instanceof Error ? reason : new Error('Request aborted'),
         )
       }
@@ -749,27 +799,37 @@ export class Session<U = unknown> {
     pending.set(id, {
       /**
        * Resolves the caller with the decoded reply packet
-       * @param value decoded reply packet
        */
-      resolve: (value: unknown): void => {
-        cleanup()
-        deferred.resolve(value as R)
-      },
+      resolve: deferred.resolve as (value: unknown) => void,
       /**
        * Rejects the caller with an error
-       * @param error why the request failed
        */
-      reject: (error: Error): void => {
-        cleanup()
-        deferred.reject(error)
-      },
+      reject: deferred.reject,
+      /**
+       * Monotonic time in ms after which this request expires
+       */
+      deadline,
+      /**
+       * Caller abort signal, or null
+       */
+      signal,
+      /**
+       * Bound abort listener attached to signal, or null
+       */
+      onAbort,
     })
+    this.armRpcTimer(deadline)
 
     try {
       this.sendEncoded(envelope, encoded)
     } catch (cause) {
-      pending.delete(id)
-      cleanup()
+      const removed = pending.get(id)
+      if (removed !== undefined) {
+        pending.delete(id)
+        Session.detachAbort(removed)
+        if (pending.size === 0) this.clearRpcTimer()
+      }
+
       return Promise.reject(
         cause instanceof Error ? cause : new Error('Send failed', { cause }),
       )
@@ -790,6 +850,9 @@ export class Session<U = unknown> {
     if (entry === undefined) return
 
     pending.delete(reply.id)
+    Session.detachAbort(entry)
+    if (pending.size === 0) this.clearRpcTimer()
+
     if (!reply.ok) {
       entry.reject(
         new Error(reply.error.length > 0 ? reply.error : 'Request failed'),
@@ -803,11 +866,14 @@ export class Session<U = unknown> {
       return
     }
 
-    const buffer = ByteBuf.wrap(reply.body)
+    const buffer = ByteBuf.wrapInto(reply.body, Session.rpcBuffer)
     let decoded: object | null
+    let remaining: number
     try {
       decoded = protocol.decodeInner(buffer)
+      remaining = buffer.readableBytes
     } catch (cause) {
+      buffer.clearBacking()
       protocol.clearFailurePolicy()
       entry.reject(
         cause instanceof DecoderError
@@ -817,9 +883,10 @@ export class Session<U = unknown> {
       return
     }
 
+    buffer.clearBacking()
     if (
       decoded === null ||
-      buffer.readableBytes > 0 ||
+      remaining > 0 ||
       decoded instanceof RpcRequest ||
       decoded instanceof RpcReply ||
       decoded instanceof Hello ||
@@ -843,10 +910,94 @@ export class Session<U = unknown> {
     const pending = this.pendingRpc
     if (pending === null || pending.size === 0) return
 
+    this.clearRpcTimer()
     const entries = [...pending.values()]
     pending.clear()
     for (const entry of entries) {
+      Session.detachAbort(entry)
       entry.reject(new Error(reason))
+    }
+  }
+
+  /**
+   * Arms or pulls forward the shared RPC sweeper timer for an earlier deadline
+   * @param deadline expiry timestamp in ms
+   */
+  private armRpcTimer(deadline: number): void {
+    if (this.rpcTimer !== null && deadline >= this.rpcNextDeadline) return
+
+    if (this.rpcTimer !== null) clearTimeout(this.rpcTimer)
+
+    this.rpcNextDeadline = deadline
+    const delay = Math.max(0, Math.ceil(deadline - performance.now()))
+    let sweep = this.rpcSweep
+    if (sweep === null) {
+      sweep = (): void => {
+        this.sweepRpc()
+      }
+      this.rpcSweep = sweep
+    }
+
+    const timer = setTimeout(sweep, delay)
+    timer.unref()
+    this.rpcTimer = timer
+  }
+
+  /**
+   * Cancels the shared RPC sweeper timer
+   */
+  private clearRpcTimer(): void {
+    if (this.rpcTimer !== null) {
+      clearTimeout(this.rpcTimer)
+      this.rpcTimer = null
+    }
+
+    this.rpcNextDeadline = Number.POSITIVE_INFINITY
+  }
+
+  /**
+   * Rejects expired RPC calls and reschedules the shared timer for the next deadline
+   */
+  private sweepRpc(): void {
+    this.rpcTimer = null
+    this.rpcNextDeadline = Number.POSITIVE_INFINITY
+
+    const pending = this.pendingRpc
+    if (pending === null || pending.size === 0) return
+
+    const now = performance.now()
+    let earliest = Number.POSITIVE_INFINITY
+    let expired: PendingCall[] | null = null
+
+    for (const [id, entry] of pending) {
+      if (entry.deadline <= now) {
+        pending.delete(id)
+        Session.detachAbort(entry)
+        if (expired === null) expired = [entry]
+        else expired.push(entry)
+      } else if (entry.deadline < earliest) {
+        earliest = entry.deadline
+      }
+    }
+
+    if (earliest < Number.POSITIVE_INFINITY) {
+      this.armRpcTimer(Math.max(earliest, now + 1))
+    }
+
+    if (expired !== null) {
+      for (const entry of expired) {
+        entry.reject(new Error('Request timed out'))
+      }
+    }
+  }
+
+  /**
+   * Detaches an optional abort listener from a settled RPC call
+   * @param entry settled call record
+   */
+  private static detachAbort(entry: PendingCall): void {
+    if (entry.signal !== null && entry.onAbort !== null) {
+      entry.signal.removeEventListener('abort', entry.onAbort)
     }
   }
 

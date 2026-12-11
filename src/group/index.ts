@@ -175,6 +175,10 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
     if (total === 0) return 0
     if (total === 1 && except !== null && this.has(except)) return 0
 
+    if (this.streams.size === 0 && this.peers.size === 0) {
+      return this.sendFramedOnly(packet, except)
+    }
+
     const bytes = this.protocol.encode(packet)
     if (bytes === null) throw new EncoderError('Packet is unknown')
 
@@ -183,59 +187,21 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
     if (this.streams.size > 0) {
       const channels = this.streamChannels()
       if (except === null) {
-        for (const channel of channels) channel.send(bytes)
+        for (const channel of channels) channel.sendShared(bytes)
         count += channels.length
       } else {
         const skipped = except.channel
         for (const channel of channels) {
           if (channel === skipped) continue
 
-          channel.send(bytes)
+          channel.sendShared(bytes)
           count += 1
         }
       }
     }
 
     if (this.messages.size > 0) {
-      const list = this.messageSessions()
-      const codecs = this.messageCodecs ?? []
-      let lastCodecClass: unknown = null
-      let lastFrame: unknown = null
-      let frames: Map<unknown, unknown> | null = null
-
-      for (let index = 0; index < list.length; index++) {
-        const session = list[index]
-        if (session === undefined || session === except) continue
-
-        const channel = session.channel
-        const codec = codecs[index] ?? null
-        if (codec === null) {
-          channel.writeAndFlush(bytes)
-          count += 1
-          continue
-        }
-
-        const codecClass: unknown = codec.constructor
-        let framed: unknown
-        const cached = frames === null ? undefined : frames.get(codecClass)
-        if (codecClass === lastCodecClass) {
-          framed = lastFrame
-        } else if (cached !== undefined) {
-          framed = cached
-        } else {
-          framed = codec.frame(bytes)
-          if (lastCodecClass === null) {
-            lastCodecClass = codecClass
-            lastFrame = framed
-          } else {
-            frames ??= new Map<unknown, unknown>([[lastCodecClass, lastFrame]])
-            frames.set(codecClass, framed)
-          }
-        }
-
-        channel.writeAndFlush(framed)
-        count += 1
-      }
+      count += this.sendMessagesFromBytes(bytes, except)
     }
 
     if (this.peers.size > 0) {
@@ -271,21 +237,19 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
     packet: object,
     predicate: (session: Session<U>) => boolean,
   ): void {
-    let bytes: Uint8Array | null = null
-    const encode = (): Uint8Array => {
-      if (bytes !== null) return bytes
-
-      bytes = this.protocol.encode(packet)
-      if (bytes === null) throw new EncoderError('Packet is unknown')
-
-      return bytes
+    if (this.streams.size === 0 && this.peers.size === 0) {
+      if (this.messages.size > 0) this.sendFramedOnlyWhere(packet, predicate)
+      return
     }
+
+    let bytes: Uint8Array | null = null
 
     if (this.streams.size > 0) {
       for (const session of this.streamSessions()) {
         if (!session.active || !predicate(session)) continue
 
-        session.channel.send(encode())
+        bytes ??= this.encodePacket(packet)
+        session.channel.sendShared(bytes)
       }
     }
 
@@ -293,7 +257,9 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
       const list = this.messageSessions()
       const codecs = this.messageCodecs ?? []
       let lastCodecClass: unknown = null
-      let lastFrame: unknown = null
+      let lastRaw: Uint8Array | string | null = null
+      let lastFramed: unknown = null
+      let raws: Map<unknown, Uint8Array | string | null> | null = null
       let frames: Map<unknown, unknown> | null = null
 
       for (let index = 0; index < list.length; index++) {
@@ -302,28 +268,60 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
           continue
         }
 
+        bytes ??= this.encodePacket(packet)
+
         const channel = session.channel
-        const encoded = encode()
         const codec = codecs[index] ?? null
         if (codec === null) {
-          channel.writeAndFlush(encoded)
+          channel.writeAndFlush(bytes)
           continue
         }
 
         const codecClass: unknown = codec.constructor
+        if (session.directOutbound === codec) {
+          let raw: Uint8Array | string | null
+          const cachedRaw = raws === null ? undefined : raws.get(codecClass)
+          if (codecClass === lastCodecClass && lastRaw !== null) {
+            raw = lastRaw
+          } else if (cachedRaw !== undefined) {
+            raw = cachedRaw
+          } else {
+            raw = codec.rawFrame(bytes)
+            if (lastCodecClass === null) {
+              lastCodecClass = codecClass
+              lastRaw = raw
+            } else if (codecClass === lastCodecClass) {
+              lastRaw = raw
+            } else {
+              raws ??= new Map<unknown, Uint8Array | string | null>()
+              if (lastRaw !== null) raws.set(lastCodecClass, lastRaw)
+              raws.set(codecClass, raw)
+            }
+          }
+
+          if (raw !== null) {
+            channel.queueOutbound(raw)
+            channel.flushDirect()
+            continue
+          }
+        }
+
         let framed: unknown
         const cached = frames === null ? undefined : frames.get(codecClass)
-        if (codecClass === lastCodecClass) {
-          framed = lastFrame
+        if (codecClass === lastCodecClass && lastFramed !== null) {
+          framed = lastFramed
         } else if (cached !== undefined) {
           framed = cached
         } else {
-          framed = codec.frame(encoded)
+          framed = codec.frame(bytes)
           if (lastCodecClass === null) {
             lastCodecClass = codecClass
-            lastFrame = framed
+            lastFramed = framed
+          } else if (codecClass === lastCodecClass) {
+            lastFramed = framed
           } else {
-            frames ??= new Map<unknown, unknown>([[lastCodecClass, lastFrame]])
+            frames ??= new Map<unknown, unknown>()
+            if (lastFramed !== null) frames.set(lastCodecClass, lastFramed)
             frames.set(codecClass, framed)
           }
         }
@@ -340,7 +338,8 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
       for (const session of this.peerSessions()) {
         if (!session.active || !predicate(session)) continue
 
-        const encoded = encode()
+        bytes ??= this.encodePacket(packet)
+
         const channel = session.channel
         if (channel !== lastChannel) {
           lastChannel = channel
@@ -349,10 +348,332 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
         }
 
         if (lastCodec !== null) {
-          PacketGroup.relay(session, lastLane, encoded)
+          PacketGroup.relay(session, lastLane, bytes)
         }
       }
     }
+  }
+
+  /**
+   * Encodes a packet with the group protocol, throwing if unknown
+   * @param packet what's being sent
+   */
+  private encodePacket(packet: object): Uint8Array {
+    const bytes = this.protocol.encode(packet)
+    if (bytes === null) throw new EncoderError('Packet is unknown')
+
+    return bytes
+  }
+
+  /**
+   * Encodes once for a framed-only group and delivers raw payloads where possible
+   * @param packet what everyone hears
+   * @param except a member to leave out, or null
+   */
+  private sendFramedOnly(packet: object, except: Session<U> | null): number {
+    const list = this.messageSessions()
+    const codecs = this.messageCodecs ?? []
+    let bytes: Uint8Array | null = null
+    let lastCodecClass: unknown = null
+    let lastRaw: Uint8Array | string | null = null
+    let lastFramed: unknown = null
+    let raws: Map<unknown, Uint8Array | string> | null = null
+    let frames: Map<unknown, unknown> | null = null
+    let count = 0
+
+    for (let index = 0; index < list.length; index++) {
+      const session = list[index]
+      if (session === undefined || session === except) continue
+
+      const channel = session.channel
+      const codec = codecs[index] ?? null
+      if (codec === null) {
+        bytes ??= this.encodePacket(packet)
+
+        channel.writeAndFlush(bytes)
+        count += 1
+        continue
+      }
+
+      const codecClass: unknown = codec.constructor
+      if (codec.directFrame() && codec.protocol === this.protocol) {
+        let raw: Uint8Array | string
+        const cachedRaw = raws === null ? undefined : raws.get(codecClass)
+        if (codecClass === lastCodecClass && lastRaw !== null) {
+          raw = lastRaw
+        } else if (cachedRaw !== undefined) {
+          raw = cachedRaw
+        } else {
+          const encoded = codec.encodeRaw(packet)
+          if (encoded === null) throw new EncoderError('Packet is unknown')
+
+          raw = encoded
+          if (lastCodecClass === null) {
+            lastCodecClass = codecClass
+            lastRaw = raw
+          } else if (codecClass === lastCodecClass) {
+            lastRaw = raw
+          } else {
+            raws ??= new Map<unknown, Uint8Array | string>()
+            if (lastRaw !== null) raws.set(lastCodecClass, lastRaw)
+            raws.set(codecClass, raw)
+          }
+        }
+
+        if (session.directOutbound === codec) {
+          channel.queueOutbound(raw)
+          channel.flushDirect()
+          count += 1
+          continue
+        }
+
+        let framed: unknown
+        const cachedFrame = frames === null ? undefined : frames.get(codecClass)
+        if (codecClass === lastCodecClass && lastFramed !== null) {
+          framed = lastFramed
+        } else if (cachedFrame !== undefined) {
+          framed = cachedFrame
+        } else {
+          framed = codec.frameRaw(raw)
+          if (codecClass === lastCodecClass) {
+            lastFramed = framed
+          } else {
+            frames ??= new Map<unknown, unknown>()
+            if (lastFramed !== null) frames.set(lastCodecClass, lastFramed)
+            frames.set(codecClass, framed)
+          }
+        }
+
+        channel.writeAndFlush(framed)
+        count += 1
+        continue
+      }
+
+      bytes ??= this.encodePacket(packet)
+
+      let framed: unknown
+      const cached = frames === null ? undefined : frames.get(codecClass)
+      if (codecClass === lastCodecClass && lastFramed !== null) {
+        framed = lastFramed
+      } else if (cached !== undefined) {
+        framed = cached
+      } else {
+        framed = codec.frame(bytes)
+        if (lastCodecClass === null) {
+          lastCodecClass = codecClass
+          lastFramed = framed
+        } else if (codecClass === lastCodecClass) {
+          lastFramed = framed
+        } else {
+          frames ??= new Map<unknown, unknown>()
+          if (lastFramed !== null) frames.set(lastCodecClass, lastFramed)
+          frames.set(codecClass, framed)
+        }
+      }
+
+      channel.writeAndFlush(framed)
+      count += 1
+    }
+
+    return count
+  }
+
+  /**
+   * Lazily encodes once for matching members of a framed-only group
+   * @param packet what matching members hear
+   * @param predicate chooses which members receive the packet
+   */
+  private sendFramedOnlyWhere(
+    packet: object,
+    predicate: (session: Session<U>) => boolean,
+  ): void {
+    const list = this.messageSessions()
+    const codecs = this.messageCodecs ?? []
+    let bytes: Uint8Array | null = null
+    let lastCodecClass: unknown = null
+    let lastRaw: Uint8Array | string | null = null
+    let lastFramed: unknown = null
+    let raws: Map<unknown, Uint8Array | string> | null = null
+    let frames: Map<unknown, unknown> | null = null
+
+    for (let index = 0; index < list.length; index++) {
+      const session = list[index]
+      if (session === undefined || !session.active || !predicate(session)) {
+        continue
+      }
+
+      const channel = session.channel
+      const codec = codecs[index] ?? null
+      if (codec === null) {
+        bytes ??= this.encodePacket(packet)
+
+        channel.writeAndFlush(bytes)
+        continue
+      }
+
+      const codecClass: unknown = codec.constructor
+      if (codec.directFrame() && codec.protocol === this.protocol) {
+        let raw: Uint8Array | string
+        const cachedRaw = raws === null ? undefined : raws.get(codecClass)
+        if (codecClass === lastCodecClass && lastRaw !== null) {
+          raw = lastRaw
+        } else if (cachedRaw !== undefined) {
+          raw = cachedRaw
+        } else {
+          const encoded = codec.encodeRaw(packet)
+          if (encoded === null) throw new EncoderError('Packet is unknown')
+
+          raw = encoded
+          if (lastCodecClass === null) {
+            lastCodecClass = codecClass
+            lastRaw = raw
+          } else if (codecClass === lastCodecClass) {
+            lastRaw = raw
+          } else {
+            raws ??= new Map<unknown, Uint8Array | string>()
+            if (lastRaw !== null) raws.set(lastCodecClass, lastRaw)
+            raws.set(codecClass, raw)
+          }
+        }
+
+        if (session.directOutbound === codec) {
+          channel.queueOutbound(raw)
+          channel.flushDirect()
+          continue
+        }
+
+        let framed: unknown
+        const cachedFrame = frames === null ? undefined : frames.get(codecClass)
+        if (codecClass === lastCodecClass && lastFramed !== null) {
+          framed = lastFramed
+        } else if (cachedFrame !== undefined) {
+          framed = cachedFrame
+        } else {
+          framed = codec.frameRaw(raw)
+          if (codecClass === lastCodecClass) {
+            lastFramed = framed
+          } else {
+            frames ??= new Map<unknown, unknown>()
+            if (lastFramed !== null) frames.set(lastCodecClass, lastFramed)
+            frames.set(codecClass, framed)
+          }
+        }
+
+        channel.writeAndFlush(framed)
+        continue
+      }
+
+      bytes ??= this.encodePacket(packet)
+
+      let framed: unknown
+      const cached = frames === null ? undefined : frames.get(codecClass)
+      if (codecClass === lastCodecClass && lastFramed !== null) {
+        framed = lastFramed
+      } else if (cached !== undefined) {
+        framed = cached
+      } else {
+        framed = codec.frame(bytes)
+        if (lastCodecClass === null) {
+          lastCodecClass = codecClass
+          lastFramed = framed
+        } else if (codecClass === lastCodecClass) {
+          lastFramed = framed
+        } else {
+          frames ??= new Map<unknown, unknown>()
+          if (lastFramed !== null) frames.set(lastCodecClass, lastFramed)
+          frames.set(codecClass, framed)
+        }
+      }
+
+      channel.writeAndFlush(framed)
+    }
+  }
+
+  /**
+   * Sends pre-encoded stream bytes to framed message members
+   * @param bytes pre-encoded stream bytes
+   * @param except a member to leave out, or null
+   */
+  private sendMessagesFromBytes(
+    bytes: Uint8Array,
+    except: Session<U> | null,
+  ): number {
+    const list = this.messageSessions()
+    const codecs = this.messageCodecs ?? []
+    let lastCodecClass: unknown = null
+    let lastRaw: Uint8Array | string | null = null
+    let lastFramed: unknown = null
+    let raws: Map<unknown, Uint8Array | string | null> | null = null
+    let frames: Map<unknown, unknown> | null = null
+    let count = 0
+
+    for (let index = 0; index < list.length; index++) {
+      const session = list[index]
+      if (session === undefined || session === except) continue
+
+      const channel = session.channel
+      const codec = codecs[index] ?? null
+      if (codec === null) {
+        channel.writeAndFlush(bytes)
+        count += 1
+        continue
+      }
+
+      const codecClass: unknown = codec.constructor
+      if (session.directOutbound === codec) {
+        let raw: Uint8Array | string | null
+        const cachedRaw = raws === null ? undefined : raws.get(codecClass)
+        if (codecClass === lastCodecClass && lastRaw !== null) {
+          raw = lastRaw
+        } else if (cachedRaw !== undefined) {
+          raw = cachedRaw
+        } else {
+          raw = codec.rawFrame(bytes)
+          if (lastCodecClass === null) {
+            lastCodecClass = codecClass
+            lastRaw = raw
+          } else if (codecClass === lastCodecClass) {
+            lastRaw = raw
+          } else {
+            raws ??= new Map<unknown, Uint8Array | string | null>()
+            if (lastRaw !== null) raws.set(lastCodecClass, lastRaw)
+            raws.set(codecClass, raw)
+          }
+        }
+
+        if (raw !== null) {
+          channel.queueOutbound(raw)
+          channel.flushDirect()
+          count += 1
+          continue
+        }
+      }
+
+      let framed: unknown
+      const cached = frames === null ? undefined : frames.get(codecClass)
+      if (codecClass === lastCodecClass && lastFramed !== null) {
+        framed = lastFramed
+      } else if (cached !== undefined) {
+        framed = cached
+      } else {
+        framed = codec.frame(bytes)
+        if (lastCodecClass === null) {
+          lastCodecClass = codecClass
+          lastFramed = framed
+        } else if (codecClass === lastCodecClass) {
+          lastFramed = framed
+        } else {
+          frames ??= new Map<unknown, unknown>()
+          if (lastFramed !== null) frames.set(lastCodecClass, lastFramed)
+          frames.set(codecClass, framed)
+        }
+      }
+
+      channel.writeAndFlush(framed)
+      count += 1
+    }
+
+    return count
   }
 
   /**

@@ -849,3 +849,277 @@ test('preserves rules on flattened unions and encodes variable transforms once o
     direct.decode(ByteBuf.wrap(fresh ?? new Uint8Array())),
   ).toEqual(Named.of({ label: { name: 'grace' } }))
 })
+
+test('round-trips uuid, flags, set, date, fixed bytes, linear text guards, discriminated unions and fluent modifiers across all formats', (): void => {
+  /**
+   * Join event variant
+   * @class
+   */
+  class JoinEvent extends Packet.of({
+    room: Field.string({ min: 1, max: 16, format: 'alphanumeric' }),
+  }) {}
+
+  /**
+   * Kick event variant
+   * @class
+   */
+  class KickEvent extends Packet.of({
+    code: Field.uint16(),
+    reason: Field.string({ max: 32, ascii: true, noControl: true }),
+  }) {}
+
+  const minDate = new Date('1960-01-01T00:00:00.000Z')
+  const maxDate = new Date('2100-01-01T00:00:00.000Z')
+
+  /**
+   * Packet exercising every new field type and fluent modifier
+   * @class
+   */
+  class FullRecord extends Packet.of({
+    id: Field.uuid(),
+    flags: Field.flags(['jump', 'crouch', 'fire']),
+    wideFlags: Field.flags([
+      'f0',
+      'f1',
+      'f2',
+      'f3',
+      'f4',
+      'f5',
+      'f6',
+      'f7',
+      'f8',
+    ]),
+    roles: Field.set<string>(Field.choice(['mod', 'vip', 'dev']), {
+      min: 1,
+      max: 3,
+    }),
+    created: Field.date({ min: minDate, max: maxDate }),
+    digest: Field.bytes({ length: 4 }),
+    tail: Field.uint16(),
+    email: Field.string({ format: 'email' }),
+    site: Field.string({ format: 'url' }),
+    addr: Field.string({ format: 'ip' }),
+    hex: Field.string({ format: 'hex' }),
+    note: Field.string({ max: 16, noControl: true }).optional(),
+    retries: Field.uint8({ max: 10 }).default(2),
+    tagged: Field.uint16().transform<string>({
+      decode: (wire: number): string => `n:${String(wire)}`,
+      encode: (value: string): number => Number(value.slice(2)),
+    }),
+    peers: Field.map<string, number>(Field.uuid(), Field.uint16(), { max: 4 }),
+    event: Field.discriminated('kind', { join: JoinEvent, kick: KickEvent }),
+  }) {}
+
+  const uuid = '550e8400-e29b-41d4-a716-446655440000'
+  const peerUuid = '6ba7b810-9dad-11d1-80b4-00c04fd430c8'
+  const sample = FullRecord.of({
+    id: uuid,
+    flags: { jump: true, crouch: false, fire: true },
+    wideFlags: {
+      f0: true,
+      f1: false,
+      f2: false,
+      f3: false,
+      f4: false,
+      f5: false,
+      f6: false,
+      f7: false,
+      f8: true,
+    },
+    roles: new Set<string>(['vip', 'dev']),
+    created: new Date('1969-07-20T20:17:40.000Z'),
+    digest: Uint8Array.of(0xde, 0xad, 0xbe, 0xef),
+    tail: 9001,
+    email: 'ada.lovelace@example.com',
+    site: 'https://netifyjs.dev/docs',
+    addr: '2001:db8::1',
+    hex: 'deadBEEF01',
+    note: 'clean',
+    retries: 2,
+    tagged: 'n:42',
+    peers: new Map<string, number>([[peerUuid, 7]]),
+    event: KickEvent.of({ code: 403, reason: 'idle' }),
+  })
+
+  const protocols: readonly (readonly [string, Format])[] = [
+    [
+      'binary-be',
+      BinaryProtocol.of({ length: 2, opcode: 1 }).add<FullRecord>(
+        1,
+        FullRecord,
+      ),
+    ],
+    [
+      'binary-le',
+      BinaryProtocol.of({
+        length: 2,
+        opcode: 1,
+        endian: 'little',
+      }).add<FullRecord>(1, FullRecord),
+    ],
+    ['msgpack', MessagePackProtocol.of().add<FullRecord>('rec', FullRecord)],
+    ['json', JsonProtocol.of().add<FullRecord>('rec', FullRecord)],
+    ['xml', XmlProtocol.of().add<FullRecord>('rec', FullRecord)],
+  ]
+
+  for (const [name, format] of protocols) {
+    expect<unknown>([name, trip(format, sample)]).toEqual([name, sample])
+  }
+
+  /**
+   * Compact binary packet verifying exact fixed wire widths
+   * @class
+   */
+  class Compact extends Packet.of({
+    id: Field.uuid(),
+    flags: Field.flags(['a', 'b', 'c']),
+    created: Field.date(),
+    digest: Field.bytes({ length: 4 }),
+    end: Field.uint8(),
+  }) {}
+
+  const binCompact = BinaryProtocol.of({ length: 2, opcode: 1 }).add<Compact>(
+    1,
+    Compact,
+  )
+  const compactPacket = Compact.of({
+    id: uuid,
+    flags: { a: true, b: false, c: true },
+    created: new Date('2026-12-11T00:00:00.000Z'),
+    digest: Uint8Array.of(1, 2, 3, 4),
+    end: 9,
+  })
+  const compactWire = binCompact.encode(compactPacket) ?? new Uint8Array()
+  expect<number>(compactWire.length).toBe(2 + 1 + 16 + 1 + 8 + 4 + 1)
+
+  const badFlagBits = compactWire.slice()
+  badFlagBits[2 + 1 + 16] = 0b1000_0001
+  expect<string | null>(
+    failure((): unknown => binCompact.decode(ByteBuf.wrap(badFlagBits))),
+  ).toBe('Flags are invalid')
+
+  const badDateWire = compactWire.slice()
+  badDateWire[2 + 1 + 16 + 1] = 0x7f
+  expect<string | null>(
+    failure((): unknown => binCompact.decode(ByteBuf.wrap(badDateWire))),
+  ).toBe('Date is out of range')
+
+  /**
+   * Packet testing duplicate Set rejection and compiled text guards
+   * @class
+   */
+  class Guarded extends Packet.of({
+    ids: Field.set<string>(Field.uuid(), { min: 1, max: 4 }),
+    email: Field.string({ format: 'email' }),
+    ip: Field.string({ format: 'ip' }),
+    tag: Field.string({ ascii: true, noControl: true }),
+    at: Field.date({ min: minDate, max: maxDate }),
+  }) {}
+
+  const jsonGuarded = JsonProtocol.of().add<Guarded>('g', Guarded)
+  const xmlGuarded = XmlProtocol.of().add<Guarded>('g', Guarded)
+  const binGuarded = BinaryProtocol.of({ length: 2, opcode: 1 }).add<Guarded>(
+    1,
+    Guarded,
+  )
+  const mpGuarded = MessagePackProtocol.of().add<Guarded>('g', Guarded)
+
+  const validGuarded = Guarded.of({
+    ids: new Set<string>([uuid]),
+    email: 'a@b.co',
+    ip: '127.0.0.1',
+    tag: 'hello',
+    at: new Date('2026-01-01T00:00:00.000Z'),
+  })
+  expect<unknown>(trip(jsonGuarded, validGuarded)).toEqual(validGuarded)
+  expect<unknown>(trip(xmlGuarded, validGuarded)).toEqual(validGuarded)
+  expect<unknown>(trip(binGuarded, validGuarded)).toEqual(validGuarded)
+  expect<unknown>(trip(mpGuarded, validGuarded)).toEqual(validGuarded)
+
+  expect<string | null>(
+    failure((): unknown =>
+      jsonGuarded.decode(
+        ByteBuf.wrap(
+          new TextEncoder().encode(
+            `{"type":"g","ids":["${uuid}","${uuid.toUpperCase()}"],"email":"a@b.co","ip":"127.0.0.1","tag":"ok","at":"2026-01-01T00:00:00.000Z"}\n`,
+          ),
+        ),
+      ),
+    ),
+  ).toBe('Item is repeated')
+  expect<string | null>(
+    failure((): unknown =>
+      xmlGuarded.decode(
+        ByteBuf.wrap(
+          new TextEncoder().encode(
+            `<g><ids><item>${uuid}</item><item>${uuid}</item></ids><email>a@b.co</email><ip>127.0.0.1</ip><tag>ok</tag><at>2026-01-01T00:00:00.000Z</at></g>\0`,
+          ),
+        ),
+      ),
+    ),
+  ).toBe('Item is repeated')
+  expect<string | null>(
+    failure((): unknown =>
+      jsonGuarded.decode(
+        ByteBuf.wrap(
+          new TextEncoder().encode(
+            `{"type":"g","ids":["${uuid}"],"email":"bad@@example.com","ip":"127.0.0.1","tag":"ok","at":"2026-01-01T00:00:00.000Z"}\n`,
+          ),
+        ),
+      ),
+    ),
+  ).toBe('Text does not match')
+  expect<string | null>(
+    failure((): unknown =>
+      jsonGuarded.decode(
+        ByteBuf.wrap(
+          new TextEncoder().encode(
+            `{"type":"g","ids":["${uuid}"],"email":"a@b.co","ip":"127.0.0.1","tag":"ok","at":"2026-02-30T00:00:00.000Z"}\n`,
+          ),
+        ),
+      ),
+    ),
+  ).toBe('Date is invalid')
+  expect<string | null>(
+    failure((): unknown =>
+      jsonGuarded.decode(
+        ByteBuf.wrap(
+          new TextEncoder().encode(
+            `{"type":"g","ids":["${uuid}"],"email":"a@b.co","ip":"127.0.0.1","tag":"café","at":"2026-01-01T00:00:00.000Z"}\n`,
+          ),
+        ),
+      ),
+    ),
+  ).toBe('Text is not ASCII')
+  expect<string | null>(
+    failure((): unknown =>
+      binGuarded.encode(
+        Guarded.of({
+          ids: new Set<string>([uuid]),
+          email: 'a@b.co',
+          ip: '999.0.0.1',
+          tag: 'ok',
+          at: new Date('2026-01-01T00:00:00.000Z'),
+        }),
+      ),
+    ),
+  ).toBe('Text does not match')
+  expect<string | null>(
+    failure((): unknown => Field.bytes({ length: 4, min: 1 })),
+  ).toBe('Limit is invalid')
+  expect<string | null>(
+    failure((): unknown => Field.flags(['__proto__'])),
+  ).toBe('Flag is invalid')
+  expect<string | null>(
+    failure((): unknown =>
+      Field.discriminated('room', { join: JoinEvent, kick: KickEvent }),
+    ),
+  ).toBe('Field collides with tag')
+
+  const defaultSet = Field.set<number>(Field.uint8()).default(
+    new Set<number>([1, 2]),
+  )
+  const copyA = defaultSet.fresh() as Set<number>
+  copyA.add(3)
+  expect<number[]>(Array.from(defaultSet.fresh())).toEqual([1, 2])
+})

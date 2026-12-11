@@ -390,6 +390,7 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
             this.opcodeSize,
             opcode,
             this.maxFrameLength,
+            this.compression?.maxDecompressedBytes ?? null,
           )
         : null,
     }
@@ -473,8 +474,32 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
   public encode(packet: unknown): Uint8Array | null {
     const entry = this.entryOf(packet)
     if (entry === null) return null
-    if (this.compression !== null) {
-      return this.encodeCompressed(entry, packet as object, this.compression)
+
+    const compression = this.compression
+    if (compression !== null) {
+      const fast = entry.fastWrite
+      if (fast !== null) {
+        const rawBound = this.opcodeSize + entry.shape.bound(packet as object)
+        if (Number.isFinite(rawBound) && rawBound < compression.threshold) {
+          const room = this.lengthSize + 1 + rawBound
+          if (entry.shape.exact) {
+            if (
+              rawBound <= compression.maxDecompressedBytes &&
+              1 + rawBound <= this.maxFrameLength
+            ) {
+              const bytes = new Uint8Array(room)
+              fast(packet as object, bytes, 0)
+              return bytes
+            }
+          } else if (room <= this.lengthSize + this.maxFrameLength) {
+            const scratch = this.ensureScratch(room)
+            const total = fast(packet as object, scratch, 0)
+            return BinaryShape.copySlice(scratch, 0, total)
+          }
+        }
+      }
+
+      return this.encodeCompressed(entry, packet as object, compression)
     }
 
     const fast = entry.fastWrite
@@ -536,10 +561,10 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
   }
 
   /**
-   * Writes packets straight into the socket's outbound bytes, or null
+   * Writes packets straight into the socket's outbound bytes
    */
-  public override straight(): DirectWriter | null {
-    return this.compression === null ? this : null
+  public override straight(): DirectWriter {
+    return this
   }
 
   /**
@@ -550,20 +575,34 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
     const entry = this.entryOf(packet)
     if (entry === null) return -1
 
-    let room: number
+    let bodyBound: number
     try {
-      room =
-        this.lengthSize + this.opcodeSize + entry.shape.bound(packet as object)
+      bodyBound = entry.shape.bound(packet as object)
     } catch (error) {
       entry.shape.clearCaches()
       throw error
     }
 
-    if (!Number.isFinite(room)) {
+    if (!Number.isFinite(bodyBound)) {
       entry.shape.clearCaches()
       return -1
     }
 
+    const rawBound = this.opcodeSize + bodyBound
+    const compression = this.compression
+    if (compression !== null) {
+      if (rawBound >= compression.threshold) {
+        entry.shape.clearCaches()
+        return -1
+      }
+
+      const room = this.lengthSize + 1 + rawBound
+      this.measured = entry
+      this.room = room
+      return room
+    }
+
+    const room = this.lengthSize + rawBound
     this.measured = entry
     this.room = room
     return room
@@ -583,14 +622,14 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
     const fast = entry.fastWrite
     if (fast !== null) return fast(packet as object, target, offset)
 
+    const compression = this.compression
+    const prefixSize =
+      compression === null ? this.lengthSize : this.lengthSize + 1
     try {
-      this.writer.into(
-        target,
-        offset,
-        this.room,
-        this.lengthSize + this.opcodeSize,
-      )
-      return this.body(entry, packet as object)
+      this.writer.into(target, offset, this.room, prefixSize + this.opcodeSize)
+      return compression === null
+        ? this.body(entry, packet as object)
+        : this.uncompressedBody(entry, packet as object, compression)
     } finally {
       entry.shape.clearCaches()
     }
@@ -1299,6 +1338,38 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
 
     writer.put(0, lengthSize, size - lengthSize)
     writer.put(lengthSize, this.opcodeSize, entry.opcode)
+    return size
+  }
+
+  /**
+   * Writes a started packet's fields and uncompressed compressed-mode header
+   * @param entry what the packet is
+   * @param packet what's being sent
+   * @param config compression settings
+   */
+  private uncompressedBody(
+    entry: Entry,
+    packet: object,
+    config: CompressionConfig,
+  ): number {
+    const writer = this.writer
+    const lengthSize = this.lengthSize
+
+    entry.shape.write(packet, writer)
+
+    const size = writer.length
+    const frameSize = size - lengthSize
+    const rawLength = frameSize - 1
+    if (
+      rawLength > config.maxDecompressedBytes ||
+      frameSize > this.maxFrameLength
+    ) {
+      throw new EncoderError('Packet is too large')
+    }
+
+    writer.put(0, lengthSize, frameSize)
+    writer.put(lengthSize, 1, 0)
+    writer.put(lengthSize + 1, this.opcodeSize, entry.opcode)
     return size
   }
 

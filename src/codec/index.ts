@@ -4,6 +4,7 @@ import {
   ByteToMessageDecoder,
   DecoderError,
   EncoderError,
+  WebSocketChannel,
   type Channel,
   type DecoderOptions,
   type HandlerContext,
@@ -149,17 +150,26 @@ export abstract class PacketCodec<O = unknown>
   }
 
   /**
-   * Whether this codec is the sole outbound handler and can stage writes straight to the socket
+   * Whether this codec is the sole outbound handler and can write straight to the transport
    */
   public get soleOutbound(): boolean {
     const context = this.context
     if (
       context === null ||
-      this.direct === null ||
-      this.framed() ||
       !context.writesToSocket ||
       !context.flushesToSocket
     ) {
+      return false
+    }
+
+    if (this.framed()) {
+      if (
+        !(context.channel instanceof WebSocketChannel) ||
+        !this.directFrame()
+      ) {
+        return false
+      }
+    } else if (this.direct === null) {
       return false
     }
 
@@ -202,7 +212,7 @@ export abstract class PacketCodec<O = unknown>
   }
 
   /**
-   * Writes a packet straight into the socket slab, optionally flushing afterwards
+   * Writes a packet straight to the transport, optionally flushing afterwards
    * @param channel connection to write onto
    * @param message anything heading out
    * @param flush whether to flush the outbound buffer immediately
@@ -212,6 +222,8 @@ export abstract class PacketCodec<O = unknown>
     message: unknown,
     flush: boolean,
   ): boolean {
+    if (this.framed()) return this.encodeDirectFrame(channel, message, flush)
+
     const writer = this.direct
     if (writer === null) return false
 
@@ -246,26 +258,47 @@ export abstract class PacketCodec<O = unknown>
       return true
     }
 
-    let taken = -1
-    let failed = false
-    let failure: unknown = null
+    let taken: number
     try {
       taken = writer.write(message, channel.stagingBuffer, offset)
     } catch (cause) {
-      failed = true
-      failure = cause
-    } finally {
-      channel.commit(taken < 0 ? room : room - taken)
-    }
-
-    if (failed) {
+      channel.commit(room)
       this.context?.fireExceptionCaught(
-        new EncoderError('Encoding failed', { cause: failure }),
+        new EncoderError('Encoding failed', { cause }),
       )
       return true
     }
 
+    channel.commit(taken < 0 ? room : room - taken)
     if (taken < 0) return false
+    if (flush) channel.flushDirect()
+    return true
+  }
+
+  /**
+   * Encodes a framed packet straight onto a native WebSocket channel
+   * @param channel native WebSocket channel
+   * @param message anything heading out
+   * @param flush whether to flush the outbound buffer immediately
+   */
+  private encodeDirectFrame(
+    channel: Channel,
+    message: unknown,
+    flush: boolean,
+  ): boolean {
+    let raw: Uint8Array | string | null
+    try {
+      raw = this.encodeRaw(message)
+    } catch (cause) {
+      this.context?.fireExceptionCaught(
+        new EncoderError('Encoding failed', { cause }),
+      )
+      return true
+    }
+
+    if (raw === null) return false
+
+    channel.queueOutbound(raw)
     if (flush) channel.flushDirect()
     return true
   }
@@ -289,6 +322,39 @@ export abstract class PacketCodec<O = unknown>
    */
   public framed(): boolean {
     return false
+  }
+
+  /**
+   * Whether this framed codec supports raw outbound writes on a native WebSocket
+   */
+  public directFrame(): boolean {
+    return false
+  }
+
+  /**
+   * Encodes a packet into a raw WebSocket payload, or null
+   * @param message anything heading out
+   */
+  public encodeRaw(message: unknown): Uint8Array | string | null {
+    if (message === null) return null
+
+    return null
+  }
+
+  /**
+   * Wraps a raw WebSocket payload in a pipeline frame
+   * @param payload raw binary bytes or text string
+   */
+  public frameRaw(payload: Uint8Array | string): unknown {
+    return payload
+  }
+
+  /**
+   * Converts pre-encoded stream bytes into a raw WebSocket payload, or null
+   * @param bytes the packet as the protocol encodes it
+   */
+  public rawFrame(bytes: Uint8Array): Uint8Array | string | null {
+    return bytes
   }
 
   /**

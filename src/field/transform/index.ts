@@ -11,13 +11,13 @@ export type TransformOptions<W, T> = {
    * Turns what came off the wire into the packet's value
    * @param wire a value the inner field accepted
    */
-  readonly decode: (wire: W) => T
+  decode(wire: W): T
 
   /**
    * Turns the packet's value into what goes on the wire
    * @param value what the packet holds
    */
-  readonly encode: (value: T) => W
+  encode(value: T): W
 }
 
 /**
@@ -63,8 +63,8 @@ export class TransformField<W, T> extends FieldType<T> {
     super('transform', rules)
 
     this.inner = inner
-    this.decode = options.decode
-    this.encode = options.encode
+    this.decode = (wire: W): T => options.decode(wire)
+    this.encode = (value: T): W => options.encode(value)
   }
 
   /**
@@ -163,3 +163,15 @@ export class TransformField<W, T> extends FieldType<T> {
     )
   }
 }
+
+FieldType.registerWrappers({
+  /**
+   * Wraps a field in TransformField
+   * @param inner underlying wire field
+   * @param options decode and encode callbacks
+   */
+  transform: <W, T>(
+    inner: FieldType<W>,
+    options: TransformOptions<W, T>,
+  ): TransformField<W, T> => new TransformField<W, T>(inner, options),
+})

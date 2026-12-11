@@ -1,7 +1,7 @@
 import {
+  ByteBuf,
   DecoderError,
   EncoderError,
-  type ByteBuf,
   type DecoderOptions,
 } from '@netifyjs/netify'
 
@@ -100,6 +100,11 @@ export abstract class TextProtocol extends Protocol {
   private static readonly inboundScratch: Uint8Array = new Uint8Array(4096)
 
   /**
+   * Shared scratch buffer for encoding short text packets
+   */
+  private static readonly outboundScratch: Uint8Array = new Uint8Array(4096)
+
+  /**
    * Most bytes a packet takes before its delimiter
    */
   public readonly maxFrameLength: number
@@ -120,6 +125,11 @@ export abstract class TextProtocol extends Protocol {
   private measuredFor: unknown
 
   /**
+   * Whether at least one registered inbound packet has a compiled byte reader
+   */
+  protected hasFastRead: boolean
+
+  /**
    * @param framing how the stream is cut
    * @param delimiter what ends each packet by default
    */
@@ -136,6 +146,7 @@ export abstract class TextProtocol extends Protocol {
     this.delimiter = (framing.delimiter ?? delimiter) === 'line' ? 0x0a : 0x00
     this.measured = null
     this.measuredFor = null
+    this.hasFastRead = false
   }
 
   /**
@@ -160,6 +171,23 @@ export abstract class TextProtocol extends Protocol {
     const text = this.formatted(packet)
     if (text === null) return null
 
+    const maxBytes = text.length * 3
+    const scratch = TextProtocol.outboundScratch
+    if (maxBytes <= scratch.length) {
+      const size =
+        text.length === 0
+          ? 0
+          : TextProtocol.utf8Write.call(scratch, text, 0, maxBytes)
+      if (size > this.maxFrameLength) {
+        throw new EncoderError('Packet is too large')
+      }
+
+      const bytes = new Uint8Array(size + 1)
+      if (size > 0) ByteBuf.copyBytes(scratch, 0, bytes, 0, size)
+      bytes[size] = this.delimiter
+      return bytes
+    }
+
     const size = Buffer.byteLength(text)
     if (size > this.maxFrameLength) {
       throw new EncoderError('Packet is too large')
@@ -178,6 +206,22 @@ export abstract class TextProtocol extends Protocol {
   public encodeBody(packet: unknown): Uint8Array | null {
     const text = this.format(packet)
     if (text === null) return null
+
+    const maxBytes = text.length * 3
+    const scratch = TextProtocol.outboundScratch
+    if (maxBytes <= scratch.length) {
+      const size =
+        text.length === 0
+          ? 0
+          : TextProtocol.utf8Write.call(scratch, text, 0, maxBytes)
+      if (size > this.maxFrameLength) {
+        throw new EncoderError('Packet is too large')
+      }
+
+      const bytes = new Uint8Array(size)
+      if (size > 0) ByteBuf.copyBytes(scratch, 0, bytes, 0, size)
+      return bytes
+    }
 
     const size = Buffer.byteLength(text)
     if (size > this.maxFrameLength) {
@@ -206,15 +250,17 @@ export abstract class TextProtocol extends Protocol {
    */
   public decodeString(text: string, byteLength: number): object {
     this.clearFailurePolicy()
-    const scratch = TextProtocol.inboundScratch
-    const maxBytes = byteLength >= 0 ? byteLength : text.length * 3
-    if (maxBytes <= scratch.length) {
-      const written =
-        text.length === 0
-          ? 0
-          : TextProtocol.utf8Write.call(scratch, text, 0, maxBytes)
-      const parsed = this.parseBytes(scratch, 0, written)
-      if (parsed !== null) return parsed
+    if (this.hasFastRead) {
+      const scratch = TextProtocol.inboundScratch
+      const maxBytes = byteLength >= 0 ? byteLength : text.length * 3
+      if (maxBytes <= scratch.length) {
+        const written =
+          text.length === 0
+            ? 0
+            : TextProtocol.utf8Write.call(scratch, text, 0, maxBytes)
+        const parsed = this.parseBytes(scratch, 0, written)
+        if (parsed !== null) return parsed
+      }
     }
 
     return this.message(text)
@@ -228,8 +274,10 @@ export abstract class TextProtocol extends Protocol {
    */
   public decodeBytes(bytes: Uint8Array, start: number, end: number): object {
     this.clearFailurePolicy()
-    const fast = this.parseBytes(bytes, start, end)
-    if (fast !== null) return fast
+    if (this.hasFastRead) {
+      const fast = this.parseBytes(bytes, start, end)
+      if (fast !== null) return fast
+    }
 
     return this.message(TextProtocol.utf8Slice.call(bytes, start, end))
   }
@@ -353,10 +401,12 @@ export abstract class TextProtocol extends Protocol {
       contentEnd -= 1
     }
 
-    const fast = this.parseBytes(bytes, start, contentEnd)
-    if (fast !== null) {
-      input.skipBytes(size + 1)
-      return fast
+    if (this.hasFastRead) {
+      const fast = this.parseBytes(bytes, start, contentEnd)
+      if (fast !== null) {
+        input.skipBytes(size + 1)
+        return fast
+      }
     }
 
     const text = input.readString(size)

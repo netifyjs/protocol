@@ -1,4 +1,37 @@
+import type { FallbackField } from '../fallback/index.ts'
+import type { OptionalField } from '../optional/index.ts'
 import { Rules, type Rule } from '../rule/index.ts'
+import type { TransformField, TransformOptions } from '../transform/index.ts'
+
+/**
+ * Factory hooks registered by wrapper field modules for fluent modifiers
+ */
+type WrapperFactories = {
+  /**
+   * Wraps a field in OptionalField
+   * @param inner underlying field
+   */
+  optional: (<T>(inner: FieldType<T>) => OptionalField<T>) | null
+
+  /**
+   * Wraps a field in FallbackField
+   * @param inner underlying field
+   * @param value fallback value
+   */
+  fallback: (<T>(inner: FieldType<T>, value: T) => FallbackField<T>) | null
+
+  /**
+   * Wraps a field in TransformField
+   * @param inner underlying wire field
+   * @param options encode and decode callbacks
+   */
+  transform:
+    | (<W, T>(
+        inner: FieldType<W>,
+        options: TransformOptions<W, T>,
+      ) => TransformField<W, T>)
+    | null
+}
 
 /**
  * Every kind of field a schema can hold
@@ -20,12 +53,17 @@ export type FieldKind =
   | 'boolean'
   | 'string'
   | 'bytes'
+  | 'uuid'
+  | 'flags'
+  | 'date'
   | 'choice'
   | 'literal'
   | 'list'
+  | 'set'
   | 'tuple'
   | 'map'
   | 'union'
+  | 'discriminated'
   | 'optional'
   | 'nested'
   | 'json'
@@ -43,6 +81,33 @@ export type FieldValue<F> = F extends FieldType<infer T> ? T : never
  * @class
  */
 export abstract class FieldType<T> {
+  /**
+   * Registered wrapper factories for fluent modifiers
+   */
+  private static readonly wrappers: WrapperFactories = {
+    optional: null,
+    fallback: null,
+    transform: null,
+  }
+
+  /**
+   * Registers wrapper constructors for fluent modifiers
+   * @param factories optional, fallback and transform builders
+   */
+  public static registerWrappers(factories: Partial<WrapperFactories>): void {
+    if (factories.optional !== undefined) {
+      FieldType.wrappers.optional = factories.optional
+    }
+
+    if (factories.fallback !== undefined) {
+      FieldType.wrappers.fallback = factories.fallback
+    }
+
+    if (factories.transform !== undefined) {
+      FieldType.wrappers.transform = factories.transform
+    }
+  }
+
   /**
    * What sort of value it holds
    */
@@ -99,6 +164,38 @@ export abstract class FieldType<T> {
    */
   public check(rule: Rule<T>): this {
     return this.rebuild([...this.rules, rule]) as this
+  }
+
+  /**
+   * Wraps this field so it accepts null and may be omitted on text wires
+   */
+  public optional(): OptionalField<T> {
+    const build = FieldType.wrappers.optional
+    if (build === null) throw new Error('Optional field is unavailable')
+
+    return build<T>(this)
+  }
+
+  /**
+   * Wraps this field with a fallback value for omitted inputs
+   * @param value fallback value
+   */
+  public default(value: T): FallbackField<T> {
+    const build = FieldType.wrappers.fallback
+    if (build === null) throw new Error('Default field is unavailable')
+
+    return build<T>(this, value)
+  }
+
+  /**
+   * Wraps this field so wire values convert to another representation
+   * @param options decode and encode functions
+   */
+  public transform<R>(options: TransformOptions<T, R>): FieldType<R> {
+    const build = FieldType.wrappers.transform
+    if (build === null) throw new Error('Transform field is unavailable')
+
+    return build<T, R>(this, options)
   }
 
   /**

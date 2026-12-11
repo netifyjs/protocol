@@ -7,7 +7,13 @@ import { BooleanField } from '../field/boolean/index.ts'
 import { BytesField } from '../field/bytes/index.ts'
 import { ChoiceField } from '../field/choice/index.ts'
 import { CustomField } from '../field/custom/index.ts'
+import { DateField } from '../field/date/index.ts'
+import {
+  DiscriminatedField,
+  type DiscriminatedVariants,
+} from '../field/discriminated/index.ts'
 import { FallbackField } from '../field/fallback/index.ts'
+import { FlagsField } from '../field/flags/index.ts'
 import { JsonField } from '../field/json/index.ts'
 import { ListField } from '../field/list/index.ts'
 import { LiteralField } from '../field/literal/index.ts'
@@ -16,10 +22,12 @@ import { NestedField } from '../field/nested/index.ts'
 import { NumberField } from '../field/number/index.ts'
 import { OptionalField } from '../field/optional/index.ts'
 import { QuantizedField } from '../field/quantized/index.ts'
+import { SetField } from '../field/set/index.ts'
 import { TextField } from '../field/text/index.ts'
 import { TransformField } from '../field/transform/index.ts'
 import { TupleField } from '../field/tuple/index.ts'
 import { UnionField } from '../field/union/index.ts'
+import { UuidField } from '../field/uuid/index.ts'
 import { Packet } from '../packet/index.ts'
 import type { SchemaEntry, SchemaType } from '../schema/index.ts'
 import { TreeTag } from './tag/index.ts'
@@ -516,7 +524,7 @@ export class TreeShape<P> {
       return `typeof ${value} === 'boolean'`
     }
 
-    if (field instanceof TextField && field.pattern === null) {
+    if (field instanceof TextField && !field.hasContentCheck) {
       const checks = [`typeof ${value} === 'string'`]
       if (field.min > 0) checks.push(`${value}.length >= ${String(field.min)}`)
       if (field.max !== null) {
@@ -647,8 +655,45 @@ export class TreeShape<P> {
       return style.bytes ? TreeShape.same : TreeShape.base64(field)
     }
 
+    if (field instanceof UuidField) {
+      if (style.bytes && !style.text) {
+        return (raw: unknown): unknown => {
+          if (
+            !(raw instanceof Uint8Array) ||
+            raw.length !== UuidField.byteLength
+          ) {
+            return null
+          }
+
+          return UuidField.readBytes(raw, 0)
+        }
+      }
+
+      return (raw: unknown): unknown => {
+        if (typeof raw !== 'string' || !UuidField.isValid(raw)) return raw
+
+        return UuidField.normalise(raw)
+      }
+    }
+
+    if (FlagsField.is(field)) {
+      return TreeShape.flagsReader(field, style)
+    }
+
+    if (field instanceof DateField) {
+      return TreeShape.dateReader(field, style)
+    }
+
     if (field instanceof ListField) {
       return TreeShape.listReader(field, style, known)
+    }
+
+    if (field instanceof SetField) {
+      return TreeShape.setReader(field, style, known)
+    }
+
+    if (DiscriminatedField.is(field)) {
+      return TreeShape.discriminatedReader(field, style, known)
     }
 
     if (field instanceof OptionalField) {
@@ -731,6 +776,115 @@ export class TreeShape<P> {
       return TreeShape.transformWriter(field, style, known)
     }
 
+    if (field instanceof OptionalField) {
+      const inner = TreeShape.writer(field.inner, style, known)
+      const hasRules = field.rules.length > 0
+      return (value: unknown): unknown => {
+        if (hasRules) {
+          const reason = field.breach(value)
+          if (reason !== null) throw new EncoderError(reason)
+        }
+
+        if (value === null) return style.text ? undefined : null
+        return inner(value)
+      }
+    }
+
+    if (field instanceof ListField) {
+      const item = TreeShape.writer(field.item, style, known)
+      const min = field.min
+      const max = field.max
+      const hasRules = field.rules.length > 0
+      return (value: unknown): unknown[] => {
+        if (!Array.isArray(value)) throw new EncoderError('List is invalid')
+
+        const length = value.length
+        if (length < min) throw new EncoderError('List is too short')
+        if (max !== null && length > max) {
+          throw new EncoderError('List is too long')
+        }
+
+        if (hasRules) {
+          const reason = field.breach(value)
+          if (reason !== null) throw new EncoderError(reason)
+        }
+
+        const out = new Array<unknown>(length)
+        for (let index = 0; index < length; index++) {
+          out[index] = item(value[index])
+        }
+
+        return out
+      }
+    }
+
+    if (field instanceof SetField) {
+      const item = TreeShape.writer(field.item, style, known)
+      const min = field.min
+      const max = field.max
+      const hasRules = field.rules.length > 0
+      return (value: unknown): unknown[] => {
+        if (!(value instanceof Set)) throw new EncoderError('Set is invalid')
+
+        const size = value.size
+        if (size < min) throw new EncoderError('Set is too short')
+        if (max !== null && size > max) {
+          throw new EncoderError('Set is too long')
+        }
+
+        if (hasRules) {
+          const reason = field.breach(value)
+          if (reason !== null) throw new EncoderError(reason)
+        }
+
+        const out = new Array<unknown>(size)
+        let index = 0
+        for (const each of value as ReadonlySet<unknown>) {
+          out[index] = item(each)
+          index += 1
+        }
+
+        return out
+      }
+    }
+
+    if (FlagsField.is(field)) {
+      return TreeShape.flagsWriter(field, style, true)
+    }
+
+    if (DiscriminatedField.is(field)) {
+      return TreeShape.discriminatedWriter(field, style, known, true)
+    }
+
+    if (TupleField.is(field)) {
+      const items = field.items.map((each: FieldType<unknown>): Write =>
+        TreeShape.writer(each, style, known),
+      )
+      const expected = items.length
+      const hasRules = field.rules.length > 0
+      return (value: unknown): unknown[] => {
+        if (!Array.isArray(value) || value.length !== expected) {
+          throw new EncoderError('Tuple is invalid')
+        }
+
+        if (hasRules) {
+          const reason = field.breach(value)
+          if (reason !== null) throw new EncoderError(reason)
+        }
+
+        const out = new Array<unknown>(expected)
+        for (let index = 0; index < expected; index++) {
+          out[index] = items[index]?.(value[index])
+        }
+
+        return out
+      }
+    }
+
+    if (field instanceof MapField) {
+      return TreeShape.checkedMapWriter(field, style, known)
+    }
+
     const write = TreeShape.plainWriter(field, style, known)
     if (field.kind === 'nested') {
       return (value: unknown): unknown => {
@@ -795,10 +949,51 @@ export class TreeShape<P> {
       return style.bytes ? TreeShape.same : TreeShape.encodeBase64
     }
 
+    if (field instanceof UuidField) {
+      if (style.bytes && !style.text) {
+        return (value: unknown): Uint8Array => {
+          const bytes = new Uint8Array(UuidField.byteLength)
+          UuidField.writeBytes(value as string, bytes, 0)
+          return bytes
+        }
+      }
+
+      return (value: unknown): string => UuidField.normalise(value as string)
+    }
+
+    if (FlagsField.is(field)) {
+      return TreeShape.flagsWriter(field, style, false)
+    }
+
+    if (field instanceof DateField) {
+      return style.bytes && !style.text
+        ? (value: unknown): number => (value as Date).getTime()
+        : (value: unknown): string => (value as Date).toISOString()
+    }
+
     if (field instanceof ListField) {
       const item = TreeShape.plainWriter(field.item, style, known)
       return (value: unknown): unknown[] =>
         (value as readonly unknown[]).map(item)
+    }
+
+    if (field instanceof SetField) {
+      const item = TreeShape.plainWriter(field.item, style, known)
+      return (value: unknown): unknown[] => {
+        const set = value as ReadonlySet<unknown>
+        const out = new Array<unknown>(set.size)
+        let index = 0
+        for (const each of set) {
+          out[index] = item(each)
+          index += 1
+        }
+
+        return out
+      }
+    }
+
+    if (DiscriminatedField.is(field)) {
+      return TreeShape.discriminatedWriter(field, style, known, false)
     }
 
     if (field instanceof OptionalField) {
@@ -878,9 +1073,13 @@ export class TreeShape<P> {
   private static holder(field: FieldType<unknown>): boolean {
     switch (field.kind) {
       case 'list':
+      case 'set':
       case 'tuple':
       case 'map':
       case 'union':
+      case 'discriminated':
+      case 'flags':
+      case 'date':
       case 'optional':
       case 'nested':
       case 'default':
@@ -981,19 +1180,53 @@ export class TreeShape<P> {
     const min = field.min
     const max = field.max ?? Number.MAX_SAFE_INTEGER
 
+    if (!style.text) {
+      return (raw: unknown): Map<unknown, unknown> => {
+        if (!TreeShape.plain(raw)) throw new DecoderError('Map is invalid')
+
+        const keys = Object.keys(raw)
+        const length = keys.length
+        if (length < min) throw new DecoderError('Map is too short')
+        if (length > max) throw new DecoderError('Map is too long')
+
+        const entries = new Map<unknown, unknown>()
+        for (let index = 0; index < length; index++) {
+          const rawKey = keys[index]
+          if (rawKey === undefined || rawKey === '__proto__') {
+            throw new DecoderError('Key is invalid')
+          }
+
+          const each = key(rawKey)
+          if (entries.has(each)) throw new DecoderError('Key is repeated')
+
+          entries.set(each, item(raw[rawKey]))
+        }
+
+        return entries
+      }
+    }
+
     return (raw: unknown): Map<unknown, unknown> => {
-      const pairs = TreeShape.pairs(raw, style)
-      if (pairs.length < min) throw new DecoderError('Map is too short')
-      if (pairs.length > max) throw new DecoderError('Map is too long')
+      if (!Array.isArray(raw)) throw new DecoderError('Map is invalid')
+
+      const length = raw.length
+      if (length < min) throw new DecoderError('Map is too short')
+      if (length > max) throw new DecoderError('Map is too long')
 
       const entries = new Map<unknown, unknown>()
-      for (const [rawKey, rawValue] of pairs) {
+      for (let index = 0; index < length; index++) {
+        const pair: unknown = raw[index]
+        if (!Array.isArray(pair) || pair.length !== 2) {
+          throw new DecoderError('Map is invalid')
+        }
+
+        const rawKey: unknown = pair[0]
         if (rawKey === '__proto__') throw new DecoderError('Key is invalid')
 
         const each = key(rawKey)
         if (entries.has(each)) throw new DecoderError('Key is repeated')
 
-        entries.set(each, item(rawValue))
+        entries.set(each, item(pair[1]))
       }
 
       return entries
@@ -1001,33 +1234,73 @@ export class TreeShape<P> {
   }
 
   /**
-   * A raw map's keys and values
-   * @param raw an object, or a list of pairs on text wires
+   * Validates and writes a map in a single pass
+   * @param field what it holds
    * @param style how leaves look
+   * @param known shapes compiled so far
    */
-  private static pairs(
-    raw: unknown,
+  private static checkedMapWriter(
+    field: MapField<unknown, unknown>,
     style: TreeStyle,
-  ): readonly (readonly [unknown, unknown])[] {
-    if (!style.text) {
-      if (!TreeShape.plain(raw)) throw new DecoderError('Map is invalid')
+    known: Map<unknown, TreeShape<unknown>>,
+  ): Write {
+    const key = TreeShape.writer(field.key, { ...style, text: true }, known)
+    const item = TreeShape.writer(field.value, style, known)
+    const min = field.min
+    const max = field.max
+    const hasRules = field.rules.length > 0
 
-      return Object.keys(raw).map(
-        (key: string): readonly [unknown, unknown] => [key, raw[key]],
-      )
-    }
+    if (style.text) {
+      return (value: unknown): unknown[][] => {
+        if (!(value instanceof Map)) throw new EncoderError('Map is invalid')
 
-    if (!Array.isArray(raw)) throw new DecoderError('Map is invalid')
-
-    return (raw as unknown[]).map(
-      (pair: unknown): readonly [unknown, unknown] => {
-        if (!Array.isArray(pair) || pair.length !== 2) {
-          throw new DecoderError('Map is invalid')
+        const size = value.size
+        if (size < min) throw new EncoderError('Map is too short')
+        if (max !== null && size > max) {
+          throw new EncoderError('Map is too long')
         }
 
-        return [pair[0] as unknown, pair[1] as unknown]
-      },
-    )
+        if (hasRules) {
+          const reason = field.breach(value)
+          if (reason !== null) throw new EncoderError(reason)
+        }
+
+        const out = new Array<unknown[]>(size)
+        let index = 0
+        for (const [each, entry] of value as ReadonlyMap<unknown, unknown>) {
+          if (each === '__proto__') throw new EncoderError('Key is invalid')
+
+          out[index] = [key(each), item(entry)]
+          index += 1
+        }
+
+        return out
+      }
+    }
+
+    return (value: unknown): Record<string, unknown> => {
+      if (!(value instanceof Map)) throw new EncoderError('Map is invalid')
+
+      const size = value.size
+      if (size < min) throw new EncoderError('Map is too short')
+      if (max !== null && size > max) {
+        throw new EncoderError('Map is too long')
+      }
+
+      if (hasRules) {
+        const reason = field.breach(value)
+        if (reason !== null) throw new EncoderError(reason)
+      }
+
+      const target: Record<string, unknown> = {}
+      for (const [each, entry] of value as ReadonlyMap<unknown, unknown>) {
+        if (each === '__proto__') throw new EncoderError('Key is invalid')
+
+        target[String(key(each))] = item(entry)
+      }
+
+      return target
+    }
   }
 
   /**
@@ -1049,13 +1322,17 @@ export class TreeShape<P> {
     const item = TreeShape.plainWriter(field.value, style, known)
 
     if (style.text) {
-      return (value: unknown): unknown[][] =>
-        [...(value as ReadonlyMap<unknown, unknown>)].map(
-          ([each, entry]: [unknown, unknown]): unknown[] => [
-            key(each),
-            item(entry),
-          ],
-        )
+      return (value: unknown): unknown[][] => {
+        const map = value as ReadonlyMap<unknown, unknown>
+        const out = new Array<unknown[]>(map.size)
+        let index = 0
+        for (const [each, entry] of map) {
+          out[index] = [key(each), item(entry)]
+          index += 1
+        }
+
+        return out
+      }
     }
 
     return (value: unknown): Record<string, unknown> => {
@@ -1110,12 +1387,17 @@ export class TreeShape<P> {
 
     for (const member of field.members) {
       const kind = TransformField.wire(member).kind
-      if (kind === 'nested' || kind === 'map') {
+      if (
+        kind === 'nested' ||
+        kind === 'map' ||
+        kind === 'discriminated' ||
+        (kind === 'flags' && !style.bytes)
+      ) {
         objects.push(member)
         continue
       }
 
-      if (kind === 'list' || kind === 'tuple') {
+      if (kind === 'list' || kind === 'tuple' || kind === 'set') {
         lists.push(TreeShape.reader(member, style, known))
       } else {
         scalars.push(member)
@@ -1230,6 +1512,8 @@ export class TreeShape<P> {
     if (
       member.kind === 'transform' ||
       member.kind === 'custom' ||
+      member.kind === 'flags' ||
+      member.kind === 'date' ||
       member instanceof BytesField
     ) {
       const read = TreeShape.reader(member, style, known)
@@ -1383,10 +1667,302 @@ export class TreeShape<P> {
 
     return (raw: unknown): unknown[] => {
       if (!Array.isArray(raw)) throw new DecoderError('List is invalid')
-      if (raw.length < min) throw new DecoderError('List is too short')
-      if (raw.length > max) throw new DecoderError('List is too long')
+      const length = raw.length
+      if (length < min) throw new DecoderError('List is too short')
+      if (length > max) throw new DecoderError('List is too long')
 
-      return (raw as unknown[]).map(item)
+      const out = new Array<unknown>(length)
+      for (let index = 0; index < length; index++) {
+        out[index] = item(raw[index])
+      }
+
+      return out
+    }
+  }
+
+  /**
+   * Reads a set, refusing a bad count or repeated items
+   * @param field the set
+   * @param style how leaves look
+   * @param known shapes compiled so far
+   */
+  private static setReader(
+    field: SetField<unknown>,
+    style: TreeStyle,
+    known: Map<unknown, TreeShape<unknown>>,
+  ): Read {
+    const item = TreeShape.reader(field.item, style, known)
+    const min = field.min
+    const max = field.max ?? Number.MAX_SAFE_INTEGER
+
+    return (raw: unknown): Set<unknown> => {
+      if (!Array.isArray(raw)) throw new DecoderError('Set is invalid')
+
+      const length = raw.length
+      if (length < min) throw new DecoderError('Set is too short')
+      if (length > max) throw new DecoderError('Set is too long')
+
+      const out = new Set<unknown>()
+      for (let index = 0; index < length; index++) {
+        const each = item(raw[index])
+        if (out.has(each)) throw new DecoderError('Item is repeated')
+
+        out.add(each)
+      }
+
+      return out
+    }
+  }
+
+  /**
+   * Reads a flag map from a bitmask, plain boolean object or text map
+   * @param field the flags field
+   * @param style how leaves look
+   */
+  private static flagsReader(
+    field: FlagsField<string>,
+    style: TreeStyle,
+  ): Read {
+    if (style.bytes && !style.text) {
+      return (raw: unknown): unknown => {
+        const numeric = TreeShape.number(raw)
+        if (typeof numeric !== 'number' || !field.acceptsMask(numeric)) {
+          throw new DecoderError('Flags are invalid')
+        }
+
+        return field.unpack(numeric)
+      }
+    }
+
+    if (!style.text) {
+      return (raw: unknown): unknown => {
+        const mask = field.pack(raw)
+        if (mask < 0) throw new DecoderError('Flags are invalid')
+
+        return field.unpack(mask)
+      }
+    }
+
+    const names = field.names
+    const count = names.length
+    return (raw: unknown): unknown => {
+      if (!TreeShape.plain(raw) || Object.keys(raw).length !== count) {
+        throw new DecoderError('Flags are invalid')
+      }
+
+      let mask = 0
+      for (let index = 0; index < count; index++) {
+        const name = names[index]
+        if (name === undefined || !Object.hasOwn(raw, name)) {
+          throw new DecoderError('Flags are invalid')
+        }
+
+        const parsed = TreeShape.flagText(raw[name])
+        if (typeof parsed !== 'boolean') {
+          throw new DecoderError('Flags are invalid')
+        }
+
+        if (parsed) mask = (mask | ((1 << index) >>> 0)) >>> 0
+      }
+
+      return field.unpack(mask)
+    }
+  }
+
+  /**
+   * Writes a flag map as a bitmask, plain boolean object or text map
+   * @param field the flags field
+   * @param style how leaves look
+   * @param validate whether extra rules run
+   */
+  private static flagsWriter(
+    field: FlagsField<string>,
+    style: TreeStyle,
+    validate: boolean,
+  ): Write {
+    const names = field.names
+    const hasRules = validate && field.rules.length > 0
+
+    if (style.bytes && !style.text) {
+      return (value: unknown): number => {
+        const mask = field.pack(value)
+        if (mask < 0) throw new EncoderError('Flags are invalid')
+
+        if (hasRules) {
+          const reason = field.breach(value)
+          if (reason !== null) throw new EncoderError(reason)
+        }
+
+        return mask
+      }
+    }
+
+    if (style.text) {
+      return (value: unknown): Record<string, string> => {
+        const mask = field.pack(value)
+        if (mask < 0) throw new EncoderError('Flags are invalid')
+
+        if (hasRules) {
+          const reason = field.breach(value)
+          if (reason !== null) throw new EncoderError(reason)
+        }
+
+        const target: Record<string, string> = {}
+        for (let index = 0; index < names.length; index++) {
+          const name = names[index]
+          if (name === undefined) continue
+
+          const bit = (1 << index) >>> 0
+          target[name] = (mask & bit) !== 0 ? 'true' : 'false'
+        }
+
+        return target
+      }
+    }
+
+    return (value: unknown): unknown => {
+      const mask = field.pack(value)
+      if (mask < 0) throw new EncoderError('Flags are invalid')
+
+      if (hasRules) {
+        const reason = field.breach(value)
+        if (reason !== null) throw new EncoderError(reason)
+      }
+
+      return field.unpack(mask)
+    }
+  }
+
+  /**
+   * Reads a date from epoch milliseconds or strict ISO 8601 text
+   * @param field the date field
+   * @param style how leaves look
+   */
+  private static dateReader(field: DateField, style: TreeStyle): Read {
+    const minMs = field.minMs
+    const maxMs = field.maxMs
+
+    if (style.bytes && !style.text) {
+      return (raw: unknown): Date => {
+        const numeric = TreeShape.number(raw)
+        if (typeof numeric !== 'number' || !Number.isSafeInteger(numeric)) {
+          throw new DecoderError('Date is invalid')
+        }
+
+        if (numeric < minMs || numeric > maxMs) {
+          throw new DecoderError('Date is out of range')
+        }
+
+        return new Date(numeric)
+      }
+    }
+
+    return (raw: unknown): Date => {
+      if (typeof raw !== 'string') throw new DecoderError('Date is invalid')
+
+      const parsed = DateField.parseIso(raw)
+      if (parsed === null) throw new DecoderError('Date is invalid')
+
+      const ms = parsed.getTime()
+      if (ms < minMs || ms > maxMs) {
+        throw new DecoderError('Date is out of range')
+      }
+
+      return parsed
+    }
+  }
+
+  /**
+   * Reads a tagged discriminated packet in constant time
+   * @param field the discriminated field
+   * @param style how leaves look
+   * @param known shapes compiled so far
+   */
+  private static discriminatedReader(
+    field: DiscriminatedField<DiscriminatedVariants>,
+    style: TreeStyle,
+    known: Map<unknown, TreeShape<unknown>>,
+  ): Read {
+    const shapes = new Map<string, TreeShape<unknown>>()
+    for (const entry of field.entries) {
+      shapes.set(entry.name, TreeShape.of<unknown>(entry.type, style, known))
+    }
+
+    const tag = field.tag
+    return (raw: unknown): unknown => {
+      if (!TreeShape.plain(raw)) throw new DecoderError('Packet is invalid')
+
+      const tagValue = Object.hasOwn(raw, tag) ? raw[tag] : undefined
+      if (typeof tagValue !== 'string') {
+        throw new DecoderError('Variant is unknown')
+      }
+
+      const shape = shapes.get(tagValue)
+      if (shape === undefined) throw new DecoderError('Variant is unknown')
+      if (TreeShape.depth >= TreeShape.deepest) {
+        throw new DecoderError('Packet is too deep')
+      }
+
+      TreeShape.depth += 1
+      try {
+        return shape.readPlain(raw, tag)
+      } finally {
+        TreeShape.depth -= 1
+      }
+    }
+  }
+
+  /**
+   * Writes a tagged discriminated packet in constant time
+   * @param field the discriminated field
+   * @param style how leaves look
+   * @param known shapes compiled so far
+   * @param validate whether extra rules run
+   */
+  private static discriminatedWriter(
+    field: DiscriminatedField<DiscriminatedVariants>,
+    style: TreeStyle,
+    known: Map<unknown, TreeShape<unknown>>,
+    validate: boolean,
+  ): Write {
+    const shapes = new Map<
+      unknown,
+      { readonly name: string; readonly shape: TreeShape<unknown> }
+    >()
+    for (const entry of field.entries) {
+      shapes.set(entry.type, {
+        name: entry.name,
+        shape: TreeShape.of<unknown>(entry.type, style, known),
+      })
+    }
+
+    const tag = field.tag
+    const hasRules = validate && field.rules.length > 0
+    return (value: unknown): Record<string, unknown> => {
+      if (typeof value !== 'object' || value === null) {
+        throw new EncoderError('Variant is unknown')
+      }
+
+      const found = shapes.get(value.constructor)
+      if (found === undefined) throw new EncoderError('Variant is unknown')
+
+      if (hasRules) {
+        const reason = field.breach(value)
+        if (reason !== null) throw new EncoderError(reason)
+      }
+
+      if (TreeShape.writeDepth >= TreeShape.deepest) {
+        throw new EncoderError('Value is too deep')
+      }
+
+      TreeShape.writeDepth += 1
+      try {
+        const target: Record<string, unknown> = { [tag]: found.name }
+        found.shape.write(value, target)
+        return target
+      } finally {
+        TreeShape.writeDepth -= 1
+      }
     }
   }
 }

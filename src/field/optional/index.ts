@@ -44,3 +44,12 @@ export class OptionalField<T> extends FieldType<T | null> {
     return new OptionalField<T>(this.inner, rules)
   }
 }
+
+FieldType.registerWrappers({
+  /**
+   * Wraps a field in OptionalField
+   * @param inner underlying field
+   */
+  optional: <T>(inner: FieldType<T>): OptionalField<T> =>
+    new OptionalField<T>(inner),
+})

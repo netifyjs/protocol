@@ -311,15 +311,9 @@ export class MessagePackWriter {
     value: Readonly<Record<string, unknown>>,
     depth: number,
   ): void {
-    let total = 0
-    for (const key in value) {
-      if (Object.hasOwn(value, key)) total += 1
-    }
-
-    this.count(total, 0x80, 0xde)
-    for (const key in value) {
-      if (!Object.hasOwn(value, key)) continue
-
+    const keys = Object.keys(value)
+    this.count(keys.length, 0x80, 0xde)
+    for (const key of keys) {
       this.string(key)
       this.value(value[key], depth + 1)
     }

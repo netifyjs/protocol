@@ -180,6 +180,51 @@ export class TextFrameCodec extends PacketCodec<object> {
   }
 
   /**
+   * Supports raw text writes on a native WebSocket
+   */
+  public override directFrame(): boolean {
+    return true
+  }
+
+  /**
+   * Encodes a packet into raw text without a stream delimiter, or null
+   * @param message anything heading out
+   */
+  public override encodeRaw(message: unknown): string | null {
+    if (
+      message instanceof TextWebSocketFrame ||
+      message instanceof BinaryWebSocketFrame
+    ) {
+      return null
+    }
+
+    return this.text.text(message)
+  }
+
+  /**
+   * Wraps raw text in a WebSocket text frame
+   * @param payload raw text message
+   */
+  public override frameRaw(payload: Uint8Array | string): unknown {
+    return typeof payload === 'string'
+      ? TextWebSocketFrame.wrapInto(
+          payload,
+          Buffer.byteLength(payload, 'utf8'),
+          new TextWebSocketFrame(''),
+        )
+      : payload
+  }
+
+  /**
+   * Decodes pre-encoded stream bytes into raw text without the delimiter
+   * @param bytes the packet as the protocol encodes it, delimiter included
+   */
+  public override rawFrame(bytes: Uint8Array): string {
+    const length = bytes.length > 0 ? bytes.length - 1 : 0
+    return this.text.decodeText(bytes, 0, length)
+  }
+
+  /**
    * Wraps an encoded packet in a text message
    * @param bytes the packet as the protocol encodes it, delimiter included
    */

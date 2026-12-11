@@ -6,7 +6,9 @@ import { BigIntField } from '../../field/bigint/index.ts'
 import { BooleanField } from '../../field/boolean/index.ts'
 import { BytesField } from '../../field/bytes/index.ts'
 import { ChoiceField } from '../../field/choice/index.ts'
+import { DateField } from '../../field/date/index.ts'
 import { FallbackField } from '../../field/fallback/index.ts'
+import { FlagsField } from '../../field/flags/index.ts'
 import { ListField } from '../../field/list/index.ts'
 import { LiteralField } from '../../field/literal/index.ts'
 import { MapField } from '../../field/map/index.ts'
@@ -14,8 +16,10 @@ import { NestedField } from '../../field/nested/index.ts'
 import { NumberField } from '../../field/number/index.ts'
 import { OptionalField } from '../../field/optional/index.ts'
 import { QuantizedField } from '../../field/quantized/index.ts'
+import { SetField } from '../../field/set/index.ts'
 import { TextField } from '../../field/text/index.ts'
 import { TupleField } from '../../field/tuple/index.ts'
+import { UuidField } from '../../field/uuid/index.ts'
 import { Packet } from '../../packet/index.ts'
 import type { SchemaType } from '../../schema/index.ts'
 import { MessagePackWriter } from '../writer/index.ts'
@@ -547,8 +551,6 @@ export class MessagePackShape<P = object> {
     sizeVar: string,
     context: BoundContext,
   ): { readonly fixed: number; readonly steps: string[] } | null {
-    if (field.rules.length > 0) return null
-
     if (field instanceof NumberField) {
       const bytes =
         !field.whole || field.kind === 'varint' || field.kind === 'varuint'
@@ -560,6 +562,9 @@ export class MessagePackShape<P = object> {
     if (field instanceof BigIntField) return { fixed: 9, steps: [] }
     if (field instanceof QuantizedField) return { fixed: 9, steps: [] }
     if (field instanceof BooleanField) return { fixed: 1, steps: [] }
+    if (field instanceof UuidField) return { fixed: 18, steps: [] }
+    if (FlagsField.is(field)) return { fixed: field.width + 1, steps: [] }
+    if (field instanceof DateField) return { fixed: 9, steps: [] }
     if (field instanceof LiteralField) {
       const encoded = new MessagePackWriter().write(field.value)
       return { fixed: encoded.length, steps: [] }
@@ -585,7 +590,7 @@ export class MessagePackShape<P = object> {
       )
     }
 
-    if (field instanceof TextField && field.pattern === null) {
+    if (field instanceof TextField) {
       return {
         fixed: 5,
         steps: [
@@ -650,6 +655,32 @@ export class MessagePackShape<P = object> {
       return {
         fixed: 5,
         steps: [`if (!Array.isArray(${value})) return -1`, ...loop],
+      }
+    }
+
+    if (field instanceof SetField) {
+      const itemVar = `si_${tag}`
+      const inner = MessagePackShape.emitBoundValue(
+        field.item,
+        itemVar,
+        `${tag}_s`,
+        sizeVar,
+        context,
+      )
+      if (inner === null) return null
+
+      const loop =
+        inner.steps.length === 0
+          ? [`${sizeVar} += ${value}.size * ${String(inner.fixed)}`]
+          : [
+              `${sizeVar} += ${value}.size * ${String(inner.fixed)}`,
+              `for (const ${itemVar} of ${value}) {`,
+              ...inner.steps,
+              '}',
+            ]
+      return {
+        fixed: 5,
+        steps: [`if (!(${value} instanceof Set)) return -1`, ...loop],
       }
     }
 
@@ -794,11 +825,12 @@ export class MessagePackShape<P = object> {
     const schema = type.schema
     const entries = schema.entries
     const context: EncodeContext = {
-      parameters: ['schema', 'Failure', 'Shape', 'sb', 'sv'],
+      parameters: ['schema', 'Failure', 'Shape', 'Uuid', 'sb', 'sv'],
       values: [
         schema,
         EncoderError,
         MessagePackShape,
+        UuidField,
         MessagePackShape.scratchBytes,
         MessagePackShape.scratchView,
       ],
@@ -872,8 +904,33 @@ export class MessagePackShape<P = object> {
     tag: string,
     context: EncodeContext,
   ): string | null {
-    if (field.rules.length > 0) return null
+    const code = MessagePackShape.emitEncodeValueBody(
+      field,
+      value,
+      tag,
+      context,
+    )
+    if (code === null || field.rules.length === 0) return code
 
+    const ruleParam = `rf_${tag}`
+    context.parameters.push(ruleParam)
+    context.values.push(field)
+    return `${code}\nconst rr_${tag} = ${ruleParam}.breach(${value})\nif (rr_${tag} !== null) throw new Failure(rr_${tag})`
+  }
+
+  /**
+   * Unwrapped encode statements for one MessagePack field value, or null
+   * @param field what it holds
+   * @param value local variable holding the value
+   * @param tag suffix for helper variables
+   * @param context compilation state
+   */
+  private static emitEncodeValueBody(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    context: EncodeContext,
+  ): string | null {
     const fieldName = `f_${tag}`
     const bindField = (): void => {
       context.parameters.push(fieldName)
@@ -946,6 +1003,36 @@ export class MessagePackShape<P = object> {
       ].join('\n')
     }
 
+    if (field instanceof UuidField) {
+      return [
+        'target[at] = 0xc4',
+        'target[at + 1] = 0x10',
+        `if (typeof ${value} !== 'string' || !Uuid.writeBytes(${value}, target, at + 2)) throw new Failure('UUID is invalid')`,
+        'at += 18',
+      ].join('\n')
+    }
+
+    if (FlagsField.is(field)) {
+      bindField()
+      const maskVar = `fm_${tag}`
+      return [
+        `const ${maskVar} = ${fieldName}.pack(${value})`,
+        `if (${maskVar} < 0) throw new Failure('Flags are invalid')`,
+        MessagePackShape.emitUint(maskVar, field.validMask),
+      ].join('\n')
+    }
+
+    if (field instanceof DateField) {
+      bindField()
+      const msVar = `dm_${tag}`
+      return [
+        `if (!(${value} instanceof Date)) throw new Failure('Date is invalid')`,
+        `const ${msVar} = ${value}.getTime()`,
+        `if (!Number.isFinite(${msVar}) || ${msVar} < ${String(field.minMs)} || ${msVar} > ${String(field.maxMs)}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Date is out of range')`,
+        MessagePackShape.emitWideInt(msVar),
+      ].join('\n')
+    }
+
     if (ChoiceField.is(field)) {
       bindField()
       return [
@@ -974,7 +1061,7 @@ export class MessagePackShape<P = object> {
       )
     }
 
-    if (field instanceof TextField && field.pattern === null) {
+    if (field instanceof TextField) {
       bindField()
       const textChecks = [`typeof ${value} !== 'string'`]
       if (field.min > 0) {
@@ -985,10 +1072,18 @@ export class MessagePackShape<P = object> {
         textChecks.push(`${value}.length > ${String(field.max)}`)
       }
 
-      return [
+      const lines = [
         `if (${textChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Text is invalid')`,
-        `at = Shape.writeString(target, at, ${value})`,
-      ].join('\n')
+      ]
+      if (field.hasContentCheck) {
+        lines.push(
+          `const tc_${tag} = ${fieldName}.checkContent(${value})`,
+          `if (tc_${tag} !== null) throw new Failure(tc_${tag})`,
+        )
+      }
+
+      lines.push(`at = Shape.writeString(target, at, ${value})`)
+      return lines.join('\n')
     }
 
     if (field instanceof BytesField) {
@@ -1053,6 +1148,35 @@ export class MessagePackShape<P = object> {
       ].join('\n')
     }
 
+    if (field instanceof SetField) {
+      const itemVar = `si_${tag}`
+      const inner = MessagePackShape.emitEncodeValue(
+        field.item,
+        itemVar,
+        `${tag}_s`,
+        context,
+      )
+      if (inner === null) return null
+
+      bindField()
+      const setChecks = [`!(${value} instanceof Set)`]
+      if (field.min > 0) setChecks.push(`${value}.size < ${String(field.min)}`)
+      if (field.max !== null) {
+        setChecks.push(`${value}.size > ${String(field.max)}`)
+      }
+
+      return [
+        `if (${setChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Set is invalid')`,
+        `const sl_${tag} = ${value}.size`,
+        `if (sl_${tag} < 0x10) { target[at++] = 0x90 | sl_${tag} }`,
+        `else if (sl_${tag} < 0x10000) { target[at++] = 0xdc; target[at++] = sl_${tag} >>> 8; target[at++] = sl_${tag} }`,
+        `else { target[at++] = 0xdd; target[at++] = sl_${tag} >>> 24; target[at++] = sl_${tag} >>> 16; target[at++] = sl_${tag} >>> 8; target[at++] = sl_${tag} }`,
+        `for (const ${itemVar} of ${value}) {`,
+        inner,
+        '}',
+      ].join('\n')
+    }
+
     if (TupleField.is(field)) {
       const length = field.items.length
       const lines: string[] = [
@@ -1110,6 +1234,10 @@ export class MessagePackShape<P = object> {
         mapChecks.push(`${value}.size > ${String(field.max)}`)
       }
 
+      const keyWrite =
+        field.key instanceof UuidField
+          ? `at = Shape.writeString(target, at, Uuid.normalise(${keyVar}))`
+          : `at = Shape.writeString(target, at, typeof ${keyVar} === 'string' ? ${keyVar} : String(${keyVar}))`
       return [
         `if (${mapChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Map is invalid')`,
         `const ml_${tag} = ${value}.size`,
@@ -1119,7 +1247,7 @@ export class MessagePackShape<P = object> {
         `for (const [${keyVar}, ${itemVar}] of ${value}) {`,
         `if (${keyVar} === '__proto__') throw new Failure('Key is invalid')`,
         keyCheck,
-        `at = Shape.writeString(target, at, typeof ${keyVar} === 'string' ? ${keyVar} : String(${keyVar}))`,
+        keyWrite,
         valStep,
         '}',
       ].join('\n')
@@ -1210,8 +1338,33 @@ export class MessagePackShape<P = object> {
     tag: string,
     context: EncodeContext,
   ): string | null {
-    if (field.rules.length > 0) return null
+    const code = MessagePackShape.emitCheckMapKeyBody(
+      field,
+      value,
+      tag,
+      context,
+    )
+    if (code === null || field.rules.length === 0) return code
 
+    const ruleParam = `rkf_${tag}`
+    context.parameters.push(ruleParam)
+    context.values.push(field)
+    return `${code}\nconst rkr_${tag} = ${ruleParam}.breach(${value})\nif (rkr_${tag} !== null) throw new Failure(rkr_${tag})`
+  }
+
+  /**
+   * Unwrapped validation statements for a MessagePack map key, or null
+   * @param field key field
+   * @param value local variable holding the key
+   * @param tag suffix for helper variables
+   * @param context compilation state
+   */
+  private static emitCheckMapKeyBody(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    context: EncodeContext,
+  ): string | null {
     const fieldName = `f_${tag}`
     const bindField = (): void => {
       context.parameters.push(fieldName)
@@ -1248,7 +1401,11 @@ export class MessagePackShape<P = object> {
       return `if (${value} !== ${litVar}) throw new Failure('Value is unexpected')`
     }
 
-    if (field instanceof TextField && field.pattern === null) {
+    if (field instanceof UuidField) {
+      return `if (typeof ${value} !== 'string' || !Uuid.isValid(${value})) throw new Failure('UUID is invalid')`
+    }
+
+    if (field instanceof TextField) {
       bindField()
       const textChecks = [`typeof ${value} !== 'string'`]
       if (field.min > 0) {
@@ -1259,7 +1416,17 @@ export class MessagePackShape<P = object> {
         textChecks.push(`${value}.length > ${String(field.max)}`)
       }
 
-      return `if (${textChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Text is invalid')`
+      const lines = [
+        `if (${textChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Text is invalid')`,
+      ]
+      if (field.hasContentCheck) {
+        lines.push(
+          `const tc_${tag} = ${fieldName}.checkContent(${value})`,
+          `if (tc_${tag} !== null) throw new Failure(tc_${tag})`,
+        )
+      }
+
+      return lines.join('\n')
     }
 
     return null
@@ -1275,16 +1442,15 @@ export class MessagePackShape<P = object> {
     type: SchemaType<P>,
   ): Decode<P> | null {
     const schema = type.schema
-    if (schema.rules.length > 0) return null
-
     const entries = schema.entries
     const maker = Packet.maker<P>(type)
     const context: DecodeContext = {
-      parameters: ['type', 'utf8Slice', 'Shape', 'sb', 'sv'],
+      parameters: ['type', 'utf8Slice', 'Shape', 'Uuid', 'sb', 'sv'],
       values: [
         type,
         MessagePackShape.utf8Slice,
         MessagePackShape,
+        UuidField,
         MessagePackShape.scratchBytes,
         MessagePackShape.scratchView,
       ],
@@ -1296,6 +1462,11 @@ export class MessagePackShape<P = object> {
     if (maker !== null) {
       context.parameters.push('make')
       context.values.push(maker)
+    }
+
+    if (schema.rules.length > 0) {
+      context.parameters.push('schema')
+      context.values.push(schema)
     }
 
     const steps: string[] = []
@@ -1322,11 +1493,19 @@ export class MessagePackShape<P = object> {
     }
 
     steps.push('if (at !== end) return null')
-    steps.push(
+    const build =
       maker === null
-        ? `return type.from({ ${fields.join(', ')} })`
-        : `return new make(${args.join(', ')})`,
-    )
+        ? `type.from({ ${fields.join(', ')} })`
+        : `new make(${args.join(', ')})`
+    if (schema.rules.length > 0) {
+      steps.push(
+        `const packet = ${build}`,
+        'if (schema.breach(packet) !== null) return null',
+        'return packet',
+      )
+    } else {
+      steps.push(`return ${build}`)
+    }
 
     const preamble =
       context.helpers.length > 0
@@ -1357,8 +1536,33 @@ export class MessagePackShape<P = object> {
     tag: string,
     context: DecodeContext,
   ): string | null {
-    if (field.rules.length > 0) return null
+    const code = MessagePackShape.emitDecodeValueBody(
+      field,
+      value,
+      tag,
+      context,
+    )
+    if (code === null || field.rules.length === 0) return code
 
+    const ruleParam = `rf_${tag}`
+    context.parameters.push(ruleParam)
+    context.values.push(field)
+    return `${code}\nif (${ruleParam}.breach(${value}) !== null) return null`
+  }
+
+  /**
+   * Unwrapped decode statements for one MessagePack field value, or null
+   * @param field what it holds
+   * @param value target variable name
+   * @param tag suffix for helper variables
+   * @param context compilation state
+   */
+  private static emitDecodeValueBody(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    context: DecodeContext,
+  ): string | null {
     if (field instanceof NumberField && !field.whole) {
       const min = String(field.min)
       const max = String(field.max)
@@ -1464,6 +1668,52 @@ export class MessagePackShape<P = object> {
       ].join('\n')
     }
 
+    if (field instanceof UuidField) {
+      const headVar = `uh_${tag}`
+      const lenVar = `ul_${tag}`
+      return [
+        'if (at >= end) return null',
+        `const ${headVar} = bytes[at++]`,
+        `let ${lenVar}`,
+        `if (${headVar} === 0xc4) { if (at >= end) return null; ${lenVar} = bytes[at++] }`,
+        `else if (${headVar} === 0xc5) { if (at + 2 > end) return null; ${lenVar} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
+        `else if (${headVar} === 0xc6) { if (at + 4 > end) return null; ${lenVar} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+        'else return null',
+        `if (${lenVar} !== 16 || at + 16 > end) return null`,
+        `${value} = Uuid.readBytes(bytes, at)`,
+        'at += 16',
+      ].join('\n')
+    }
+
+    if (FlagsField.is(field)) {
+      const flagParam = `ff_${String(context.nextConst++)}`
+      context.parameters.push(flagParam)
+      context.values.push(field)
+      const headVar = `fh_${tag}`
+      const maskVar = `fm_${tag}`
+      return [
+        'if (at >= end) return null',
+        `const ${headVar} = bytes[at++]`,
+        `let ${maskVar}`,
+        `if (${headVar} < 0x80) ${maskVar} = ${headVar}`,
+        `else if (${headVar} === 0xcc) { if (at >= end) return null; ${maskVar} = bytes[at++] }`,
+        `else if (${headVar} === 0xcd) { if (at + 2 > end) return null; ${maskVar} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
+        `else if (${headVar} === 0xce) { if (at + 4 > end) return null; ${maskVar} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+        'else return null',
+        `if (!${flagParam}.acceptsMask(${maskVar})) return null`,
+        `${value} = ${flagParam}.unpack(${maskVar})`,
+      ].join('\n')
+    }
+
+    if (field instanceof DateField) {
+      const msVar = `dm_${tag}`
+      return [
+        `let ${msVar}`,
+        MessagePackShape.emitReadWideInt(msVar, tag, field.minMs, field.maxMs),
+        `${value} = new Date(${msVar})`,
+      ].join('\n')
+    }
+
     if (ChoiceField.is(field)) {
       const choiceParam = `ch_${String(context.nextConst++)}`
       context.parameters.push(choiceParam)
@@ -1494,8 +1744,8 @@ export class MessagePackShape<P = object> {
       )
     }
 
-    if (field instanceof TextField && field.pattern === null) {
-      return MessagePackShape.emitReadString(field, value, tag)
+    if (field instanceof TextField) {
+      return MessagePackShape.emitReadString(field, value, tag, context)
     }
 
     if (field instanceof BytesField) {
@@ -1558,6 +1808,46 @@ export class MessagePackShape<P = object> {
       return lines.join('\n')
     }
 
+    if (field instanceof SetField) {
+      const itemVar = `si_${tag}`
+      const inner = MessagePackShape.emitDecodeValue(
+        field.item,
+        itemVar,
+        `${tag}_s`,
+        context,
+      )
+      if (inner === null) return null
+
+      const lines = [
+        'if (at >= end) return null',
+        `const ah_${tag} = bytes[at++]`,
+        `let ec_${tag}`,
+        `if ((ah_${tag} & 0xf0) === 0x90) ec_${tag} = ah_${tag} & 0x0f`,
+        `else if (ah_${tag} === 0xdc) { if (at + 2 > end) return null; ec_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
+        `else if (ah_${tag} === 0xdd) { if (at + 4 > end) return null; ec_${tag} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+        'else return null',
+      ]
+      if (field.min > 0) {
+        lines.push(`if (ec_${tag} < ${String(field.min)}) return null`)
+      }
+
+      if (field.max !== null) {
+        lines.push(`if (ec_${tag} > ${String(field.max)}) return null`)
+      }
+
+      lines.push(
+        `if (ec_${tag} > end - at) return null`,
+        `${value} = new Set()`,
+        `for (let idx_${tag} = 0; idx_${tag} < ec_${tag}; idx_${tag}++) {`,
+        `let ${itemVar}`,
+        inner,
+        `if (${value}.has(${itemVar})) return null`,
+        `${value}.add(${itemVar})`,
+        '}',
+      )
+      return lines.join('\n')
+    }
+
     if (TupleField.is(field)) {
       const length = field.items.length
       const lines = [
@@ -1593,20 +1883,40 @@ export class MessagePackShape<P = object> {
 
     if (field instanceof MapField) {
       if (
-        !(field.key instanceof TextField && field.key.pattern === null) &&
-        !ChoiceField.is(field.key)
+        !(field.key instanceof TextField) &&
+        !ChoiceField.is(field.key) &&
+        !(field.key instanceof UuidField)
       ) {
         return null
       }
 
       const keyVar = `mk_${tag}`
       const itemVar = `mv_${tag}`
-      const keyStep = MessagePackShape.emitDecodeValue(
-        field.key,
-        keyVar,
-        `${tag}_mk`,
-        context,
-      )
+      let keyStep: string | null
+      if (field.key instanceof UuidField) {
+        const keyLines = [
+          MessagePackShape.emitReadRawString(keyVar, `${tag}_mk`),
+          `if (!Uuid.isValid(${keyVar})) return null`,
+          `${keyVar} = Uuid.normalise(${keyVar})`,
+        ]
+        if (field.key.rules.length > 0) {
+          const keyRule = `rkf_${tag}`
+          context.parameters.push(keyRule)
+          context.values.push(field.key)
+          keyLines.push(
+            `if (${keyRule}.breach(${keyVar}) !== null) return null`,
+          )
+        }
+
+        keyStep = keyLines.join('\n')
+      } else {
+        keyStep = MessagePackShape.emitDecodeValue(
+          field.key,
+          keyVar,
+          `${tag}_mk`,
+          context,
+        )
+      }
       if (keyStep === null) return null
 
       const valStep = MessagePackShape.emitDecodeValue(
@@ -1653,12 +1963,7 @@ export class MessagePackShape<P = object> {
       let helper = context.helperNames.get(field.type)
       if (helper === undefined) {
         const nestedSchema = field.type.schema
-        if (
-          nestedSchema.rules.length > 0 ||
-          nestedSchema.entries.length > 0xffff
-        ) {
-          return null
-        }
+        if (nestedSchema.entries.length > 0xffff) return null
 
         const helperId = context.nextHelper++
         helper = `rn_${String(helperId)}`
@@ -1667,11 +1972,17 @@ export class MessagePackShape<P = object> {
         const nestedMaker = Packet.maker<unknown>(field.type)
         const typeParam = `nt_${String(helperId)}`
         const makerParam = `nm_${String(helperId)}`
+        const schemaParam = `ns_${String(helperId)}`
         context.parameters.push(typeParam)
         context.values.push(field.type)
         if (nestedMaker !== null) {
           context.parameters.push(makerParam)
           context.values.push(nestedMaker)
+        }
+
+        if (nestedSchema.rules.length > 0) {
+          context.parameters.push(schemaParam)
+          context.values.push(nestedSchema)
         }
 
         const count = nestedSchema.entries.length
@@ -1715,7 +2026,16 @@ export class MessagePackShape<P = object> {
           nestedMaker === null
             ? `${typeParam}.from({ ${nestedFields.join(', ')} })`
             : `new ${makerParam}(${nestedArgs.join(', ')})`
-        nestedSteps.push('depth -= 1', `return ${build}`)
+        if (nestedSchema.rules.length > 0) {
+          nestedSteps.push(
+            'depth -= 1',
+            `const nested = ${build}`,
+            `if (${schemaParam}.breach(nested) !== null) return null`,
+            'return nested',
+          )
+        } else {
+          nestedSteps.push('depth -= 1', `return ${build}`)
+        }
         context.helpers.push(
           [`function ${helper}() {`, ...nestedSteps, '}'].join('\n'),
         )
@@ -1759,56 +2079,71 @@ export class MessagePackShape<P = object> {
    */
   private static emitInt(field: NumberField, value: string): string {
     if (field.kind === 'varint' || field.kind === 'varuint') {
+      return MessagePackShape.emitWideInt(value)
+    }
+
+    if (field.min >= 0) return MessagePackShape.emitUint(value, field.max)
+
+    return [
+      `if (${value} >= 0) {`,
+      `if (${value} < 0x80) target[at++] = ${value}`,
+      `else if (${value} < 0x100) { target[at++] = 0xcc; target[at++] = ${value} }`,
+      `else if (${value} < 0x10000) { target[at++] = 0xcd; target[at++] = ${value} >>> 8; target[at++] = ${value} }`,
+      `else { target[at++] = 0xce; target[at++] = ${value} >>> 24; target[at++] = ${value} >>> 16; target[at++] = ${value} >>> 8; target[at++] = ${value} }`,
+      `} else if (${value} >= -0x20) {`,
+      `target[at++] = ${value} & 0xff`,
+      `} else if (${value} >= -0x80) {`,
+      `target[at++] = 0xd0; target[at++] = ${value} & 0xff`,
+      `} else if (${value} >= -0x8000) {`,
+      `target[at++] = 0xd1; target[at++] = (${value} >>> 8) & 0xff; target[at++] = ${value} & 0xff`,
+      `} else {`,
+      `target[at++] = 0xd2; target[at++] = (${value} >>> 24) & 0xff; target[at++] = (${value} >>> 16) & 0xff; target[at++] = (${value} >>> 8) & 0xff; target[at++] = ${value} & 0xff`,
+      '}',
+    ].join('\n')
+  }
+
+  /**
+   * Statements writing a validated unsigned 32-bit integer in smallest MessagePack form
+   * @param value local variable holding the unsigned integer
+   * @param max upper bound on the value
+   */
+  private static emitUint(value: string, max: number): string {
+    if (max < 0x80) return `target[at++] = ${value}`
+    if (max < 0x100) {
       return [
-        `if (${value} < -0x80000000 || ${value} > 0xffffffff) {`,
-        'target[at++] = 0xcb',
-        `sv.setFloat64(0, ${value}, false)`,
-        'target[at] = sb[0]; target[at + 1] = sb[1]; target[at + 2] = sb[2]; target[at + 3] = sb[3]; target[at + 4] = sb[4]; target[at + 5] = sb[5]; target[at + 6] = sb[6]; target[at + 7] = sb[7]',
-        'at += 8',
-        `} else if (${value} >= 0) {`,
         `if (${value} < 0x80) target[at++] = ${value}`,
-        `else if (${value} < 0x100) { target[at++] = 0xcc; target[at++] = ${value} }`,
-        `else if (${value} < 0x10000) { target[at++] = 0xcd; target[at++] = ${value} >>> 8; target[at++] = ${value} }`,
-        `else { target[at++] = 0xce; target[at++] = ${value} >>> 24; target[at++] = ${value} >>> 16; target[at++] = ${value} >>> 8; target[at++] = ${value} }`,
-        `} else if (${value} >= -0x20) {`,
-        `target[at++] = ${value} & 0xff`,
-        `} else if (${value} >= -0x80) {`,
-        `target[at++] = 0xd0; target[at++] = ${value} & 0xff`,
-        `} else if (${value} >= -0x8000) {`,
-        `target[at++] = 0xd1; target[at++] = (${value} >>> 8) & 0xff; target[at++] = ${value} & 0xff`,
-        `} else {`,
-        `target[at++] = 0xd2; target[at++] = (${value} >>> 24) & 0xff; target[at++] = (${value} >>> 16) & 0xff; target[at++] = (${value} >>> 8) & 0xff; target[at++] = ${value} & 0xff`,
-        '}',
+        `else { target[at++] = 0xcc; target[at++] = ${value} }`,
       ].join('\n')
     }
 
-    if (field.min >= 0) {
-      if (field.max < 0x80) return `target[at++] = ${value}`
-      if (field.max < 0x100) {
-        return [
-          `if (${value} < 0x80) target[at++] = ${value}`,
-          `else { target[at++] = 0xcc; target[at++] = ${value} }`,
-        ].join('\n')
-      }
-
-      if (field.max < 0x10000) {
-        return [
-          `if (${value} < 0x80) target[at++] = ${value}`,
-          `else if (${value} < 0x100) { target[at++] = 0xcc; target[at++] = ${value} }`,
-          `else { target[at++] = 0xcd; target[at++] = ${value} >>> 8; target[at++] = ${value} }`,
-        ].join('\n')
-      }
-
+    if (max < 0x10000) {
       return [
         `if (${value} < 0x80) target[at++] = ${value}`,
         `else if (${value} < 0x100) { target[at++] = 0xcc; target[at++] = ${value} }`,
-        `else if (${value} < 0x10000) { target[at++] = 0xcd; target[at++] = ${value} >>> 8; target[at++] = ${value} }`,
-        `else { target[at++] = 0xce; target[at++] = ${value} >>> 24; target[at++] = ${value} >>> 16; target[at++] = ${value} >>> 8; target[at++] = ${value} }`,
+        `else { target[at++] = 0xcd; target[at++] = ${value} >>> 8; target[at++] = ${value} }`,
       ].join('\n')
     }
 
     return [
-      `if (${value} >= 0) {`,
+      `if (${value} < 0x80) target[at++] = ${value}`,
+      `else if (${value} < 0x100) { target[at++] = 0xcc; target[at++] = ${value} }`,
+      `else if (${value} < 0x10000) { target[at++] = 0xcd; target[at++] = ${value} >>> 8; target[at++] = ${value} }`,
+      `else { target[at++] = 0xce; target[at++] = ${value} >>> 24; target[at++] = ${value} >>> 16; target[at++] = ${value} >>> 8; target[at++] = ${value} }`,
+    ].join('\n')
+  }
+
+  /**
+   * Statements writing a safe JS integer as 32-bit MessagePack int or float64
+   * @param value local variable holding the integer
+   */
+  private static emitWideInt(value: string): string {
+    return [
+      `if (${value} < -0x80000000 || ${value} > 0xffffffff) {`,
+      'target[at++] = 0xcb',
+      `sv.setFloat64(0, ${value}, false)`,
+      'target[at] = sb[0]; target[at + 1] = sb[1]; target[at + 2] = sb[2]; target[at + 3] = sb[3]; target[at + 4] = sb[4]; target[at + 5] = sb[5]; target[at + 6] = sb[6]; target[at + 7] = sb[7]',
+      'at += 8',
+      `} else if (${value} >= 0) {`,
       `if (${value} < 0x80) target[at++] = ${value}`,
       `else if (${value} < 0x100) { target[at++] = 0xcc; target[at++] = ${value} }`,
       `else if (${value} < 0x10000) { target[at++] = 0xcd; target[at++] = ${value} >>> 8; target[at++] = ${value} }`,
@@ -1886,6 +2221,39 @@ export class MessagePackShape<P = object> {
   }
 
   /**
+   * Statements decoding any safe-integer MessagePack value into an existing variable
+   * @param value local variable to receive it
+   * @param tag suffix for helper variables
+   * @param min smallest allowed value
+   * @param max largest allowed value
+   */
+  private static emitReadWideInt(
+    value: string,
+    tag: string,
+    min: number,
+    max: number,
+  ): string {
+    const head = `wh_${tag}`
+    return [
+      'if (at >= end) return null',
+      `const ${head} = bytes[at++]`,
+      `if (${head} < 0x80) ${value} = ${head}`,
+      `else if (${head} === 0xcc) { if (at >= end) return null; ${value} = bytes[at++] }`,
+      `else if (${head} === 0xcd) { if (at + 2 > end) return null; ${value} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
+      `else if (${head} === 0xce) { if (at + 4 > end) return null; ${value} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+      `else if (${head} >= 0xe0) ${value} = ${head} - 0x100`,
+      `else if (${head} === 0xd0) { if (at >= end) return null; ${value} = (bytes[at++] << 24) >> 24 }`,
+      `else if (${head} === 0xd1) { if (at + 2 > end) return null; ${value} = (((bytes[at] << 8) | bytes[at + 1]) << 16) >> 16; at += 2 }`,
+      `else if (${head} === 0xd2) { if (at + 4 > end) return null; ${value} = (bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]; at += 4 }`,
+      `else if (${head} === 0xcb) { if (at + 8 > end) return null; sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]; ${value} = sv.getFloat64(0, false); at += 8; if (!Number.isInteger(${value})) return null }`,
+      `else if (${head} === 0xcf) { if (at + 8 > end) return null; sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]; const bg_${tag} = sv.getBigUint64(0, false); at += 8; if (bg_${tag} > 9007199254740991n) return null; ${value} = Number(bg_${tag}) }`,
+      `else if (${head} === 0xd3) { if (at + 8 > end) return null; sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]; const bg_${tag} = sv.getBigInt64(0, false); at += 8; if (bg_${tag} < -9007199254740991n || bg_${tag} > 9007199254740991n) return null; ${value} = Number(bg_${tag}) }`,
+      'else return null',
+      `if (${value} < ${String(min)} || ${value} > ${String(max)}) return null`,
+    ].join('\n')
+  }
+
+  /**
    * Statements decoding any MessagePack string into an existing variable
    * @param value target variable name
    * @param tag suffix for helper variables
@@ -1907,15 +2275,17 @@ export class MessagePackShape<P = object> {
   }
 
   /**
-   * Statements decoding a MessagePack string with length checks
+   * Statements decoding a MessagePack string with length and content checks
    * @param field the text field
    * @param value local variable to receive it
    * @param tag suffix for helper variables
+   * @param context compilation state
    */
   private static emitReadString(
     field: TextField,
     value: string,
     tag: string,
+    context: DecodeContext,
   ): string {
     const checks: string[] = []
     if (field.min > 0) checks.push(`${value}.length < ${String(field.min)}`)
@@ -1923,12 +2293,21 @@ export class MessagePackShape<P = object> {
       checks.push(`${value}.length > ${String(field.max)}`)
     }
 
-    return [
-      MessagePackShape.emitReadRawString(value, tag),
-      ...(checks.length === 0
-        ? []
-        : [`if (${checks.join(' || ')}) return null`]),
-    ].join('\n')
+    const lines = [MessagePackShape.emitReadRawString(value, tag)]
+    if (checks.length > 0) {
+      lines.push(`if (${checks.join(' || ')}) return null`)
+    }
+
+    if (field.hasContentCheck) {
+      const textParam = `tf_${String(context.nextConst++)}`
+      context.parameters.push(textParam)
+      context.values.push(field)
+      lines.push(
+        `if (${textParam}.checkContent(${value}) !== null) return null`,
+      )
+    }
+
+    return lines.join('\n')
   }
 
   /**

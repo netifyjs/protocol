@@ -1,4 +1,4 @@
-import type { Session } from '../dispatch/session/index.ts'
+import type { GroupMembership, Session } from '../dispatch/session/index.ts'
 import { PacketGroup } from '../group/index.ts'
 import type { Protocol } from '../protocol/index.ts'
 
@@ -88,9 +88,9 @@ export class PacketRooms<U = unknown> {
   private readonly memberships: Map<Session<U>, Set<string>>
 
   /**
-   * Sessions that already have a close cleanup hook attached
+   * Disconnect hook shared across sessions belonging to this manager
    */
-  private readonly watched: WeakSet<Session<U>>
+  private readonly membership: GroupMembership
 
   /**
    * @param protocol optional protocol used for room groups, or null
@@ -113,7 +113,14 @@ export class PacketRooms<U = unknown> {
     this.maxNameLength = maxNameLength
     this.rooms = new Map<string, PacketGroup<U>>()
     this.memberships = new Map<Session<U>, Set<string>>()
-    this.watched = new WeakSet<Session<U>>()
+    this.membership = {
+      /**
+       * Removes a disconnected session from every room it belonged to
+       * @param session who disconnected
+       */
+      remove: (session: Session): boolean =>
+        this.leaveAll(session as Session<U>) > 0,
+    }
   }
 
   /**
@@ -193,13 +200,7 @@ export class PacketRooms<U = unknown> {
       joined.add(room)
     } else {
       this.memberships.set(session, new Set<string>([room]))
-    }
-
-    if (!this.watched.has(session)) {
-      this.watched.add(session)
-      void session.closed.then((): void => {
-        this.leaveAll(session)
-      })
+      session.trackGroup(this.membership)
     }
 
     return true
@@ -214,7 +215,10 @@ export class PacketRooms<U = unknown> {
     const joined = this.memberships.get(session)
     if (joined?.delete(room) !== true) return false
 
-    if (joined.size === 0) this.memberships.delete(session)
+    if (joined.size === 0) {
+      this.memberships.delete(session)
+      session.untrackGroup(this.membership)
+    }
 
     const group = this.rooms.get(room)
     if (group !== undefined) {
@@ -234,6 +238,7 @@ export class PacketRooms<U = unknown> {
     if (joined === undefined) return 0
 
     this.memberships.delete(session)
+    session.untrackGroup(this.membership)
     let left = 0
 
     for (const room of joined) {
@@ -321,6 +326,7 @@ export class PacketRooms<U = unknown> {
    */
   public clear(): void {
     for (const [session, joined] of this.memberships) {
+      session.untrackGroup(this.membership)
       for (const room of joined) {
         this.rooms.get(room)?.remove(session)
       }

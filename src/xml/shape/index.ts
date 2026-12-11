@@ -2,11 +2,14 @@ import { DecoderError, EncoderError } from '@netifyjs/netify'
 import type { XML } from 'bun'
 
 import type { FieldType } from '../../field/base/index.ts'
+import { DiscriminatedField } from '../../field/discriminated/index.ts'
 import { FallbackField } from '../../field/fallback/index.ts'
+import { FlagsField } from '../../field/flags/index.ts'
 import { ListField } from '../../field/list/index.ts'
 import { MapField } from '../../field/map/index.ts'
 import { NestedField } from '../../field/nested/index.ts'
 import { OptionalField } from '../../field/optional/index.ts'
+import { SetField } from '../../field/set/index.ts'
 import { TransformField } from '../../field/transform/index.ts'
 import { TupleField } from '../../field/tuple/index.ts'
 import { UnionField } from '../../field/union/index.ts'
@@ -202,12 +205,18 @@ export class XmlShape {
   /**
    * Reads a packet element into a plain object
    * @param value the packet's element
+   * @param skip child element name handled by the caller, or null
    */
-  public read(value: XML.Value): Record<string, unknown> {
+  public read(
+    value: XML.Value,
+    skip: string | null = null,
+  ): Record<string, unknown> {
     const children = XmlShape.children(value)
     const raw: Record<string, unknown> = {}
 
     for (const name in children) {
+      if (name === skip) continue
+
       const convert = this.fields.get(name)
       const child = children[name]
       if (convert === undefined) throw new DecoderError('Field is unknown')
@@ -269,6 +278,76 @@ export class XmlShape {
       const item = XmlShape.converter(field.item, known)
       return (value: XML.Value): unknown[] =>
         XmlShape.items(value, 'List is invalid').map(item)
+    }
+
+    if (field instanceof SetField) {
+      const item = XmlShape.converter(field.item, known)
+      return (value: XML.Value): unknown[] =>
+        XmlShape.items(value, 'Set is invalid').map(item)
+    }
+
+    if (FlagsField.is(field)) {
+      const allowed = new Set<string>()
+      for (const name of field.names) {
+        if (!XmlShape.valid(name)) throw new Error('Flag name is invalid')
+        allowed.add(name)
+      }
+
+      return (value: XML.Value): Record<string, string> => {
+        const children = XmlShape.children(value)
+        const out: Record<string, string> = {}
+
+        for (const name in children) {
+          if (!allowed.has(name)) throw new DecoderError('Field is unknown')
+
+          const child = children[name]
+          if (child === undefined || Array.isArray(child)) {
+            throw new DecoderError('Field is repeated')
+          }
+
+          out[name] = XmlShape.text(child)
+        }
+
+        return out
+      }
+    }
+
+    if (DiscriminatedField.is(field)) {
+      if (!XmlShape.valid(field.tag)) throw new Error('Tag name is invalid')
+
+      const shapes = new Map<string, XmlShape>()
+      for (const entry of field.entries) {
+        shapes.set(entry.name, XmlShape.of(entry.type, known))
+      }
+
+      const tag = field.tag
+      return (value: XML.Value): Record<string, unknown> => {
+        const children = XmlShape.children(value)
+        const rawTag = Object.hasOwn(children, tag) ? children[tag] : undefined
+        if (rawTag === undefined) {
+          throw new DecoderError('Variant is unknown')
+        }
+
+        if (Array.isArray(rawTag)) {
+          throw new DecoderError('Field is repeated')
+        }
+
+        const tagName = XmlShape.text(rawTag)
+        const shape = shapes.get(tagName)
+        if (shape === undefined) throw new DecoderError('Variant is unknown')
+        if (XmlShape.depth >= XmlShape.deepest) {
+          throw new DecoderError('Packet is too deep')
+        }
+
+        XmlShape.depth += 1
+        try {
+          const out = shape.read(children, tag)
+          out[tag] = tagName
+          return out
+        } finally {
+          XmlShape.depth -= 1
+        }
+      }
     }
 
     if (

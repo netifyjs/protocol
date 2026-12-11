@@ -69,6 +69,14 @@ export class FallbackField<T> extends FieldType<T> {
       )
     }
 
+    if (value instanceof Set) {
+      return new Set<unknown>(
+        [...(value as ReadonlySet<unknown>)].map((item: unknown): unknown =>
+          FallbackField.copy(item),
+        ),
+      )
+    }
+
     if (value instanceof Map) {
       return new Map<unknown, unknown>(
         [...(value as ReadonlyMap<unknown, unknown>)].map(
@@ -129,3 +137,13 @@ export class FallbackField<T> extends FieldType<T> {
     return new FallbackField<T>(this.inner, this.value, rules)
   }
 }
+
+FieldType.registerWrappers({
+  /**
+   * Wraps a field in FallbackField
+   * @param inner underlying field
+   * @param value fallback value
+   */
+  fallback: <T>(inner: FieldType<T>, value: T): FallbackField<T> =>
+    new FallbackField<T>(inner, value),
+})

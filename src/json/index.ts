@@ -11,13 +11,19 @@ import { BigIntField } from '../field/bigint/index.ts'
 import { BooleanField } from '../field/boolean/index.ts'
 import { BytesField } from '../field/bytes/index.ts'
 import { ChoiceField } from '../field/choice/index.ts'
+import { DateField } from '../field/date/index.ts'
+import { FlagsField } from '../field/flags/index.ts'
 import { JsonField } from '../field/json/index.ts'
 import { ListField } from '../field/list/index.ts'
+import { MapField } from '../field/map/index.ts'
 import { NestedField } from '../field/nested/index.ts'
 import { NumberField } from '../field/number/index.ts'
 import { OptionalField } from '../field/optional/index.ts'
 import { QuantizedField } from '../field/quantized/index.ts'
+import { SetField } from '../field/set/index.ts'
 import { TextField } from '../field/text/index.ts'
+import { TupleField } from '../field/tuple/index.ts'
+import { UuidField } from '../field/uuid/index.ts'
 import { Arrive, Move } from '../handoff/packets/index.ts'
 import { Hello, Refused, Welcome } from '../handshake/packets/index.ts'
 import type { InvalidOptions } from '../invalid/index.ts'
@@ -481,6 +487,7 @@ export class JsonProtocol extends TextProtocol {
     if (reads) {
       this.names.set(name, entry)
       this.noteInvalidOverride(entry.invalid)
+      if (entry.fastRead !== null) this.hasFastRead = true
     }
 
     if (writes) this.types.set(type, entry)
@@ -858,8 +865,6 @@ export class JsonProtocol extends TextProtocol {
    */
   private static compileByteReader<P>(type: SchemaType<P>): ByteReader | null {
     const schema = type.schema
-    if (schema.rules.length > 0) return null
-
     const entries = schema.entries
     const maker = Packet.maker<P>(type)
     const parameters: string[] = ['type', 'utf8Slice', 'latin1Slice']
@@ -871,6 +876,11 @@ export class JsonProtocol extends TextProtocol {
     if (maker !== null) {
       parameters.push('make')
       values.push(maker)
+    }
+
+    if (schema.rules.length > 0) {
+      parameters.push('schema')
+      values.push(schema)
     }
 
     const context: JsonReadContext = {
@@ -889,8 +899,6 @@ export class JsonProtocol extends TextProtocol {
       if (entry === undefined) continue
 
       const field = entry.field
-      if (field.rules.length > 0) return null
-
       const valueName = `v${String(index)}`
       const tag = String(index)
       const keyBytes = JsonProtocol.textEncoder.encode(
@@ -916,6 +924,14 @@ export class JsonProtocol extends TextProtocol {
           '}',
           '}',
         )
+        if (field.rules.length > 0) {
+          const ruleParam = `rf_${tag}`
+          context.parameters.push(ruleParam)
+          context.values.push(field)
+          steps.push(
+            `if (${ruleParam}.breach(${valueName}) !== null) return null`,
+          )
+        }
       } else {
         const valueStep = JsonProtocol.emitReadValue(
           field,
@@ -938,16 +954,21 @@ export class JsonProtocol extends TextProtocol {
     }
 
     steps.push('if (at !== end - 1 || bytes[at] !== 0x7d) return null')
-    steps.push(
+    const build =
       maker === null
-        ? `return type.from({ ${fields.join(', ')} })`
-        : `return new make(${args.join(', ')})`,
-    )
+        ? `type.from({ ${fields.join(', ')} })`
+        : `new make(${args.join(', ')})`
+    if (schema.rules.length > 0) {
+      steps.push(
+        `const packet = ${build}`,
+        'if (schema.breach(packet) !== null) return null',
+        'return packet',
+      )
+    } else {
+      steps.push(`return ${build}`)
+    }
 
-    const preamble =
-      context.helpers.length > 0
-        ? ['let at = start', 'let depth = 0', ...context.helpers]
-        : ['let at = start']
+    const preamble = ['let at = start', 'let depth = 0', ...context.helpers]
     return Compiled.build<ByteReader>(
       parameters,
       values,
@@ -975,8 +996,36 @@ export class JsonProtocol extends TextProtocol {
     container: 'object' | 'array',
     context: JsonReadContext,
   ): string | null {
-    if (field.rules.length > 0) return null
+    const code = JsonProtocol.emitReadValueBody(
+      field,
+      value,
+      tag,
+      container,
+      context,
+    )
+    if (code === null || field.rules.length === 0) return code
 
+    const ruleParam = `rf_${tag}`
+    context.parameters.push(ruleParam)
+    context.values.push(field)
+    return `${code}\nif (${ruleParam}.breach(${value}) !== null) return null`
+  }
+
+  /**
+   * Unwrapped read statements for one JSON field value, or null
+   * @param field what it holds
+   * @param value target variable name
+   * @param tag suffix for helper variables
+   * @param container enclosing delimiter context
+   * @param context compilation state
+   */
+  private static emitReadValueBody(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    container: 'object' | 'array',
+    context: JsonReadContext,
+  ): string | null {
     const endByte = container === 'object' ? 0x7d : 0x5d
     if (field instanceof NumberField) {
       return field.whole
@@ -1002,11 +1051,93 @@ export class JsonProtocol extends TextProtocol {
       ].join('\n')
     }
 
-    if (field instanceof TextField && field.pattern === null) {
-      return [
+    if (field instanceof TextField) {
+      const lines = [
         'if (at >= end || bytes[at] !== 0x22) return null',
         'at += 1',
         JsonProtocol.emitReadText(field, value, tag),
+      ]
+      if (field.hasContentCheck) {
+        const textParam = `tf_${tag}`
+        context.parameters.push(textParam)
+        context.values.push(field)
+        lines.push(
+          `if (${textParam}.checkContent(${value}) !== null) return null`,
+        )
+      }
+
+      return lines.join('\n')
+    }
+
+    if (field instanceof UuidField) {
+      const uuidParam = `uf_${tag}`
+      context.parameters.push(uuidParam)
+      context.values.push(UuidField)
+      return [
+        'if (at + 38 > end || bytes[at] !== 0x22 || bytes[at + 37] !== 0x22) return null',
+        `${value} = latin1Slice.call(bytes, at + 1, at + 37)`,
+        `if (!${uuidParam}.isValid(${value})) return null`,
+        `${value} = ${uuidParam}.normalise(${value})`,
+        'at += 38',
+      ].join('\n')
+    }
+
+    if (FlagsField.is(field)) {
+      const flagsParam = `fl_${tag}`
+      context.parameters.push(flagsParam)
+      context.values.push(field)
+      const steps: string[] = [
+        `if (depth >= ${String(JsonProtocol.deepest)}) return null`,
+        'if (at >= end || bytes[at] !== 0x7b) return null',
+        'at += 1',
+        `let fm_${tag} = 0`,
+      ]
+      for (let index = 0; index < field.names.length; index++) {
+        const name = field.names[index]
+        if (name === undefined) return null
+
+        const keyBytes = JsonProtocol.textEncoder.encode(
+          `${index === 0 ? '' : ','}${JSON.stringify(name)}:`,
+        )
+        const bit = String((1 << index) >>> 0)
+        steps.push(
+          JsonProtocol.emitByteMatch(keyBytes),
+          `if (at + 4 <= end && bytes[at] === 116 && bytes[at + 1] === 114 && bytes[at + 2] === 117 && bytes[at + 3] === 101) { fm_${tag} = (fm_${tag} | ${bit}) >>> 0; at += 4 }`,
+          'else if (at + 5 <= end && bytes[at] === 102 && bytes[at + 1] === 97 && bytes[at + 2] === 108 && bytes[at + 3] === 115 && bytes[at + 4] === 101) { at += 5 }',
+          'else return null',
+        )
+      }
+
+      steps.push(
+        'if (at >= end || bytes[at] !== 0x7d) return null',
+        'at += 1',
+        `${value} = ${flagsParam}.unpack(fm_${tag})`,
+      )
+      return steps.join('\n')
+    }
+
+    if (field instanceof DateField) {
+      const dateParam = `df_${tag}`
+      context.parameters.push(dateParam)
+      context.values.push(DateField)
+      return [
+        'if (at >= end || bytes[at] !== 0x22) return null',
+        'at += 1',
+        `const ds_${tag} = at`,
+        'while (at < end) {',
+        `const db_${tag} = bytes[at]`,
+        `if (db_${tag} === 0x22) break`,
+        `if (db_${tag} < 0x20 || db_${tag} > 0x7f || db_${tag} === 0x5c) return null`,
+        'at += 1',
+        '}',
+        'if (at >= end) return null',
+        `const dl_${tag} = at - ds_${tag}`,
+        `if (dl_${tag} < 20 || dl_${tag} > 27) return null`,
+        `${value} = ${dateParam}.parseIso(latin1Slice.call(bytes, ds_${tag}, at))`,
+        'at += 1',
+        `if (${value} === null) return null`,
+        `const dm_${tag} = ${value}.getTime()`,
+        `if (dm_${tag} < ${String(field.minMs)} || dm_${tag} > ${String(field.maxMs)}) return null`,
       ].join('\n')
     }
 
@@ -1095,12 +1226,300 @@ export class JsonProtocol extends TextProtocol {
         .join('\n')
     }
 
+    if (field instanceof SetField) {
+      const itemVar = `si_${tag}`
+      const itemStep = JsonProtocol.emitReadValue(
+        field.item,
+        itemVar,
+        `${tag}_s`,
+        'array',
+        context,
+      )
+      if (itemStep === null) return null
+
+      const maxLine =
+        field.max === null
+          ? ''
+          : `if (${value}.size >= ${String(field.max)}) return null`
+      const minLine =
+        field.min === 0
+          ? ''
+          : `if (${value}.size < ${String(field.min)}) return null`
+      return [
+        'if (at >= end || bytes[at] !== 0x5b) return null',
+        'at += 1',
+        `${value} = new Set()`,
+        'if (at < end && bytes[at] === 0x5d) {',
+        'at += 1',
+        minLine,
+        '} else {',
+        'for (;;) {',
+        maxLine,
+        `let ${itemVar}`,
+        itemStep,
+        `if (${value}.has(${itemVar})) return null`,
+        `${value}.add(${itemVar})`,
+        'if (at >= end) return null',
+        'if (bytes[at] === 0x2c) { at += 1; continue }',
+        'if (bytes[at] === 0x5d) { at += 1; break }',
+        'return null',
+        '}',
+        minLine,
+        '}',
+      ]
+        .filter((line: string): boolean => line.length > 0)
+        .join('\n')
+    }
+
+    if (field instanceof BigIntField) {
+      const minParam = `bmin_${tag}`
+      const maxParam = `bmax_${tag}`
+      context.parameters.push(minParam, maxParam)
+      context.values.push(field.min, field.max)
+      return [
+        'if (at >= end || bytes[at] !== 0x22) return null',
+        'at += 1',
+        `const bs_${tag} = at`,
+        'if (at < end && bytes[at] === 0x2d) at += 1',
+        'if (at >= end) return null',
+        'if (bytes[at] === 48) { at += 1 }',
+        'else if (bytes[at] >= 49 && bytes[at] <= 57) { at += 1; while (at < end && bytes[at] >= 48 && bytes[at] <= 57) at += 1 }',
+        'else return null',
+        'if (at >= end || bytes[at] !== 0x22) return null',
+        `${value} = BigInt(latin1Slice.call(bytes, bs_${tag}, at))`,
+        'at += 1',
+        `if (${value} < ${minParam} || ${value} > ${maxParam}) return null`,
+      ].join('\n')
+    }
+
+    if (field instanceof BytesField) {
+      const longest =
+        field.max === null
+          ? Number.MAX_SAFE_INTEGER
+          : 4 * Math.ceil(field.max / 3)
+      const minCheck =
+        field.min === 0
+          ? ''
+          : `if (${value}.length < ${String(field.min)}) return null`
+      const maxCheck =
+        field.max === null
+          ? ''
+          : `if (${value}.length > ${String(field.max)}) return null`
+      return [
+        'if (at >= end || bytes[at] !== 0x22) return null',
+        'at += 1',
+        `const ys_${tag} = at`,
+        'while (at < end) {',
+        `const yb_${tag} = bytes[at]`,
+        `if (yb_${tag} === 0x22) break`,
+        `if (yb_${tag} === 0x5c || yb_${tag} < 0x20 || yb_${tag} > 0x7f) return null`,
+        'at += 1',
+        '}',
+        'if (at >= end) return null',
+        `if (at - ys_${tag} > ${String(longest)}) return null`,
+        `try { ${value} = Uint8Array.fromBase64(latin1Slice.call(bytes, ys_${tag}, at)) } catch { return null }`,
+        'at += 1',
+        minCheck,
+        maxCheck,
+      ]
+        .filter((line: string): boolean => line.length > 0)
+        .join('\n')
+    }
+
+    if (TupleField.is(field)) {
+      const steps: string[] = [
+        'if (at >= end || bytes[at] !== 0x5b) return null',
+        'at += 1',
+      ]
+      const vars: string[] = []
+      for (let index = 0; index < field.items.length; index++) {
+        const itemField = field.items[index]
+        if (itemField === undefined) return null
+
+        const itemVar = `ti_${tag}_${String(index)}`
+        const itemStep = JsonProtocol.emitReadValue(
+          itemField,
+          itemVar,
+          `${tag}_t${String(index)}`,
+          'array',
+          context,
+        )
+        if (itemStep === null) return null
+
+        if (index > 0) {
+          steps.push(
+            'if (at >= end || bytes[at] !== 0x2c) return null',
+            'at += 1',
+          )
+        }
+
+        steps.push(`let ${itemVar}`, itemStep)
+        vars.push(itemVar)
+      }
+
+      steps.push(
+        'if (at >= end || bytes[at] !== 0x5d) return null',
+        'at += 1',
+        `${value} = [${vars.join(', ')}]`,
+      )
+      return steps.join('\n')
+    }
+
+    if (field instanceof MapField) {
+      const keyField: FieldType<unknown> = field.key
+      const keyVar = `mk_${tag}`
+      const valVar = `mv_${tag}`
+      let keyStep: string | null = null
+      if (field.key instanceof TextField) {
+        const lines = [
+          'if (at >= end || bytes[at] !== 0x22) return null',
+          'at += 1',
+          JsonProtocol.emitReadText(field.key, keyVar, `${tag}_mk`),
+          `if (${keyVar} === '__proto__') return null`,
+        ]
+        if (field.key.hasContentCheck) {
+          const textParam = `tf_${tag}_mk`
+          context.parameters.push(textParam)
+          context.values.push(field.key)
+          lines.push(
+            `if (${textParam}.checkContent(${keyVar}) !== null) return null`,
+          )
+        }
+
+        if (field.key.rules.length > 0) {
+          const keyRule = `rkf_${tag}`
+          context.parameters.push(keyRule)
+          context.values.push(field.key)
+          lines.push(`if (${keyRule}.breach(${keyVar}) !== null) return null`)
+        }
+
+        keyStep = lines.join('\n')
+      } else if (field.key instanceof UuidField || ChoiceField.is(field.key)) {
+        keyStep = JsonProtocol.emitReadValue(
+          keyField,
+          keyVar,
+          `${tag}_mk`,
+          'object',
+          context,
+        )
+      } else if (field.key instanceof NumberField && field.key.whole) {
+        const kMin = String(field.key.min)
+        const kMax = String(field.key.max)
+        const kTag = `${tag}_mk`
+        const kMaxDigits = Math.min(
+          15,
+          Math.max(
+            String(field.key.max).length,
+            String(Math.abs(field.key.min)).length,
+          ),
+        )
+        const kLines: string[] = [
+          'if (at >= end || bytes[at] !== 0x22) return null',
+          'at += 1',
+          'if (at >= end) return null',
+        ]
+        if (field.key.min < 0) {
+          kLines.push(
+            `let s${kTag} = false`,
+            `if (bytes[at] === 0x2d) { s${kTag} = true; at += 1; if (at >= end) return null }`,
+          )
+        }
+
+        kLines.push(
+          `const d${kTag} = bytes[at] - 48`,
+          `if (d${kTag} < 0 || d${kTag} > 9) return null`,
+          `${keyVar} = d${kTag}`,
+          'at += 1',
+          `if (d${kTag} === 0) {`,
+          field.key.min < 0
+            ? `if (s${kTag} || at >= end || bytes[at] !== 0x22) return null`
+            : 'if (at >= end || bytes[at] !== 0x22) return null',
+          '} else {',
+          `let c${kTag} = 1`,
+          'while (at < end) {',
+          `const n${kTag} = bytes[at]`,
+          `if (n${kTag} === 0x22) break`,
+          `const g${kTag} = n${kTag} - 48`,
+          `if (g${kTag} < 0 || g${kTag} > 9) return null`,
+          `if (++c${kTag} > ${String(kMaxDigits)}) return null`,
+          `${keyVar} = ${keyVar} * 10 + g${kTag}`,
+          'at += 1',
+          '}',
+          'if (at >= end || bytes[at] !== 0x22) return null',
+          '}',
+          'at += 1',
+        )
+        if (field.key.min < 0)
+          kLines.push(`if (s${kTag}) ${keyVar} = -${keyVar}`)
+        kLines.push(
+          `if (${keyVar} < ${kMin} || ${keyVar} > ${kMax}) return null`,
+        )
+        if (field.key.rules.length > 0) {
+          const keyRule = `rkf_${tag}`
+          context.parameters.push(keyRule)
+          context.values.push(field.key)
+          kLines.push(`if (${keyRule}.breach(${keyVar}) !== null) return null`)
+        }
+
+        keyStep = kLines.join('\n')
+      }
+
+      if (keyStep === null) return null
+
+      const valStep = JsonProtocol.emitReadValue(
+        field.value,
+        valVar,
+        `${tag}_mv`,
+        'object',
+        context,
+      )
+      if (valStep === null) return null
+
+      const maxLine =
+        field.max === null
+          ? ''
+          : `if (${value}.size >= ${String(field.max)}) return null`
+      const minLine =
+        field.min === 0
+          ? ''
+          : `if (${value}.size < ${String(field.min)}) return null`
+      return [
+        `if (depth >= ${String(JsonProtocol.deepest)}) return null`,
+        'if (at >= end || bytes[at] !== 0x7b) return null',
+        'at += 1',
+        `${value} = new Map()`,
+        'if (at < end && bytes[at] === 0x7d) {',
+        'at += 1',
+        minLine,
+        '} else {',
+        'depth += 1',
+        'for (;;) {',
+        maxLine,
+        `let ${keyVar}`,
+        keyStep,
+        'if (at >= end || bytes[at] !== 0x3a) return null',
+        'at += 1',
+        `let ${valVar}`,
+        valStep,
+        `if (${value}.has(${keyVar})) return null`,
+        `${value}.set(${keyVar}, ${valVar})`,
+        'if (at >= end) return null',
+        'if (bytes[at] === 0x2c) { at += 1; continue }',
+        'if (bytes[at] === 0x7d) { at += 1; break }',
+        'return null',
+        '}',
+        'depth -= 1',
+        minLine,
+        '}',
+      ]
+        .filter((line: string): boolean => line.length > 0)
+        .join('\n')
+    }
+
     if (field instanceof NestedField) {
       let helper = context.helperNames.get(field.type)
       if (helper === undefined) {
         const nestedSchema = field.type.schema
-        if (nestedSchema.rules.length > 0) return null
-
         const helperId = context.nextHelper++
         helper = `rn_${String(helperId)}`
         context.helperNames.set(field.type, helper)
@@ -1108,11 +1527,17 @@ export class JsonProtocol extends TextProtocol {
         const nestedMaker = Packet.maker<unknown>(field.type)
         const typeParam = `nt_${String(helperId)}`
         const makerParam = `nm_${String(helperId)}`
+        const schemaParam = `ns_${String(helperId)}`
         context.parameters.push(typeParam)
         context.values.push(field.type)
         if (nestedMaker !== null) {
           context.parameters.push(makerParam)
           context.values.push(nestedMaker)
+        }
+
+        if (nestedSchema.rules.length > 0) {
+          context.parameters.push(schemaParam)
+          context.values.push(nestedSchema)
         }
 
         const nestedSteps: string[] = [
@@ -1129,8 +1554,6 @@ export class JsonProtocol extends TextProtocol {
           if (entry === undefined) continue
 
           const subField = entry.field
-          if (subField.rules.length > 0) return null
-
           const fieldVar = `nv_${String(helperId)}_${String(index)}`
           const subTag = `n${String(helperId)}_${String(index)}`
           const rawKeyBytes = JsonProtocol.textEncoder.encode(
@@ -1164,6 +1587,14 @@ export class JsonProtocol extends TextProtocol {
               '}',
               '}',
             )
+            if (subField.rules.length > 0) {
+              const ruleParam = `rf_${subTag}`
+              context.parameters.push(ruleParam)
+              context.values.push(subField)
+              nestedSteps.push(
+                `if (${ruleParam}.breach(${fieldVar}) !== null) return null`,
+              )
+            }
           } else {
             const valueStep = JsonProtocol.emitReadValue(
               subField,
@@ -1190,12 +1621,24 @@ export class JsonProtocol extends TextProtocol {
           nestedMaker === null
             ? `${typeParam}.from({ ${nestedFields.join(', ')} })`
             : `new ${makerParam}(${nestedArgs.join(', ')})`
-        nestedSteps.push(
-          'if (at >= end || bytes[at] !== 0x7d) return null',
-          'at += 1',
-          'depth -= 1',
-          `return ${build}`,
-        )
+        if (nestedSchema.rules.length > 0) {
+          nestedSteps.push(
+            'if (at >= end || bytes[at] !== 0x7d) return null',
+            'at += 1',
+            'depth -= 1',
+            `const nested = ${build}`,
+            `if (${schemaParam}.breach(nested) !== null) return null`,
+            'return nested',
+          )
+        } else {
+          nestedSteps.push(
+            'if (at >= end || bytes[at] !== 0x7d) return null',
+            'at += 1',
+            'depth -= 1',
+            `return ${build}`,
+          )
+        }
+
         context.helpers.push(
           [`function ${helper}() {`, ...nestedSteps, '}'].join('\n'),
         )
@@ -1221,8 +1664,6 @@ export class JsonProtocol extends TextProtocol {
     type: SchemaType<P>,
   ): FastBytes | null {
     const schema = type.schema
-    if (schema.rules.length > 0) return null
-
     const entries = schema.entries
     const context: JsonWriteContext = {
       boundParameters: [],
@@ -1246,6 +1687,15 @@ export class JsonProtocol extends TextProtocol {
     const writeSteps: string[] = []
     let fixed = 0
 
+    if (schema.rules.length > 0) {
+      context.writeParameters.push('schema')
+      context.writeValues.push(schema)
+      writeSteps.push(
+        'const reason = schema.breach(packet)',
+        'if (reason !== null) throw new Failure(reason)',
+      )
+    }
+
     const opening = JsonProtocol.textEncoder.encode(
       `{${JSON.stringify(tag)}:${JSON.stringify(name)}`,
     )
@@ -1257,8 +1707,6 @@ export class JsonProtocol extends TextProtocol {
       if (entry === undefined) continue
 
       const field = entry.field
-      if (field.rules.length > 0) return null
-
       const key = Compiled.key(entry.name)
       const valueName = `v${String(index)}`
       const tagName = String(index)
@@ -1290,6 +1738,15 @@ export class JsonProtocol extends TextProtocol {
           ...inner.write,
           '}',
         )
+        if (field.rules.length > 0) {
+          const ruleParam = `rf_${tagName}`
+          context.writeParameters.push(ruleParam)
+          context.writeValues.push(field)
+          writeSteps.push(
+            `const rr_${tagName} = ${ruleParam}.breach(${valueName})`,
+            `if (rr_${tagName} !== null) throw new Failure(rr_${tagName})`,
+          )
+        }
       } else {
         const step = JsonProtocol.emitWriteValue(
           field,
@@ -1321,18 +1778,16 @@ export class JsonProtocol extends TextProtocol {
     writeSteps.push(...JsonProtocol.emitStaticLiteral(closing, context))
     writeSteps.push('return at - offset')
 
-    const boundPreamble =
-      context.boundHelpers.length > 0
-        ? [
-            `let size = ${String(fixed)}`,
-            'let depth = 0',
-            ...context.boundHelpers,
-          ]
-        : [`let size = ${String(fixed)}`]
-    const writePreamble =
-      context.writeHelpers.length > 0
-        ? ['let at = offset', 'let depth = 0', ...context.writeHelpers]
-        : ['let at = offset']
+    const boundPreamble = [
+      `let size = ${String(fixed)}`,
+      'let depth = 0',
+      ...context.boundHelpers,
+    ]
+    const writePreamble = [
+      'let at = offset',
+      'let depth = 0',
+      ...context.writeHelpers,
+    ]
 
     const bound = Compiled.build<ByteBound>(
       context.boundParameters,
@@ -1380,8 +1835,51 @@ export class JsonProtocol extends TextProtocol {
     readonly bound: string[]
     readonly write: string[]
   } | null {
-    if (field.rules.length > 0) return null
+    const plan = JsonProtocol.emitWriteValueBody(
+      field,
+      value,
+      tag,
+      sizeVar,
+      failReturn,
+      context,
+    )
+    if (plan === null || field.rules.length === 0) return plan
 
+    const ruleParam = `rf_${tag}`
+    context.writeParameters.push(ruleParam)
+    context.writeValues.push(field)
+    return {
+      fixed: plan.fixed,
+      bound: plan.bound,
+      write: [
+        ...plan.write,
+        `const rr_${tag} = ${ruleParam}.breach(${value})`,
+        `if (rr_${tag} !== null) throw new Failure(rr_${tag})`,
+      ],
+    }
+  }
+
+  /**
+   * Unwrapped bound and write statements for one JSON field value, or null
+   * @param field what it holds
+   * @param value local variable holding the value
+   * @param tag suffix for helper variables
+   * @param sizeVar accumulator variable name for bound steps
+   * @param failReturn expression returned on escape fallback
+   * @param context compilation state
+   */
+  private static emitWriteValueBody(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    sizeVar: string,
+    failReturn: string,
+    context: JsonWriteContext,
+  ): {
+    readonly fixed: number
+    readonly bound: string[]
+    readonly write: string[]
+  } | null {
     const fieldName = `f_${tag}`
     const bindWriteField = (): void => {
       context.writeParameters.push(fieldName)
@@ -1458,7 +1956,7 @@ export class JsonProtocol extends TextProtocol {
       }
     }
 
-    if (field instanceof TextField && field.pattern === null) {
+    if (field instanceof TextField) {
       bindWriteField()
       const checks = [`typeof ${value} !== 'string'`]
       if (field.min > 0) checks.push(`${value}.length < ${String(field.min)}`)
@@ -1466,6 +1964,12 @@ export class JsonProtocol extends TextProtocol {
         checks.push(`${value}.length > ${String(field.max)}`)
       }
 
+      const contentCheck = field.hasContentCheck
+        ? [
+            `const cc_${tag} = ${fieldName}.checkContent(${value})`,
+            `if (cc_${tag} !== null) throw new Failure(cc_${tag})`,
+          ]
+        : []
       return {
         fixed: 2,
         bound: [
@@ -1474,6 +1978,7 @@ export class JsonProtocol extends TextProtocol {
         ],
         write: [
           `if (${checks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Text is invalid')`,
+          ...contentCheck,
           'target[at++] = 0x22',
           `const sl_${tag} = ${value}.length`,
           `if (sl_${tag} > 0) {`,
@@ -1495,6 +2000,72 @@ export class JsonProtocol extends TextProtocol {
           `at += utf8Write.call(target, ${value}, at, 3 * sl_${tag})`,
           '}',
           '}',
+          'target[at++] = 0x22',
+        ],
+      }
+    }
+
+    if (field instanceof UuidField) {
+      const uuidParam = `uf_${tag}`
+      context.writeParameters.push(uuidParam)
+      context.writeValues.push(UuidField)
+      return {
+        fixed: 38,
+        bound: [],
+        write: [
+          `if (typeof ${value} !== 'string' || !${uuidParam}.isValid(${value})) throw new Failure('UUID is invalid')`,
+          `const un_${tag} = ${uuidParam}.normalise(${value})`,
+          'target[at++] = 0x22',
+          `for (let ui_${tag} = 0; ui_${tag} < 36; ui_${tag}++) target[at++] = un_${tag}.charCodeAt(ui_${tag})`,
+          'target[at++] = 0x22',
+        ],
+      }
+    }
+
+    if (FlagsField.is(field)) {
+      bindWriteField()
+      let flagsFixed = 2
+      const writeSteps: string[] = [
+        `const fm_${tag} = ${fieldName}.pack(${value})`,
+        `if (fm_${tag} < 0) throw new Failure('Flags are invalid')`,
+        'target[at++] = 0x7b',
+      ]
+      for (let index = 0; index < field.names.length; index++) {
+        const name = field.names[index]
+        if (name === undefined) return null
+
+        const keyBytes = JsonProtocol.textEncoder.encode(
+          `${index === 0 ? '' : ','}${JSON.stringify(name)}:`,
+        )
+        const bit = String((1 << index) >>> 0)
+        flagsFixed += keyBytes.length + 5
+        writeSteps.push(
+          ...JsonProtocol.emitStaticLiteral(keyBytes, context),
+          `if ((fm_${tag} & ${bit}) !== 0) { target[at] = 116; target[at + 1] = 114; target[at + 2] = 117; target[at + 3] = 101; at += 4 }`,
+          'else { target[at] = 102; target[at + 1] = 97; target[at + 2] = 108; target[at + 3] = 115; target[at + 4] = 101; at += 5 }',
+        )
+      }
+
+      writeSteps.push('target[at++] = 0x7d')
+      return {
+        fixed: flagsFixed,
+        bound: [],
+        write: writeSteps,
+      }
+    }
+
+    if (field instanceof DateField) {
+      return {
+        fixed: 29,
+        bound: [],
+        write: [
+          `if (!(${value} instanceof Date)) throw new Failure('Date is invalid')`,
+          `const dm_${tag} = ${value}.getTime()`,
+          `if (!Number.isFinite(dm_${tag})) throw new Failure('Date is invalid')`,
+          `if (dm_${tag} < ${String(field.minMs)} || dm_${tag} > ${String(field.maxMs)}) throw new Failure('Date is out of range')`,
+          `const ds_${tag} = ${value}.toISOString()`,
+          'target[at++] = 0x22',
+          `for (let di_${tag} = 0; di_${tag} < ds_${tag}.length; di_${tag}++) target[at++] = ds_${tag}.charCodeAt(di_${tag})`,
           'target[at++] = 0x22',
         ],
       }
@@ -1596,12 +2167,220 @@ export class JsonProtocol extends TextProtocol {
       }
     }
 
+    if (field instanceof SetField) {
+      const itemVar = `si_${tag}`
+      const inner = JsonProtocol.emitWriteValue(
+        field.item,
+        itemVar,
+        `${tag}_s`,
+        sizeVar,
+        failReturn,
+        context,
+      )
+      if (inner === null) return null
+
+      bindWriteField()
+      const setChecks = [`!(${value} instanceof Set)`]
+      if (field.min > 0) {
+        setChecks.push(`${value}.size < ${String(field.min)}`)
+      }
+
+      if (field.max !== null) {
+        setChecks.push(`${value}.size > ${String(field.max)}`)
+      }
+
+      const boundLoop =
+        inner.bound.length === 0
+          ? [`${sizeVar} += ${value}.size * ${String(inner.fixed + 1)}`]
+          : [
+              `${sizeVar} += ${value}.size * ${String(inner.fixed + 1)}`,
+              `for (const ${itemVar} of ${value}) {`,
+              ...inner.bound,
+              '}',
+            ]
+      return {
+        fixed: 2,
+        bound: [`if (!(${value} instanceof Set)) return -1`, ...boundLoop],
+        write: [
+          `if (${setChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Set is invalid')`,
+          'target[at++] = 0x5b',
+          `let ss_${tag} = false`,
+          `for (const ${itemVar} of ${value}) {`,
+          `if (ss_${tag}) target[at++] = 0x2c; else ss_${tag} = true`,
+          ...inner.write,
+          '}',
+          'target[at++] = 0x5d',
+        ],
+      }
+    }
+
+    if (field instanceof BigIntField) {
+      bindWriteField()
+      const minParam = `bmin_${tag}`
+      const maxParam = `bmax_${tag}`
+      context.writeParameters.push(minParam, maxParam)
+      context.writeValues.push(field.min, field.max)
+      return {
+        fixed: 23,
+        bound: [],
+        write: [
+          `if (typeof ${value} !== 'bigint' || ${value} < ${minParam} || ${value} > ${maxParam}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Bigint is invalid')`,
+          'target[at++] = 0x22',
+          `const bs_${tag} = ${value}.toString()`,
+          `for (let bi_${tag} = 0; bi_${tag} < bs_${tag}.length; bi_${tag}++) target[at++] = bs_${tag}.charCodeAt(bi_${tag})`,
+          'target[at++] = 0x22',
+        ],
+      }
+    }
+
+    if (field instanceof BytesField) {
+      bindWriteField()
+      const checks = [`!(${value} instanceof Uint8Array)`]
+      if (field.min > 0) checks.push(`${value}.length < ${String(field.min)}`)
+      if (field.max !== null) {
+        checks.push(`${value}.length > ${String(field.max)}`)
+      }
+
+      return {
+        fixed: 2,
+        bound: [
+          `if (!(${value} instanceof Uint8Array)) return -1`,
+          `${sizeVar} += 4 * Math.ceil(${value}.length / 3)`,
+        ],
+        write: [
+          `if (${checks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Bytes are invalid')`,
+          'target[at++] = 0x22',
+          `const b64_${tag} = ${value}.toBase64()`,
+          `if (b64_${tag}.length > 0) at += utf8Write.call(target, b64_${tag}, at, b64_${tag}.length)`,
+          'target[at++] = 0x22',
+        ],
+      }
+    }
+
+    if (TupleField.is(field)) {
+      const boundSteps: string[] = [
+        `if (!Array.isArray(${value}) || ${value}.length !== ${String(field.items.length)}) return -1`,
+      ]
+      const writeSteps: string[] = [
+        `if (!Array.isArray(${value}) || ${value}.length !== ${String(field.items.length)}) throw new Failure('Tuple is invalid')`,
+        'target[at++] = 0x5b',
+      ]
+      let tupleFixed = 2 + Math.max(0, field.items.length - 1)
+      for (let index = 0; index < field.items.length; index++) {
+        const itemField = field.items[index]
+        if (itemField === undefined) return null
+
+        const itemVar = `ti_${tag}_${String(index)}`
+        const inner = JsonProtocol.emitWriteValue(
+          itemField,
+          itemVar,
+          `${tag}_t${String(index)}`,
+          sizeVar,
+          failReturn,
+          context,
+        )
+        if (inner === null) return null
+
+        tupleFixed += inner.fixed
+        if (inner.bound.length > 0) {
+          boundSteps.push(
+            `const ${itemVar} = ${value}[${String(index)}]`,
+            ...inner.bound,
+          )
+        }
+
+        if (index > 0) writeSteps.push('target[at++] = 0x2c')
+        writeSteps.push(
+          `const ${itemVar} = ${value}[${String(index)}]`,
+          ...inner.write,
+        )
+      }
+
+      writeSteps.push('target[at++] = 0x5d')
+      return {
+        fixed: tupleFixed,
+        bound: boundSteps,
+        write: writeSteps,
+      }
+    }
+
+    if (field instanceof MapField) {
+      const keyField: FieldType<unknown> = field.key
+      const keyVar = `mk_${tag}`
+      const valVar = `mv_${tag}`
+      const numericKey = field.key instanceof NumberField && field.key.whole
+      if (
+        !(field.key instanceof TextField) &&
+        !(field.key instanceof UuidField) &&
+        !ChoiceField.is(field.key) &&
+        !numericKey
+      ) {
+        return null
+      }
+
+      const keyPlan = JsonProtocol.emitWriteValue(
+        keyField,
+        keyVar,
+        `${tag}_mk`,
+        sizeVar,
+        failReturn,
+        context,
+      )
+      const valPlan = JsonProtocol.emitWriteValue(
+        field.value,
+        valVar,
+        `${tag}_mv`,
+        sizeVar,
+        failReturn,
+        context,
+      )
+      if (keyPlan === null || valPlan === null) return null
+
+      bindWriteField()
+      const mapChecks = [`!(${value} instanceof Map)`]
+      if (field.min > 0) mapChecks.push(`${value}.size < ${String(field.min)}`)
+      if (field.max !== null) {
+        mapChecks.push(`${value}.size > ${String(field.max)}`)
+      }
+
+      const keyQuoteOverhead = numericKey ? 2 : 0
+      const entryFixed = 2 + keyQuoteOverhead + keyPlan.fixed + valPlan.fixed
+      const entryBound =
+        keyPlan.bound.length === 0 && valPlan.bound.length === 0
+          ? [`${sizeVar} += ${value}.size * ${String(entryFixed)}`]
+          : [
+              `${sizeVar} += ${value}.size * ${String(entryFixed)}`,
+              `for (const [${keyVar}, ${valVar}] of ${value}) {`,
+              ...keyPlan.bound,
+              ...valPlan.bound,
+              '}',
+            ]
+      const keyWrite = numericKey
+        ? ['target[at++] = 0x22', ...keyPlan.write, 'target[at++] = 0x22']
+        : keyPlan.write
+      return {
+        fixed: 2,
+        bound: [`if (!(${value} instanceof Map)) return -1`, ...entryBound],
+        write: [
+          `if (${mapChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Map is invalid')`,
+          'target[at++] = 0x7b',
+          `let ms_${tag} = false`,
+          `for (const [${keyVar}, ${valVar}] of ${value}) {`,
+          `if (ms_${tag}) target[at++] = 0x2c; else ms_${tag} = true`,
+          `if (${keyVar} === '__proto__') throw new Failure('Key is invalid')`,
+          ...keyWrite,
+          'target[at++] = 0x3a',
+          ...valPlan.write,
+          '}',
+          'target[at++] = 0x7d',
+        ],
+      }
+    }
+
     if (field instanceof NestedField) {
       let helper = context.helperNames.get(field.type)
       if (helper === undefined) {
         const nestedSchema = field.type.schema
-        if (nestedSchema.rules.length > 0) return null
-
         const helperId = context.nextHelper++
         const boundName = `bn_${String(helperId)}`
         const writeName = `wn_${String(helperId)}`
@@ -1617,9 +2396,21 @@ export class JsonProtocol extends TextProtocol {
           "if (typeof packet !== 'object' || packet === null) throw new Failure('Packet is invalid')",
           `if (depth >= ${String(JsonProtocol.deepest)}) throw new Failure('Value is too deep')`,
           'depth += 1',
+        ]
+        if (nestedSchema.rules.length > 0) {
+          const schemaParam = `ns_${String(helperId)}`
+          context.writeParameters.push(schemaParam)
+          context.writeValues.push(nestedSchema)
+          nestedWriteSteps.push(
+            `const nr = ${schemaParam}.breach(packet)`,
+            'if (nr !== null) throw new Failure(nr)',
+          )
+        }
+
+        nestedWriteSteps.push(
           'target[at++] = 0x7b',
           `let sep_${String(helperId)} = false`,
-        ]
+        )
         let nestedFixed = 2
 
         for (let index = 0; index < nestedSchema.entries.length; index++) {
@@ -1627,8 +2418,6 @@ export class JsonProtocol extends TextProtocol {
           if (entry === undefined) continue
 
           const subField = entry.field
-          if (subField.rules.length > 0) return null
-
           const subKey = Compiled.key(entry.name)
           const subVar = `nv_${String(helperId)}_${String(index)}`
           const subTag = `n${String(helperId)}_${String(index)}`
@@ -1661,6 +2450,15 @@ export class JsonProtocol extends TextProtocol {
               ...inner.write,
               '}',
             )
+            if (subField.rules.length > 0) {
+              const ruleParam = `rf_${subTag}`
+              context.writeParameters.push(ruleParam)
+              context.writeValues.push(subField)
+              nestedWriteSteps.push(
+                `const rr_${subTag} = ${ruleParam}.breach(${subVar})`,
+                `if (rr_${subTag} !== null) throw new Failure(rr_${subTag})`,
+              )
+            }
           } else {
             const step = JsonProtocol.emitWriteValue(
               subField,
@@ -2008,7 +2806,26 @@ export class JsonProtocol extends TextProtocol {
     value: string,
     owner: string,
   ): FieldSnippet | null {
-    if (field.rules.length > 0) return null
+    const snippet = JsonProtocol.inlineFieldBody(field, value, owner)
+    if (snippet === null || field.rules.length === 0) return snippet
+
+    return {
+      check: `${snippet.check}\nconst rr_${value} = ${owner}.breach(${value})\nif (rr_${value} !== null) throw new Failure(rr_${value})`,
+      emit: snippet.emit,
+    }
+  }
+
+  /**
+   * Unwrapped inline check and JSON snippet for one primitive field, or null
+   * @param field what it holds
+   * @param value local variable holding the value
+   * @param owner bound variable holding the field
+   */
+  private static inlineFieldBody(
+    field: FieldType<unknown>,
+    value: string,
+    owner: string,
+  ): FieldSnippet | null {
     if (field instanceof NumberField) {
       const min = String(field.min)
       const max = String(field.max)
@@ -2052,15 +2869,19 @@ export class JsonProtocol extends TextProtocol {
       }
     }
 
-    if (field instanceof TextField && field.pattern === null) {
+    if (field instanceof TextField) {
       const checks = [`typeof ${value} !== 'string'`]
       if (field.min > 0) checks.push(`${value}.length < ${String(field.min)}`)
       if (field.max !== null) {
         checks.push(`${value}.length > ${String(field.max)}`)
       }
 
+      const lengthCheck = `if (${checks.join(' || ')}) throw new Failure(${owner}.refusal(${value}) ?? 'Text is invalid')`
+      const contentCheck = field.hasContentCheck
+        ? `\nconst cc_${value} = ${owner}.checkContent(${value})\nif (cc_${value} !== null) throw new Failure(cc_${value})`
+        : ''
       return {
-        check: `if (${checks.join(' || ')}) throw new Failure(${owner}.refusal(${value}) ?? 'Text is invalid')`,
+        check: `${lengthCheck}${contentCheck}`,
         emit: `(plainText.test(${value}) ? '"' + ${value} + '"' : JSON.stringify(${value}))`,
       }
     }

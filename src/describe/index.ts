@@ -4,7 +4,13 @@ import { BooleanField } from '../field/boolean/index.ts'
 import { BytesField } from '../field/bytes/index.ts'
 import { ChoiceField } from '../field/choice/index.ts'
 import { CustomField } from '../field/custom/index.ts'
+import { DateField } from '../field/date/index.ts'
+import {
+  DiscriminatedField,
+  type DiscriminatedEntry,
+} from '../field/discriminated/index.ts'
 import { FallbackField } from '../field/fallback/index.ts'
+import { FlagsField } from '../field/flags/index.ts'
 import { JsonField } from '../field/json/index.ts'
 import { ListField } from '../field/list/index.ts'
 import { LiteralField, type LiteralValue } from '../field/literal/index.ts'
@@ -13,10 +19,12 @@ import { NestedField } from '../field/nested/index.ts'
 import { NumberField } from '../field/number/index.ts'
 import { OptionalField } from '../field/optional/index.ts'
 import { QuantizedField } from '../field/quantized/index.ts'
-import { TextField } from '../field/text/index.ts'
+import { SetField } from '../field/set/index.ts'
+import { TextField, type TextFormat } from '../field/text/index.ts'
 import { TransformField } from '../field/transform/index.ts'
 import { TupleField } from '../field/tuple/index.ts'
 import { UnionField } from '../field/union/index.ts'
+import { UuidField } from '../field/uuid/index.ts'
 import type { Role } from '../protocol/index.ts'
 import type { Schema, SchemaType } from '../schema/index.ts'
 
@@ -70,9 +78,39 @@ export type FieldDescription = {
   readonly pattern?: string
 
   /**
+   * Built-in linear format check for strings
+   */
+  readonly format?: string
+
+  /**
+   * Restricts strings to ASCII code points
+   */
+  readonly ascii?: boolean
+
+  /**
+   * Rejects control characters in strings
+   */
+  readonly noControl?: boolean
+
+  /**
    * Allowed values for choices
    */
   readonly choices?: readonly string[]
+
+  /**
+   * Declared flag names for a flags field
+   */
+  readonly flags?: readonly string[]
+
+  /**
+   * Discriminator property name for a discriminated union
+   */
+  readonly tag?: string
+
+  /**
+   * Variant schemas keyed by tag name for a discriminated union
+   */
+  readonly variants?: Readonly<Record<string, SchemaDescription | string>>
 
   /**
    * Whether the field may be null or omitted
@@ -251,6 +289,11 @@ export type JsonSchema = {
   readonly pattern?: string
 
   /**
+   * String format hint such as uuid or date-time
+   */
+  readonly format?: string
+
+  /**
    * Content encoding hint such as base64
    */
   readonly contentEncoding?: string
@@ -286,6 +329,11 @@ export type JsonSchema = {
   readonly maxItems?: number
 
   /**
+   * Requires every array item to be distinct
+   */
+  readonly uniqueItems?: boolean
+
+  /**
    * Fewest object entries allowed
    */
   readonly minProperties?: number
@@ -299,6 +347,11 @@ export type JsonSchema = {
    * Alternative schemas for unions and optionals
    */
   readonly anyOf?: readonly JsonSchema[]
+
+  /**
+   * Exclusive alternative schemas for discriminated unions
+   */
+  readonly oneOf?: readonly JsonSchema[]
 
   /**
    * Default value for defaulted fields
@@ -482,7 +535,11 @@ export class SchemaDescriber {
       }
     }
 
-    if (field instanceof BooleanField || field instanceof CustomField) {
+    if (
+      field instanceof BooleanField ||
+      field instanceof CustomField ||
+      field instanceof UuidField
+    ) {
       return {
         /**
          * Field kind
@@ -500,6 +557,9 @@ export class SchemaDescriber {
         ...(field.min > 0 ? { min: field.min } : {}),
         ...(field.max !== null ? { max: field.max } : {}),
         ...(field.pattern !== null ? { pattern: field.pattern.source } : {}),
+        ...(field.format !== null ? { format: field.format } : {}),
+        ...(field.ascii ? { ascii: true } : {}),
+        ...(field.noControl ? { noControl: true } : {}),
       }
     }
 
@@ -511,6 +571,30 @@ export class SchemaDescriber {
         kind: field.kind,
         ...(field.min > 0 ? { min: field.min } : {}),
         ...(field.max !== null ? { max: field.max } : {}),
+      }
+    }
+
+    if (FlagsField.is(field)) {
+      return {
+        /**
+         * Flags kind
+         */
+        kind: field.kind,
+        /**
+         * Declared flag names
+         */
+        flags: [...field.names],
+      }
+    }
+
+    if (field instanceof DateField) {
+      return {
+        /**
+         * Date kind
+         */
+        kind: field.kind,
+        ...(field.min !== null ? { min: field.min.toISOString() } : {}),
+        ...(field.max !== null ? { max: field.max.toISOString() } : {}),
       }
     }
 
@@ -602,6 +686,21 @@ export class SchemaDescriber {
       }
     }
 
+    if (field instanceof SetField) {
+      return {
+        /**
+         * Set kind
+         */
+        kind: field.kind,
+        /**
+         * Item field shape
+         */
+        items: SchemaDescriber.describeField(field.item, seen),
+        ...(field.min > 0 ? { min: field.min } : {}),
+        ...(field.max !== null ? { max: field.max } : {}),
+      }
+    }
+
     if (TupleField.is(field)) {
       return {
         /**
@@ -654,6 +753,31 @@ export class SchemaDescriber {
           (member: FieldType<unknown>): FieldDescription =>
             SchemaDescriber.describeField(member, seen),
         ),
+      }
+    }
+
+    if (DiscriminatedField.is(field)) {
+      const variants: Record<string, SchemaDescription | string> = {}
+      for (const entry of field.entries) {
+        const variantSchema = entry.type.schema
+        variants[entry.name] = seen.has(variantSchema)
+          ? SchemaDescriber.typeName(entry.type)
+          : SchemaDescriber.describeSchema(variantSchema, seen)
+      }
+
+      return {
+        /**
+         * Discriminated union kind
+         */
+        kind: field.kind,
+        /**
+         * Discriminator property name
+         */
+        tag: field.tag,
+        /**
+         * Variant schemas keyed by wire tag name
+         */
+        variants,
       }
     }
 
@@ -944,7 +1068,67 @@ export class SchemaDescriber {
         type: 'string',
         ...(field.min > 0 ? { minLength: field.min } : {}),
         ...(field.max !== null ? { maxLength: field.max } : {}),
+        ...(field.format !== null
+          ? SchemaDescriber.textFormatSchema(field.format)
+          : {}),
         ...(field.pattern !== null ? { pattern: field.pattern.source } : {}),
+      }
+    }
+
+    if (field instanceof UuidField) {
+      return {
+        /**
+         * String type
+         */
+        type: 'string',
+        /**
+         * UUID format
+         */
+        format: 'uuid',
+      }
+    }
+
+    if (FlagsField.is(field)) {
+      const properties: Record<string, JsonSchema> = {}
+      for (const name of field.names) {
+        properties[name] = {
+          /**
+           * Boolean flag value
+           */
+          type: 'boolean',
+        }
+      }
+
+      return {
+        /**
+         * Object type
+         */
+        type: 'object',
+        /**
+         * Flag properties
+         */
+        properties,
+        /**
+         * Required flag names
+         */
+        required: [...field.names],
+        /**
+         * Forbids undeclared flags
+         */
+        additionalProperties: false,
+      }
+    }
+
+    if (field instanceof DateField) {
+      return {
+        /**
+         * String type
+         */
+        type: 'string',
+        /**
+         * ISO 8601 timestamp format
+         */
+        format: 'date-time',
       }
     }
 
@@ -1025,6 +1209,25 @@ export class SchemaDescriber {
       }
     }
 
+    if (field instanceof SetField) {
+      return {
+        /**
+         * Array type
+         */
+        type: 'array',
+        /**
+         * Item schema
+         */
+        items: SchemaDescriber.fieldJsonSchema(field.item, state),
+        /**
+         * Every item must be unique
+         */
+        uniqueItems: true,
+        ...(field.min > 0 ? { minItems: field.min } : {}),
+        ...(field.max !== null ? { maxItems: field.max } : {}),
+      }
+    }
+
     if (TupleField.is(field)) {
       return {
         /**
@@ -1078,6 +1281,75 @@ export class SchemaDescriber {
         anyOf: field.members.map((member: FieldType<unknown>): JsonSchema =>
           SchemaDescriber.fieldJsonSchema(member, state),
         ),
+      }
+    }
+
+    if (DiscriminatedField.is(field)) {
+      return {
+        /**
+         * Tagged variant schemas
+         */
+        oneOf: field.entries.map((entry: DiscriminatedEntry): JsonSchema => {
+          const variantSchema = entry.type.schema
+          const activeName = state.visiting.get(variantSchema)
+          if (activeName !== undefined) {
+            state.referenced.add(variantSchema)
+            return {
+              /**
+               * Reference to recursive definition
+               */
+              $ref: `#/$defs/${activeName}`,
+            }
+          }
+
+          const rawName = SchemaDescriber.typeName(entry.type)
+          const defName =
+            rawName in state.defs || rawName === 'Root'
+              ? `${rawName}_${String(++state.nextId)}`
+              : rawName
+          state.visiting.set(variantSchema, defName)
+          const built = SchemaDescriber.objectSchema(variantSchema, state)
+          state.visiting.delete(variantSchema)
+
+          const tagged: JsonSchema = {
+            /**
+             * Variant object type
+             */
+            type: 'object',
+            /**
+             * Variant properties including tag
+             */
+            properties: {
+              [field.tag]: {
+                /**
+                 * Exact variant tag
+                 */
+                const: entry.name,
+              },
+              ...built.properties,
+            },
+            /**
+             * Required properties including tag
+             */
+            required: [field.tag, ...built.required],
+            /**
+             * Forbids undeclared properties
+             */
+            additionalProperties: false,
+          }
+
+          if (state.referenced.has(variantSchema)) {
+            state.defs[defName] = tagged
+            return {
+              /**
+               * Reference to hoisted recursive definition
+               */
+              $ref: `#/$defs/${defName}`,
+            }
+          }
+
+          return tagged
+        }),
       }
     }
 
@@ -1135,6 +1407,14 @@ export class SchemaDescriber {
 
     if (typeof value === 'bigint') return value.toString()
     if (value instanceof Uint8Array) return value.toBase64()
+    if (value instanceof Date) return value.toISOString()
+    if (value instanceof Set) {
+      return Array.from(
+        value as ReadonlySet<unknown>,
+        (item: unknown): unknown => SchemaDescriber.jsonDefault(item),
+      )
+    }
+
     if (Array.isArray(value)) {
       return (value as readonly unknown[]).map((item: unknown): unknown =>
         SchemaDescriber.jsonDefault(item),
@@ -1142,6 +1422,57 @@ export class SchemaDescriber {
     }
 
     return undefined
+  }
+
+  /**
+   * Standard JSON Schema format or pattern for a built-in string format
+   * @param format built-in text format name
+   */
+  private static textFormatSchema(format: TextFormat): Partial<JsonSchema> {
+    switch (format) {
+      case 'uuid':
+        return {
+          /**
+           * UUID format
+           */
+          format: 'uuid',
+        }
+      case 'email':
+        return {
+          /**
+           * Email format
+           */
+          format: 'email',
+        }
+      case 'url':
+        return {
+          /**
+           * URI format
+           */
+          format: 'uri',
+        }
+      case 'ip':
+        return {
+          /**
+           * IP address format
+           */
+          format: 'ip',
+        }
+      case 'hex':
+        return {
+          /**
+           * Hexadecimal characters pattern
+           */
+          pattern: '^[0-9a-fA-F]+$',
+        }
+      case 'alphanumeric':
+        return {
+          /**
+           * ASCII letters and digits pattern
+           */
+          pattern: '^[0-9a-zA-Z]+$',
+        }
+    }
   }
 
   /**
