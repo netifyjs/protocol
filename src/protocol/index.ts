@@ -2,7 +2,7 @@ import type { ByteBuf, ChannelHandler } from '@netifyjs/netify'
 
 import { DatagramCodec } from '../datagram/index.ts'
 import type { ProtocolDescription } from '../describe/index.ts'
-import { PacketGroup } from '../group/index.ts'
+import { PacketGroup, type PacketGroupOptions } from '../group/index.ts'
 import { Handoff, type HandoffOptions } from '../handoff/terms/index.ts'
 import { Handshake, type HandshakeOptions } from '../handshake/terms/index.ts'
 import { InvalidPolicy, type InvalidOptions } from '../invalid/index.ts'
@@ -286,9 +286,10 @@ export abstract class Protocol {
 
   /**
    * An empty group whose broadcasts this protocol encodes
+   * @param options group settings
    */
-  public group<U>(): PacketGroup<U> {
-    return PacketGroup.of<U>(this)
+  public group<U>(options?: PacketGroupOptions): PacketGroup<U> {
+    return PacketGroup.of<U>(this, options)
   }
 
   /**

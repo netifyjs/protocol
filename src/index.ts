@@ -108,6 +108,7 @@ export type {
   Wired,
 } from './field/index.ts'
 export { PacketGroup } from './group/index.ts'
+export type { PacketGroupOptions } from './group/index.ts'
 export {
   GuardChain,
   GuardScope,

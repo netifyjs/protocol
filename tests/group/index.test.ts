@@ -5,7 +5,9 @@ import {
   EmbeddedChannel,
   OutboundHandlerAdapter,
   TextWebSocketFrame,
+  WebSocketFrameEncoder,
   type HandlerContext,
+  type Transport,
 } from '@netifyjs/netify'
 
 import {
@@ -18,6 +20,93 @@ import {
 } from '../../src/index.ts'
 import { Notes } from '../fixtures/tally/index.ts'
 import { Wire } from '../fixtures/wire/index.ts'
+
+/**
+ * Fake socket that can stall writes to trigger channel backpressure
+ * @class
+ */
+class StalledWire implements Transport {
+  /**
+   * Made up peer address
+   */
+  public readonly remoteAddress: string
+
+  /**
+   * Made up peer port
+   */
+  public readonly remotePort: number
+
+  /**
+   * Accepted writes in order
+   */
+  public readonly writes: Uint8Array[]
+
+  /**
+   * Whether the socket currently refuses writes
+   */
+  public stalled: boolean
+
+  /**
+   * Whether the channel closed the socket
+   */
+  public ended: boolean
+
+  /**
+   * Starts open and writable
+   */
+  public constructor() {
+    this.remoteAddress = '127.0.0.1'
+    this.remotePort = 1
+    this.writes = []
+    this.stalled = false
+    this.ended = false
+  }
+
+  /**
+   * Accepts bytes or refuses them while stalled
+   * @param bytes outbound data
+   */
+  public write(bytes: Uint8Array): number {
+    if (this.stalled) return 0
+
+    this.writes.push(bytes.slice())
+    return bytes.length
+  }
+
+  /**
+   * Accepts a byte range or refuses it while stalled
+   * @param bytes source buffer
+   * @param offset first byte
+   * @param length byte count
+   */
+  public writeRange(bytes: Uint8Array, offset: number, length: number): number {
+    if (this.stalled) return 0
+
+    this.writes.push(bytes.slice(offset, offset + length))
+    return length
+  }
+
+  /**
+   * Marks the socket ended
+   */
+  public end(): void {
+    this.ended = true
+  }
+
+  /**
+   * Always pauses
+   */
+  public pause(): boolean {
+    return true
+  }
+
+  /**
+   * Nothing to resume
+   */
+  public resume(): void {
+    return undefined
+  }
+}
 
 /**
  * Someone's score going up
@@ -254,4 +343,230 @@ test('ignores closed sessions and detaches retired groups on leave', async (): P
   fresh.add(session)
   expect<number>(fresh.size).toBe(0)
   expect<boolean>(fresh.has(session)).toBe(false)
+})
+
+test('enforces slow-consumer drop, maxDrops and close policies across stream and WebSocket groups', async (): Promise<void> => {
+  const protocol = BinaryProtocol.of({
+    /**
+     * Two-byte frame length
+     */
+    length: 2,
+    /**
+     * One-byte opcode
+     */
+    opcode: 1,
+  }).add<Score>(1, Score)
+  const fastWire = new StalledWire()
+  const slowWire = new StalledWire()
+  const makeChannel = (wire: StalledWire, lowMark: boolean): Channel => {
+    const channel = new Channel(wire, {
+      /**
+       * Keeps logs out of test output
+       */
+      logger: new Notes(),
+      ...(lowMark
+        ? {
+            /**
+             * Low mark so a single stalled write flips writability off
+             */
+            highWaterMark: 1,
+            /**
+             * Low mark matching the ceiling
+             */
+            lowWaterMark: 1,
+            /**
+             * Short close timeout for stalled sockets
+             */
+            closeTimeout: 10,
+          }
+        : {}),
+    })
+    channel.activate()
+    return channel
+  }
+
+  const fastChannel = makeChannel(fastWire, false)
+  const slowChannel = makeChannel(slowWire, true)
+  const fast = Session.of<string>(fastChannel)
+  const slow = Session.of<string>(slowChannel)
+  const events: string[] = []
+  const group = protocol.group<string>({
+    /**
+     * Drop twice then close the stalled session
+     */
+    slowConsumer: {
+      /**
+       * Drop frames for unwritable channels
+       */
+      policy: 'drop',
+      /**
+       * Close on the second consecutive drop
+       */
+      maxDrops: 2,
+      /**
+       * Records policy actions
+       */
+      onSlow: (
+        _channel: Channel,
+        action: 'drop' | 'close',
+        drops: number,
+      ): void => {
+        events.push(`${action}:${String(drops)}`)
+      },
+    },
+  })
+  group.add(fast).add(slow)
+
+  slowWire.stalled = true
+  slowChannel.send(new Uint8Array([1, 2]))
+  expect<boolean>(slowChannel.isWritable).toBe(false)
+
+  expect<number>(group.send(Score.of({ points: 10 }))).toBe(1)
+  expect<number>(group.dropped).toBe(1)
+  expect<number>(group.closedSlow).toBe(0)
+  expect<boolean>(group.has(slow)).toBe(true)
+
+  expect<number>(group.send(Score.of({ points: 20 }))).toBe(1)
+  expect<number>(group.dropped).toBe(2)
+  expect<number>(group.closedSlow).toBe(1)
+  expect<boolean>(group.has(slow)).toBe(false)
+  expect<string[]>(events).toEqual(['drop:1', 'close:2'])
+  await slow.closed
+  expect<boolean>(slow.active).toBe(false)
+
+  const json = JsonProtocol.of().add<Score>('score', Score)
+  const wsFastWire = new StalledWire()
+  const wsSlowWire = new StalledWire()
+  const wsFastChannel = makeChannel(wsFastWire, false)
+  const wsSlowChannel = makeChannel(wsSlowWire, true)
+  wsFastChannel.pipeline
+    .addLast<WebSocketFrameEncoder>(
+      'ws-enc',
+      new WebSocketFrameEncoder({
+        /**
+         * Server frames are unmasked
+         */
+        maskPayload: false,
+      }),
+    )
+    .addLast('codec', json.websocket())
+  wsSlowChannel.pipeline
+    .addLast<WebSocketFrameEncoder>(
+      'ws-enc',
+      new WebSocketFrameEncoder({
+        /**
+         * Server frames are unmasked
+         */
+        maskPayload: false,
+      }),
+    )
+    .addLast('codec', json.websocket())
+
+  const wsFast = Session.of<string>(wsFastChannel)
+  const wsSlow = Session.of<string>(wsSlowChannel)
+  const wsGroup = json.group<string>({
+    /**
+     * Immediately close unwritable WebSocket members
+     */
+    slowConsumer: {
+      /**
+       * Close policy
+       */
+      policy: 'close',
+    },
+  })
+  wsGroup.add(wsFast).add(wsSlow)
+
+  wsSlowWire.stalled = true
+  wsSlowChannel.send(new Uint8Array([1, 2]))
+  expect<boolean>(wsSlowChannel.isWritable).toBe(false)
+
+  expect<number>(wsGroup.send(Score.of({ points: 33 }))).toBe(1)
+  expect<number>(wsGroup.closedSlow).toBe(1)
+  expect<boolean>(wsGroup.has(wsSlow)).toBe(false)
+  await wsSlow.closed
+  expect<boolean>(wsSlow.active).toBe(false)
+
+  await fast.close()
+  await wsFast.close()
+})
+
+test('delivers pre-encoded wire bytes across stream and WebSocket sessions via sendEncoded', async (): Promise<void> => {
+  const json = JsonProtocol.of().add<Score>('score', Score)
+  const streamWire = new Wire()
+  const streamChannel = new Channel(streamWire, {
+    /**
+     * Keeps test output quiet
+     */
+    logger: new Notes(),
+  })
+  streamChannel.activate()
+  const skippedWire = new Wire()
+  const skippedChannel = new Channel(skippedWire, {
+    /**
+     * Keeps test output quiet
+     */
+    logger: new Notes(),
+  })
+  skippedChannel.activate()
+
+  /**
+   * Captures outbound WebSocket frames
+   * @class
+   */
+  class FrameCollector extends OutboundHandlerAdapter {
+    /**
+     * Captured outbound frames
+     */
+    public readonly frames: unknown[]
+
+    /**
+     * Starts empty
+     */
+    public constructor() {
+      super()
+
+      this.frames = []
+    }
+
+    /**
+     * Records one outbound frame
+     * @param context the connection
+     * @param message frame written out
+     */
+    public override write(context: HandlerContext, message: unknown): void {
+      this.frames.push(message)
+      context.write(message)
+    }
+  }
+
+  const collector = new FrameCollector()
+  const wsChannel = EmbeddedChannel.of(collector, json.websocket())
+  const streamSession = Session.of<string>(streamChannel)
+  const skippedSession = Session.of<string>(skippedChannel)
+  const wsSession = Session.of<string>(wsChannel)
+
+  const group = json.group<string>()
+  group.add(streamSession).add(skippedSession).add(wsSession)
+
+  const bytes = json.encode(Score.of({ points: 99 }))
+  if (bytes === null) throw new Error('Encoding failed')
+
+  expect<number>(group.sendEncoded(bytes, skippedSession)).toBe(2)
+  await streamChannel.flushed()
+
+  expect<string>(new TextDecoder().decode(streamWire.bytes)).toBe(
+    '{"type":"score","points":99}\n',
+  )
+  expect<number>(skippedWire.bytes.length).toBe(0)
+
+  const frame = collector.frames[0]
+  expect<boolean>(frame instanceof TextWebSocketFrame).toBe(true)
+  if (frame instanceof TextWebSocketFrame) {
+    expect<string | null>(frame.rawText).toBe('{"type":"score","points":99}')
+  }
+
+  await streamSession.close()
+  await skippedSession.close()
+  await wsSession.close()
 })

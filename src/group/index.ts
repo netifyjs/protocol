@@ -1,9 +1,25 @@
-import { EncoderError, type Channel } from '@netifyjs/netify'
+import {
+  ByteBuf,
+  EncoderError,
+  SlowConsumerGuard,
+  type Channel,
+  type SlowConsumerOptions,
+} from '@netifyjs/netify'
 
 import { PacketCodec } from '../codec/index.ts'
 import type { Session } from '../dispatch/session/index.ts'
 import type { Protocol } from '../protocol/index.ts'
 import { ReliableCodec } from '../reliable/index.ts'
+
+/**
+ * Settings for a packet group
+ */
+export type PacketGroupOptions = {
+  /**
+   * Backpressure policy for unwritable members
+   */
+  readonly slowConsumer?: SlowConsumerOptions
+}
 
 /**
  * Sessions that hear the same packets, each encoded once for everyone
@@ -56,9 +72,25 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
   private peerList: Session<U>[] | null
 
   /**
-   * @param protocol turns packets into bytes
+   * Policy guard for unwritable members, or null
    */
-  private constructor(protocol: Protocol) {
+  private readonly slow: SlowConsumerGuard | null
+
+  /**
+   * Stream and framed sessions keyed by channel, or null
+   */
+  private readonly byChannel: Map<Channel, Session<U>> | null
+
+  /**
+   * Bound eviction callback for slow closes
+   */
+  private readonly detachChannel: (channel: Channel) => void
+
+  /**
+   * @param protocol turns packets into bytes
+   * @param slow policy guard for unwritable members, or null
+   */
+  private constructor(protocol: Protocol, slow: SlowConsumerGuard | null) {
     this.protocol = protocol
     this.streams = new Set<Session<U>>()
     this.messages = new Set<Session<U>>()
@@ -68,14 +100,25 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
     this.messageList = null
     this.messageCodecs = null
     this.peerList = null
+    this.slow = slow
+    this.byChannel = slow === null ? null : new Map<Channel, Session<U>>()
+    this.detachChannel = (channel: Channel): void => {
+      const session = this.byChannel?.get(channel)
+      if (session !== undefined) this.remove(session)
+    }
   }
 
   /**
    * An empty group
    * @param protocol turns packets into bytes
+   * @param options group settings
    */
-  public static of<U>(protocol: Protocol): PacketGroup<U> {
-    return new PacketGroup<U>(protocol)
+  public static of<U>(
+    protocol: Protocol,
+    options?: PacketGroupOptions,
+  ): PacketGroup<U> {
+    const slow = SlowConsumerGuard.from(options?.slowConsumer)
+    return new PacketGroup<U>(protocol, slow)
   }
 
   /**
@@ -83,6 +126,20 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
    */
   public get size(): number {
     return this.streams.size + this.messages.size + this.peers.size
+  }
+
+  /**
+   * Packets dropped for unwritable members
+   */
+  public get dropped(): number {
+    return this.slow?.dropped ?? 0
+  }
+
+  /**
+   * Members closed for being unwritable
+   */
+  public get closedSlow(): number {
+    return this.slow?.closed ?? 0
   }
 
   /**
@@ -121,6 +178,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
       this.streamChannelList = null
     }
 
+    this.byChannel?.set(session.channel, session)
     session.trackGroup(this)
     return this
   }
@@ -141,6 +199,8 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
     if (this.streams.delete(session)) {
       this.streamList = null
       this.streamChannelList = null
+      this.byChannel?.delete(session.channel)
+      this.slow?.forget(session.channel)
       session.untrackGroup(this)
       return true
     }
@@ -148,6 +208,8 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
     if (this.messages.delete(session)) {
       this.messageList = null
       this.messageCodecs = null
+      this.byChannel?.delete(session.channel)
+      this.slow?.forget(session.channel)
       session.untrackGroup(this)
       return true
     }
@@ -179,25 +241,77 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
       return this.sendFramedOnly(packet, except)
     }
 
-    const bytes = this.protocol.encode(packet)
-    if (bytes === null) throw new EncoderError('Packet is unknown')
+    const slow = this.slow
+    if (slow === null) {
+      const bytes = this.encodePacket(packet)
+      let count = 0
 
+      if (this.streams.size > 0) {
+        count += this.sendStreamBytes(bytes, except)
+      }
+
+      if (this.messages.size > 0) {
+        count += this.sendMessagesFromBytes(bytes, except)
+      }
+
+      if (this.peers.size > 0) {
+        count += this.sendPeers(packet, bytes, except)
+      }
+
+      return count
+    }
+
+    let bytes: Uint8Array | null = null
     let count = 0
 
     if (this.streams.size > 0) {
       const channels = this.streamChannels()
-      if (except === null) {
-        for (const channel of channels) channel.sendShared(bytes)
-        count += channels.length
-      } else {
-        const skipped = except.channel
-        for (const channel of channels) {
-          if (channel === skipped) continue
-
-          channel.sendShared(bytes)
-          count += 1
+      const skipped = except?.channel ?? null
+      for (const channel of channels) {
+        if (channel === skipped) continue
+        if (
+          (!channel.isWritable || slow.hasTracked) &&
+          !slow.check(channel, this.detachChannel)
+        ) {
+          continue
         }
+
+        bytes ??= this.encodePacket(packet)
+        channel.sendShared(bytes)
+        count += 1
       }
+    }
+
+    if (this.messages.size > 0) {
+      bytes ??= this.encodePacket(packet)
+      count += this.sendMessagesFromBytes(bytes, except)
+    }
+
+    if (this.peers.size > 0) {
+      bytes ??= this.encodePacket(packet)
+      count += this.sendPeers(packet, bytes, except)
+    }
+
+    return count
+  }
+
+  /**
+   * Sends pre-encoded wire bytes to every member, saying how many got them
+   * @param bytes wire bytes encoded by this group's protocol
+   * @param except a member to leave out, or null
+   */
+  public sendEncoded(
+    bytes: Uint8Array,
+    except: Session<U> | null = null,
+  ): number {
+    const total = this.streams.size + this.messages.size + this.peers.size
+    if (total === 0) return 0
+    if (total === 1 && except !== null && this.has(except)) return 0
+
+    let count = 0
+
+    if (this.streams.size > 0) {
+      count += this.sendStreamBytes(bytes, except)
     }
 
     if (this.messages.size > 0) {
@@ -205,24 +319,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
     }
 
     if (this.peers.size > 0) {
-      let lastChannel: unknown = null
-      let lastCodec: ReliableCodec | null = null
-      let lastLane = 0
-
-      for (const session of this.peerSessions()) {
-        if (session === except) continue
-
-        const channel = session.channel
-        if (channel !== lastChannel) {
-          lastChannel = channel
-          lastCodec = ReliableCodec.on(channel)
-          lastLane = lastCodec === null ? 0 : lastCodec.laneOf(packet)
-        }
-
-        if (lastCodec !== null && PacketGroup.relay(session, lastLane, bytes)) {
-          count += 1
-        }
-      }
+      count += this.sendPeersEncoded(bytes, except)
     }
 
     return count
@@ -242,11 +339,19 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
       return
     }
 
+    const slow = this.slow
     let bytes: Uint8Array | null = null
 
     if (this.streams.size > 0) {
       for (const session of this.streamSessions()) {
         if (!session.active || !predicate(session)) continue
+        if (
+          slow !== null &&
+          (!session.channel.isWritable || slow.hasTracked) &&
+          !slow.check(session.channel, this.detachChannel)
+        ) {
+          continue
+        }
 
         bytes ??= this.encodePacket(packet)
         session.channel.sendShared(bytes)
@@ -268,9 +373,17 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
           continue
         }
 
+        const channel = session.channel
+        if (
+          slow !== null &&
+          (!channel.isWritable || slow.hasTracked) &&
+          !slow.check(channel, this.detachChannel)
+        ) {
+          continue
+        }
+
         bytes ??= this.encodePacket(packet)
 
-        const channel = session.channel
         const codec = codecs[index] ?? null
         if (codec === null) {
           channel.writeAndFlush(bytes)
@@ -366,6 +479,130 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
   }
 
   /**
+   * Sends pre-encoded wire bytes to stream members
+   * @param bytes pre-encoded stream bytes
+   * @param except a member to leave out, or null
+   */
+  private sendStreamBytes(
+    bytes: Uint8Array,
+    except: Session<U> | null,
+  ): number {
+    const channels = this.streamChannels()
+    const slow = this.slow
+    if (slow === null) {
+      if (except === null) {
+        for (const channel of channels) channel.sendShared(bytes)
+        return channels.length
+      }
+
+      const skipped = except.channel
+      let count = 0
+      for (const channel of channels) {
+        if (channel === skipped) continue
+
+        channel.sendShared(bytes)
+        count += 1
+      }
+
+      return count
+    }
+
+    const skipped = except?.channel ?? null
+    let count = 0
+    for (const channel of channels) {
+      if (channel === skipped) continue
+      if (
+        (!channel.isWritable || slow.hasTracked) &&
+        !slow.check(channel, this.detachChannel)
+      ) {
+        continue
+      }
+
+      channel.sendShared(bytes)
+      count += 1
+    }
+
+    return count
+  }
+
+  /**
+   * Relays an encoded packet to reliable UDP peers
+   * @param packet packet instance for lane lookup
+   * @param bytes pre-encoded packet bytes
+   * @param except a member to leave out, or null
+   */
+  private sendPeers(
+    packet: object,
+    bytes: Uint8Array,
+    except: Session<U> | null,
+  ): number {
+    let lastChannel: unknown = null
+    let lastCodec: ReliableCodec | null = null
+    let lastLane = 0
+    let count = 0
+
+    for (const session of this.peerSessions()) {
+      if (session === except) continue
+
+      const channel = session.channel
+      if (channel !== lastChannel) {
+        lastChannel = channel
+        lastCodec = ReliableCodec.on(channel)
+        lastLane = lastCodec === null ? 0 : lastCodec.laneOf(packet)
+      }
+
+      if (lastCodec !== null && PacketGroup.relay(session, lastLane, bytes)) {
+        count += 1
+      }
+    }
+
+    return count
+  }
+
+  /**
+   * Decodes wire bytes once for lane lookup and relays them to reliable UDP peers
+   * @param bytes pre-encoded packet bytes
+   * @param except a member to leave out, or null
+   */
+  private sendPeersEncoded(
+    bytes: Uint8Array,
+    except: Session<U> | null,
+  ): number {
+    let decoded = false
+    let packet: object | null = null
+    let lastChannel: unknown = null
+    let lastCodec: ReliableCodec | null = null
+    let lastLane = 0
+    let count = 0
+
+    for (const session of this.peerSessions()) {
+      if (session === except) continue
+
+      const channel = session.channel
+      if (channel !== lastChannel) {
+        lastChannel = channel
+        lastCodec = ReliableCodec.on(channel)
+        if (lastCodec !== null) {
+          if (!decoded) {
+            decoded = true
+            packet = this.protocol.decode(ByteBuf.wrap(bytes))
+          }
+
+          lastLane = lastCodec.laneOf(packet)
+        } else {
+          lastLane = 0
+        }
+      }
+
+      if (lastCodec !== null && PacketGroup.relay(session, lastLane, bytes)) {
+        count += 1
+      }
+    }
+
+    return count
+  }
+
+  /**
    * Encodes once for a framed-only group and delivers raw payloads where possible
    * @param packet what everyone hears
    * @param except a member to leave out, or null
@@ -373,6 +610,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
   private sendFramedOnly(packet: object, except: Session<U> | null): number {
     const list = this.messageSessions()
     const codecs = this.messageCodecs ?? []
+    const slow = this.slow
     let bytes: Uint8Array | null = null
     let lastCodecClass: unknown = null
     let lastRaw: Uint8Array | string | null = null
@@ -386,6 +624,8 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
       if (session === undefined || session === except) continue
 
       const channel = session.channel
+      if (slow !== null && !slow.check(channel, this.detachChannel)) continue
+
       const codec = codecs[index] ?? null
       if (codec === null) {
         bytes ??= this.encodePacket(packet)
@@ -489,6 +729,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
   ): void {
     const list = this.messageSessions()
     const codecs = this.messageCodecs ?? []
+    const slow = this.slow
     let bytes: Uint8Array | null = null
     let lastCodecClass: unknown = null
     let lastRaw: Uint8Array | string | null = null
@@ -503,6 +744,8 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
       }
 
       const channel = session.channel
+      if (slow !== null && !slow.check(channel, this.detachChannel)) continue
+
       const codec = codecs[index] ?? null
       if (codec === null) {
         bytes ??= this.encodePacket(packet)
@@ -600,6 +843,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
   ): number {
     const list = this.messageSessions()
     const codecs = this.messageCodecs ?? []
+    const slow = this.slow
     let lastCodecClass: unknown = null
     let lastRaw: Uint8Array | string | null = null
     let lastFramed: unknown = null
@@ -612,6 +856,8 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
       if (session === undefined || session === except) continue
 
       const channel = session.channel
+      if (slow !== null && !slow.check(channel, this.detachChannel)) continue
+
       const codec = codecs[index] ?? null
       if (codec === null) {
         channel.writeAndFlush(bytes)

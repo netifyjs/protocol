@@ -1,6 +1,14 @@
 import { expect, test } from 'bun:test'
 
-import { EmbeddedChannel } from '@netifyjs/netify'
+import {
+  Channel,
+  EmbeddedChannel,
+  OutboundHandlerAdapter,
+  ShardLink,
+  TextWebSocketFrame,
+  type HandlerContext,
+  type Transport,
+} from '@netifyjs/netify'
 
 import {
   BinaryProtocol,
@@ -10,6 +18,130 @@ import {
   PacketRooms,
   Session,
 } from '../../src/index.ts'
+import { Notes } from '../fixtures/tally/index.ts'
+
+/**
+ * Fake socket that can refuse writes to simulate a slow consumer
+ * @class
+ */
+class StalledWire implements Transport {
+  /**
+   * Made up peer address
+   */
+  public readonly remoteAddress: string
+
+  /**
+   * Made up peer port
+   */
+  public readonly remotePort: number
+
+  /**
+   * Whether the socket refuses writes
+   */
+  public stalled: boolean
+
+  /**
+   * Starts open and writable
+   */
+  public constructor() {
+    this.remoteAddress = '127.0.0.1'
+    this.remotePort = 1
+    this.stalled = false
+  }
+
+  /**
+   * Accepts bytes or refuses them while stalled
+   * @param bytes outbound data
+   */
+  public write(bytes: Uint8Array): number {
+    return this.stalled ? 0 : bytes.length
+  }
+
+  /**
+   * Accepts a byte range or refuses it while stalled
+   * @param _bytes source buffer
+   * @param _offset first byte
+   * @param length byte count
+   */
+  public writeRange(
+    _bytes: Uint8Array,
+    _offset: number,
+    length: number,
+  ): number {
+    return this.stalled ? 0 : length
+  }
+
+  /**
+   * Nothing to tear down
+   */
+  public end(): void {
+    return undefined
+  }
+
+  /**
+   * Always pauses
+   */
+  public pause(): boolean {
+    return true
+  }
+
+  /**
+   * Nothing to resume
+   */
+  public resume(): void {
+    return undefined
+  }
+}
+
+/**
+ * Captures outbound WebSocket frames written through a pipeline
+ * @class
+ */
+class FrameCapture extends OutboundHandlerAdapter {
+  /**
+   * Captured outbound frames in order
+   */
+  public readonly frames: unknown[]
+
+  /**
+   * Starts empty
+   */
+  public constructor() {
+    super()
+
+    this.frames = []
+  }
+
+  /**
+   * Notes one outbound message
+   * @param context the connection
+   * @param message outbound frame
+   */
+  public override write(context: HandlerContext, message: unknown): void {
+    this.frames.push(message)
+    context.write(message)
+  }
+}
+
+/**
+ * Waits for an embedded channel to produce an outbound byte chunk
+ * @param channel embedded channel to drain
+ * @param timeoutMs maximum wait in milliseconds
+ */
+const readNext = async (
+  channel: EmbeddedChannel,
+  timeoutMs = 1500,
+): Promise<Uint8Array> => {
+  const deadline = performance.now() + timeoutMs
+  while (performance.now() < deadline) {
+    const chunk = channel.readOutbound()
+    if (chunk !== null) return chunk
+
+    await Bun.sleep(10)
+  }
+
+  throw new Error('Condition timed out')
+}
 
 /**
  * Announcement broadcast inside a room
@@ -179,4 +311,294 @@ test('enforces room, member and per-session capacity caps and rejects invalid op
   })
   expect<boolean>(bounded.join('abcd', first)).toBe(true)
   expect<boolean>(bounded.join('abcde', first)).toBe(false)
+
+  expect<() => PacketRooms>((): PacketRooms =>
+    PacketRooms.of<unknown>({
+      /**
+       * Empty topic prefix is invalid
+       */
+      topicPrefix: '',
+    }),
+  ).toThrow('Topic prefix is invalid')
+  expect<() => PacketRooms>((): PacketRooms =>
+    PacketRooms.of<unknown>({
+      /**
+       * Unknown policy name
+       */
+      slowConsumer: {
+        /**
+         * Invalid policy value
+         */
+        policy: 'bogus' as 'drop',
+      },
+    }),
+  ).toThrow('Slow consumer policy is invalid')
+})
+
+test('passes slowConsumer policy through to room groups and tracks dropped and closed counts', async (): Promise<void> => {
+  const protocol = JsonProtocol.of().add<Notice>('notice', Notice)
+  const slowWire = new StalledWire()
+  const fastWire = new StalledWire()
+  const slowChannel = new Channel(slowWire, {
+    /**
+     * Keeps test output quiet
+     */
+    logger: new Notes(),
+    /**
+     * Low ceiling to trigger backpressure immediately
+     */
+    highWaterMark: 1,
+    /**
+     * Low mark matching ceiling
+     */
+    lowWaterMark: 1,
+    /**
+     * Fast close on stalled sockets
+     */
+    closeTimeout: 10,
+  })
+  const fastChannel = new Channel(fastWire, {
+    /**
+     * Keeps test output quiet
+     */
+    logger: new Notes(),
+  })
+  slowChannel.activate()
+  fastChannel.activate()
+
+  const slowSession = Session.of<string>(slowChannel)
+  const fastSession = Session.of<string>(fastChannel)
+  const rooms = PacketRooms.of<string>({
+    /**
+     * Protocol for broadcasts
+     */
+    protocol,
+    /**
+     * Drop once then close on second drop
+     */
+    slowConsumer: {
+      /**
+       * Drop policy
+       */
+      policy: 'drop',
+      /**
+       * Evict after two consecutive drops
+       */
+      maxDrops: 2,
+    },
+  })
+
+  rooms.join('lobby', slowSession)
+  rooms.join('lobby', fastSession)
+  slowWire.stalled = true
+  slowChannel.send(new Uint8Array([1, 2]))
+  expect<boolean>(slowChannel.isWritable).toBe(false)
+
+  rooms.send('lobby', Notice.of({ text: 'one' }))
+  expect<number>(rooms.dropped).toBe(1)
+  expect<number>(rooms.closedSlow).toBe(0)
+
+  rooms.send('lobby', Notice.of({ text: 'two' }))
+  expect<number>(rooms.dropped).toBe(2)
+  expect<number>(rooms.closedSlow).toBe(1)
+  await slowSession.closed
+  expect<boolean>(rooms.has('lobby', slowSession)).toBe(false)
+
+  await fastSession.close()
+  expect<number>(rooms.size).toBe(0)
+  expect<number>(rooms.dropped).toBe(2)
+  expect<number>(rooms.closedSlow).toBe(1)
+})
+
+test('bridges room broadcasts across shards over ShardLink with interest sync and cleanup', async (): Promise<void> => {
+  const protocol = JsonProtocol.of().add<Notice>('notice', Notice)
+  const base = 24000 + Math.floor(Math.random() * 4000)
+  const peers = [
+    {
+      /**
+       * Shard 0 host
+       */
+      hostname: '127.0.0.1',
+      /**
+       * Shard 0 port
+       */
+      port: base,
+    },
+    {
+      /**
+       * Shard 1 host
+       */
+      hostname: '127.0.0.1',
+      /**
+       * Shard 1 port
+       */
+      port: base + 1,
+    },
+  ] as const
+
+  const link0 = await ShardLink.open({
+    /**
+     * First shard id
+     */
+    id: 0,
+    /**
+     * Static cluster peers
+     */
+    peers,
+  })
+  const link1 = await ShardLink.open({
+    /**
+     * Second shard id
+     */
+    id: 1,
+    /**
+     * Static cluster peers
+     */
+    peers,
+  })
+
+  expect<() => PacketRooms>((): PacketRooms =>
+    PacketRooms.of<unknown>({
+      /**
+       * Clustered rooms without a protocol must fail
+       */
+      link: link0,
+    }),
+  ).toThrow('Clustered rooms require a protocol')
+
+  const rooms0 = PacketRooms.of<string>({
+    /**
+     * Wire protocol shared by shards
+     */
+    protocol,
+    /**
+     * Shard 0 link
+     */
+    link: link0,
+  })
+  const rooms1 = PacketRooms.of<string>({
+    /**
+     * Wire protocol shared by shards
+     */
+    protocol,
+    /**
+     * Shard 1 link
+     */
+    link: link1,
+  })
+  const combat0 = PacketRooms.of<string>({
+    /**
+     * Wire protocol shared by shards
+     */
+    protocol,
+    /**
+     * Shard 0 link
+     */
+    link: link0,
+    /**
+     * Separate prefix avoiding collisions on the same link
+     */
+    topicPrefix: 'combat:',
+  })
+  const combat1 = PacketRooms.of<string>({
+    /**
+     * Wire protocol shared by shards
+     */
+    protocol,
+    /**
+     * Shard 1 link
+     */
+    link: link1,
+    /**
+     * Separate prefix avoiding collisions on the same link
+     */
+    topicPrefix: 'combat:',
+  })
+
+  try {
+    const senderChannel = EmbeddedChannel.of(protocol.codec())
+    const localPeerChannel = EmbeddedChannel.of(protocol.codec())
+    const remoteTcpChannel = EmbeddedChannel.of(protocol.codec())
+    const wsCapture = new FrameCapture()
+    const remoteWsChannel = EmbeddedChannel.of(wsCapture, protocol.websocket())
+    const combatChannel = EmbeddedChannel.of(protocol.codec())
+
+    const sender = Session.of<string>(senderChannel)
+    const localPeer = Session.of<string>(localPeerChannel)
+    const remoteTcp = Session.of<string>(remoteTcpChannel)
+    const remoteWs = Session.of<string>(remoteWsChannel)
+    const combatMember = Session.of<string>(combatChannel)
+
+    rooms0.join('lobby', sender)
+    rooms0.join('lobby', localPeer)
+    rooms1.join('lobby', remoteTcp)
+    rooms1.join('lobby', remoteWs)
+    combat1.join('lobby', combatMember)
+
+    await Bun.sleep(60)
+
+    rooms0.send('lobby', Notice.of({ text: 'cross' }), {
+      /**
+       * Exclude origin sender on shard 0
+       */
+      except: sender,
+    })
+
+    const decoder = new TextDecoder()
+    expect<Uint8Array | null>(senderChannel.readOutbound()).toBeNull()
+    expect<string>(
+      decoder.decode(localPeerChannel.readOutbound() ?? new Uint8Array()),
+    ).toBe('{"type":"notice","text":"cross"}\n')
+
+    const tcpBytes = await readNext(remoteTcpChannel)
+    expect<string>(decoder.decode(tcpBytes)).toBe(
+      '{"type":"notice","text":"cross"}\n',
+    )
+    const wsFrame = wsCapture.frames[0]
+    expect<boolean>(wsFrame instanceof TextWebSocketFrame).toBe(true)
+    if (wsFrame instanceof TextWebSocketFrame) {
+      expect<string | null>(wsFrame.rawText).toBe(
+        '{"type":"notice","text":"cross"}',
+      )
+    }
+
+    expect<Uint8Array | null>(combatChannel.readOutbound()).toBeNull()
+
+    combat0.send('lobby', Notice.of({ text: 'clash' }))
+    const combatBytes = await readNext(combatChannel)
+    expect<string>(decoder.decode(combatBytes)).toBe(
+      '{"type":"notice","text":"clash"}\n',
+    )
+    expect<Uint8Array | null>(remoteTcpChannel.readOutbound()).toBeNull()
+
+    rooms1.leave('lobby', remoteTcp)
+    await remoteWs.close()
+    await Bun.sleep(60)
+
+    const sentBeforeEmpty = link0.stats.sent
+    rooms0.send('lobby', Notice.of({ text: 'local-only' }))
+    rooms0.send('desert', Notice.of({ text: 'nobody' }))
+    expect<number>(link0.stats.sent).toBe(sentBeforeEmpty)
+
+    const afterCloseChannel = EmbeddedChannel.of(protocol.codec())
+    const afterCloseMember = Session.of<string>(afterCloseChannel)
+    rooms1.join('arena', afterCloseMember)
+    await Bun.sleep(60)
+
+    await rooms1.close()
+    expect<number>(rooms1.size).toBe(0)
+    await Bun.sleep(60)
+
+    const sentAfterClose = link0.stats.sent
+    rooms0.send('arena', Notice.of({ text: 'quiet' }))
+    expect<number>(link0.stats.sent).toBe(sentAfterClose)
+    expect<Uint8Array | null>(afterCloseChannel.readOutbound()).toBeNull()
+  } finally {
+    await rooms0.close()
+    await rooms1.close()
+    await combat0.close()
+    await combat1.close()
+    await link0.close()
+    await link1.close()
+  }
 })
