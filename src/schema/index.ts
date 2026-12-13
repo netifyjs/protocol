@@ -1,9 +1,5 @@
 import { Compiled } from '../compiled/index.ts'
-import {
-  SchemaDescriber,
-  type JsonSchemaObject,
-  type SchemaDescription,
-} from '../describe/index.ts'
+import type { JsonSchemaObject, SchemaDescription } from '../describe/index.ts'
 import type { FieldType } from '../field/base/index.ts'
 import { FallbackField } from '../field/fallback/index.ts'
 import { Rules, type Rule } from '../field/rule/index.ts'
@@ -86,10 +82,32 @@ export type SchemaType<P> = {
 }
 
 /**
+ * Introspection hooks registered by the describe module
+ */
+export type SchemaDescriberHooks = {
+  /**
+   * Produces a structured description of a schema
+   * @param schema schema to inspect
+   */
+  describeSchema(schema: Schema): SchemaDescription
+
+  /**
+   * Produces a JSON Schema object for a schema
+   * @param schema schema to convert
+   */
+  toJsonSchema(schema: Schema): JsonSchemaObject
+}
+
+/**
  * The fields of one packet, in the order they go on the wire
  * @class
  */
 export class Schema {
+  /**
+   * Registered introspection hooks, or null
+   */
+  private static describer: SchemaDescriberHooks | null = null
+
   /**
    * Names a field can't have, since they'd reach into the prototype
    */
@@ -98,6 +116,14 @@ export class Schema {
     'constructor',
     'prototype',
   ])
+
+  /**
+   * Registers schema introspection hooks
+   * @param hooks describe and JSON Schema builders
+   */
+  public static registerDescriber(hooks: SchemaDescriberHooks): void {
+    Schema.describer = hooks
+  }
 
   /**
    * Every field in wire order
@@ -204,14 +230,20 @@ export class Schema {
    * Structured description of every field in this schema
    */
   public describe(): SchemaDescription {
-    return SchemaDescriber.describeSchema(this)
+    const describer = Schema.describer
+    if (describer === null) throw new Error('Schema describer is unavailable')
+
+    return describer.describeSchema(this)
   }
 
   /**
    * Standard JSON Schema representation of this schema
    */
   public toJsonSchema(): JsonSchemaObject {
-    return SchemaDescriber.toJsonSchema(this)
+    const describer = Schema.describer
+    if (describer === null) throw new Error('Schema describer is unavailable')
+
+    return describer.toJsonSchema(this)
   }
 
   /**
@@ -227,7 +259,7 @@ export class Schema {
         : `t[${key}] = hasOwn(v, ${key}) ? v[${key}] : undefined`
     })
 
-    return Compiled.build<Fill>(
+    const built = Compiled.tryBuild<Fill>(
       [
         'hasOwn',
         ...entries.map(
@@ -240,6 +272,23 @@ export class Schema {
       ],
       `return function fill(t, v) {\n${steps.join('\n')}\n}`,
     )
+    if (built !== null) return built
+
+    return (
+      target: object,
+      values: Readonly<Record<string, unknown>>,
+    ): void => {
+      const record = target as Record<string, unknown>
+      for (const entry of entries) {
+        const value = Object.hasOwn(values, entry.name)
+          ? values[entry.name]
+          : undefined
+        record[entry.name] =
+          value === undefined && FallbackField.is(entry.field)
+            ? entry.field.fresh()
+            : value
+      }
+    }
   }
 
   /**
@@ -258,7 +307,7 @@ export class Schema {
       )
     })
 
-    return Compiled.build<Check>(
+    const built = Compiled.tryBuild<Check>(
       [
         'hasOwn',
         ...entries.map(
@@ -271,5 +320,19 @@ export class Schema {
       ],
       `return function check(p) {\n${steps.join('\n')}\nreturn null\n}`,
     )
+    if (built !== null) return built
+
+    return (packet: object): string | null => {
+      const record = packet as Readonly<Record<string, unknown>>
+      for (const entry of entries) {
+        const value = Object.hasOwn(record, entry.name)
+          ? record[entry.name]
+          : undefined
+        const reason = entry.field.refusal(value)
+        if (reason !== null) return reason
+      }
+
+      return null
+    }
   }
 }

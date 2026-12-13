@@ -1507,10 +1507,7 @@ export class MessagePackShape<P = object> {
       steps.push(`return ${build}`)
     }
 
-    const preamble =
-      context.helpers.length > 0
-        ? ['let at = start', 'let depth = 0', ...context.helpers]
-        : ['let at = start']
+    const preamble = ['let at = start', 'let depth = 1', ...context.helpers]
     return Compiled.build<Decode<P>>(
       context.parameters,
       context.values,
@@ -1780,6 +1777,7 @@ export class MessagePackShape<P = object> {
       if (inner === null) return null
 
       const lines = [
+        `if (depth >= ${String(MessagePackShape.deepest)}) return null`,
         'if (at >= end) return null',
         `const lh_${tag} = bytes[at++]`,
         `let lc_${tag}`,
@@ -1799,11 +1797,13 @@ export class MessagePackShape<P = object> {
       lines.push(
         `if (lc_${tag} > end - at) return null`,
         `${value} = new Array(lc_${tag})`,
+        'depth += 1',
         `for (let idx_${tag} = 0; idx_${tag} < lc_${tag}; idx_${tag}++) {`,
         `let ${itemVar}`,
         inner,
         `${value}[idx_${tag}] = ${itemVar}`,
         '}',
+        'depth -= 1',
       )
       return lines.join('\n')
     }
@@ -1819,6 +1819,7 @@ export class MessagePackShape<P = object> {
       if (inner === null) return null
 
       const lines = [
+        `if (depth >= ${String(MessagePackShape.deepest)}) return null`,
         'if (at >= end) return null',
         `const ah_${tag} = bytes[at++]`,
         `let ec_${tag}`,
@@ -1838,12 +1839,14 @@ export class MessagePackShape<P = object> {
       lines.push(
         `if (ec_${tag} > end - at) return null`,
         `${value} = new Set()`,
+        'depth += 1',
         `for (let idx_${tag} = 0; idx_${tag} < ec_${tag}; idx_${tag}++) {`,
         `let ${itemVar}`,
         inner,
         `if (${value}.has(${itemVar})) return null`,
         `${value}.add(${itemVar})`,
         '}',
+        'depth -= 1',
       )
       return lines.join('\n')
     }
@@ -1851,6 +1854,7 @@ export class MessagePackShape<P = object> {
     if (TupleField.is(field)) {
       const length = field.items.length
       const lines = [
+        `if (depth >= ${String(MessagePackShape.deepest)}) return null`,
         'if (at >= end) return null',
         `const th_${tag} = bytes[at++]`,
         `let tc_${tag}`,
@@ -1858,6 +1862,7 @@ export class MessagePackShape<P = object> {
         `else if (th_${tag} === 0xdc) { if (at + 2 > end) return null; tc_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
         'else return null',
         `if (tc_${tag} !== ${String(length)}) return null`,
+        'depth += 1',
       ]
       const itemVars: string[] = []
       for (let index = 0; index < length; index++) {
@@ -1877,7 +1882,7 @@ export class MessagePackShape<P = object> {
         itemVars.push(itemVar)
       }
 
-      lines.push(`${value} = [${itemVars.join(', ')}]`)
+      lines.push('depth -= 1', `${value} = [${itemVars.join(', ')}]`)
       return lines.join('\n')
     }
 
@@ -1928,6 +1933,7 @@ export class MessagePackShape<P = object> {
       if (valStep === null) return null
 
       const lines = [
+        `if (depth >= ${String(MessagePackShape.deepest)}) return null`,
         'if (at >= end) return null',
         `const mh_${tag} = bytes[at++]`,
         `let mc_${tag}`,
@@ -1947,6 +1953,7 @@ export class MessagePackShape<P = object> {
       lines.push(
         `if (2 * mc_${tag} > end - at) return null`,
         `${value} = new Map()`,
+        'depth += 1',
         `for (let idx_${tag} = 0; idx_${tag} < mc_${tag}; idx_${tag}++) {`,
         `let ${keyVar}`,
         keyStep,
@@ -1955,6 +1962,7 @@ export class MessagePackShape<P = object> {
         valStep,
         `${value}.set(${keyVar}, ${itemVar})`,
         '}',
+        'depth -= 1',
       )
       return lines.join('\n')
     }

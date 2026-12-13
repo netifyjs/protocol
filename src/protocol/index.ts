@@ -242,6 +242,16 @@ export abstract class Protocol {
   }
 
   /**
+   * Packet class read from wire header bytes, or null
+   * @param bytes encoded wire frame
+   */
+  public packetType(bytes: Uint8Array): unknown {
+    if (bytes.length === 0) return null
+
+    return null
+  }
+
+  /**
    * A fresh codec for a UDP channel, one packet per datagram
    */
   public datagram(): DatagramCodec {

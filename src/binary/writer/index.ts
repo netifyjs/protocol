@@ -170,6 +170,18 @@ export class PacketWriter {
   }
 
   /**
+   * Detaches any borrowed buffer and restores the writer's own buffer
+   */
+  public release(): void {
+    this.buffer = this.own
+    this.view = this.ownView
+    this.origin = 0
+    this.position = 0
+    this.end = this.own.length
+    this.borrowed = false
+  }
+
+  /**
    * Fills in bytes that were kept free
    * @param at where the number goes
    * @param size how many bytes it takes

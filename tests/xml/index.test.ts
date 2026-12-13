@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 
 import { ByteBuf, EmbeddedChannel } from '@netifyjs/netify'
 
-import { Field, Packet, Session, XmlProtocol } from '../../src/index.ts'
+import { Field, Packet, Schema, Session, XmlProtocol } from '../../src/index.ts'
 import { XmlShape } from '../../src/xml/shape/index.ts'
 import {
   Chat,
@@ -228,4 +228,130 @@ test('compiles extended XML fields and rejects deep XML and bad JSON fields', ()
   } finally {
     delete (Object.prototype as Record<string, unknown>)['__netifyXmlProtoKey']
   }
+})
+
+test('caps huge bigint strings and enforces container nesting depth in XML byte readers', (): void => {
+  /**
+   * Packet with a 64-bit integer field
+   * @class
+   */
+  class Counter extends Packet.of({ value: Field.int64() }) {}
+
+  const counterProtocol = XmlProtocol.of({
+    /**
+     * Allow a large frame to exercise the digit cap directly
+     */
+    maxFrameLength: 100_000,
+  }).add<Counter>('counter', Counter)
+  const hugeBytes = new TextEncoder().encode(
+    `<counter><value>${'9'.repeat(60_000)}</value></counter>`,
+  )
+  expect<() => object>((): object =>
+    counterProtocol.decodeBytes(hugeBytes, 0, hugeBytes.length),
+  ).toThrow('Number is invalid')
+
+  /**
+   * Recursive node holding nested children in a list
+   * @class
+   */
+  class ListNode {
+    /**
+     * Wire schema populated below for recursion
+     */
+    public static schema: Schema = Schema.of({})
+
+    /**
+     * Child nodes
+     */
+    public readonly children: readonly ListNode[]
+
+    /**
+     * @param children child nodes
+     */
+    public constructor(children: readonly ListNode[]) {
+      this.children = children
+    }
+
+    /**
+     * Builds a node from decoded fields
+     * @param values decoded fields
+     */
+    public static from(values: Readonly<Record<string, unknown>>): ListNode {
+      return new ListNode(
+        (values['children'] as readonly ListNode[] | undefined) ?? [],
+      )
+    }
+  }
+  ListNode.schema = Schema.of({
+    children: Field.list<ListNode>(Field.packet<ListNode>(ListNode)),
+  })
+
+  /**
+   * Recursive node holding nested children in a map
+   * @class
+   */
+  class MapNode {
+    /**
+     * Wire schema populated below for recursion
+     */
+    public static schema: Schema = Schema.of({})
+
+    /**
+     * Named child nodes
+     */
+    public readonly entries: ReadonlyMap<string, MapNode>
+
+    /**
+     * @param entries named child nodes
+     */
+    public constructor(entries: ReadonlyMap<string, MapNode>) {
+      this.entries = entries
+    }
+
+    /**
+     * Builds a node from decoded fields
+     * @param values decoded fields
+     */
+    public static from(values: Readonly<Record<string, unknown>>): MapNode {
+      return new MapNode(
+        (values['entries'] as ReadonlyMap<string, MapNode> | undefined) ??
+          new Map<string, MapNode>(),
+      )
+    }
+  }
+  MapNode.schema = Schema.of({
+    entries: Field.map<string, MapNode>(
+      Field.string({ max: 8 }),
+      Field.packet<MapNode>(MapNode),
+    ),
+  })
+
+  const deepProtocol = XmlProtocol.of({
+    /**
+     * Allow large frames to test depth rejection directly
+     */
+    maxFrameLength: 100_000,
+  })
+    .add<ListNode>('list', ListNode)
+    .add<MapNode>('map', MapNode)
+
+  let listXml = '<children></children>'
+  for (let index = 0; index < 140; index++) {
+    listXml = `<children><item>${listXml}</item></children>`
+  }
+
+  const deepList = new TextEncoder().encode(`<list>${listXml}</list>`)
+  expect<() => object>((): object =>
+    deepProtocol.decodeBytes(deepList, 0, deepList.length),
+  ).toThrow('Packet is too deep')
+
+  let mapXml = '<entries></entries>'
+  for (let index = 0; index < 90; index++) {
+    mapXml = `<entries><item><item>k</item><item>${mapXml}</item></item></entries>`
+  }
+
+  const deepMap = new TextEncoder().encode(`<map>${mapXml}</map>`)
+  expect<() => object>((): object =>
+    deepProtocol.decodeBytes(deepMap, 0, deepMap.length),
+  ).toThrow('Packet is too deep')
 })

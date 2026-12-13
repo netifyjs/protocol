@@ -15,6 +15,7 @@ import {
   Field,
   MessagePackProtocol,
   Packet,
+  Schema,
   type MessagePackFrameCodec,
 } from '../../src/index.ts'
 import { MessagePackReader } from '../../src/msgpack/reader/index.ts'
@@ -407,4 +408,188 @@ test('stitches straddling MessagePack frames and ignores inherited keys in Messa
   } finally {
     delete (Object.prototype as Record<string, unknown>)['__netifyTestProtoKey']
   }
+})
+
+test('enforces container nesting depth in compiled MessagePack byte readers', (): void => {
+  /**
+   * Recursive node holding nested children in a list
+   * @class
+   */
+  class ListNode {
+    /**
+     * Wire schema populated below for recursion
+     */
+    public static schema: Schema = Schema.of({})
+
+    /**
+     * Child nodes
+     */
+    public readonly children: readonly ListNode[]
+
+    /**
+     * @param children child nodes
+     */
+    public constructor(children: readonly ListNode[]) {
+      this.children = children
+    }
+
+    /**
+     * Builds a node from decoded fields
+     * @param values decoded fields
+     */
+    public static from(values: Readonly<Record<string, unknown>>): ListNode {
+      return new ListNode(
+        (values['children'] as readonly ListNode[] | undefined) ?? [],
+      )
+    }
+  }
+  ListNode.schema = Schema.of({
+    children: Field.list<ListNode>(Field.packet<ListNode>(ListNode)),
+  })
+
+  /**
+   * Recursive node holding nested children in a map
+   * @class
+   */
+  class MapNode {
+    /**
+     * Wire schema populated below for recursion
+     */
+    public static schema: Schema = Schema.of({})
+
+    /**
+     * Named child nodes
+     */
+    public readonly entries: ReadonlyMap<string, MapNode>
+
+    /**
+     * @param entries named child nodes
+     */
+    public constructor(entries: ReadonlyMap<string, MapNode>) {
+      this.entries = entries
+    }
+
+    /**
+     * Builds a node from decoded fields
+     * @param values decoded fields
+     */
+    public static from(values: Readonly<Record<string, unknown>>): MapNode {
+      return new MapNode(
+        (values['entries'] as ReadonlyMap<string, MapNode> | undefined) ??
+          new Map<string, MapNode>(),
+      )
+    }
+  }
+  MapNode.schema = Schema.of({
+    entries: Field.map<string, MapNode>(
+      Field.string({ max: 8 }),
+      Field.packet<MapNode>(MapNode),
+    ),
+  })
+
+  /**
+   * Recursive node holding a nested child in a tuple
+   * @class
+   */
+  class TupleNode {
+    /**
+     * Wire schema populated below for recursion
+     */
+    public static schema: Schema = Schema.of({})
+
+    /**
+     * Tag and optional child tuple
+     */
+    public readonly pair: readonly [number, TupleNode | null]
+
+    /**
+     * @param pair tag and optional child
+     */
+    public constructor(pair: readonly [number, TupleNode | null]) {
+      this.pair = pair
+    }
+
+    /**
+     * Builds a node from decoded fields
+     * @param values decoded fields
+     */
+    public static from(values: Readonly<Record<string, unknown>>): TupleNode {
+      return new TupleNode(
+        (values['pair'] as readonly [number, TupleNode | null] | undefined) ?? [
+          0,
+          null,
+        ],
+      )
+    }
+  }
+  TupleNode.schema = Schema.of({
+    pair: Field.tuple([
+      Field.uint8(),
+      Field.packet<TupleNode>(TupleNode).optional(),
+    ] as const),
+  })
+
+  const deepProtocol = MessagePackProtocol.of({
+    /**
+     * Allow large frames to test depth rejection directly
+     */
+    maxFrameLength: 100_000,
+  })
+    .add<ListNode>('list', ListNode)
+    .add<MapNode>('map', MapNode)
+    .add<TupleNode>('tuple', TupleNode)
+
+  let listObj: { readonly children: readonly unknown[] } = { children: [] }
+  for (let index = 0; index < 140; index++) {
+    listObj = { children: [listObj] }
+  }
+
+  const deepList = encode(
+    { type: 'list', children: [listObj] },
+    {
+      /**
+       * Allow building a deep payload past the decoder limit
+       */
+      maxDepth: 400,
+    },
+  )
+  expect<() => object>((): object => deepProtocol.read(deepList)).toThrow(
+    'Packet is too deep',
+  )
+
+  let mapObj: { readonly entries: Record<string, unknown> } = { entries: {} }
+  for (let index = 0; index < 140; index++) {
+    mapObj = { entries: { k: mapObj } }
+  }
+
+  const deepMap = encode(
+    { type: 'map', entries: { k: mapObj } },
+    {
+      /**
+       * Allow building a deep payload past the decoder limit
+       */
+      maxDepth: 400,
+    },
+  )
+  expect<() => object>((): object => deepProtocol.read(deepMap)).toThrow(
+    'Packet is too deep',
+  )
+
+  let tupleObj: { readonly pair: readonly [number, unknown] } | null = null
+  for (let index = 0; index < 140; index++) {
+    tupleObj = { pair: [1, tupleObj] }
+  }
+
+  const deepTuple = encode(
+    { type: 'tuple', pair: [1, tupleObj] },
+    {
+      /**
+       * Allow building a deep payload past the decoder limit
+       */
+      maxDepth: 400,
+    },
+  )
+  expect<() => object>((): object => deepProtocol.read(deepTuple)).toThrow(
+    'Packet is too deep',
+  )
 })

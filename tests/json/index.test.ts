@@ -14,6 +14,7 @@ import {
   Opened,
   Packet,
   PacketDispatcher,
+  Schema,
   Session,
   on,
   when,
@@ -472,4 +473,135 @@ test('strips unknown JSON fields under strip mode and rejects duplicate and prot
   expect<string | null>(
     preciseProtocol.text(Precise.of({ value: 1, quant: 1, text: 'ok' })),
   ).toBe('{"type":"precise","value":1,"quant":1,"text":"ok"}')
+})
+
+test('caps huge bigint strings and enforces container nesting depth in JSON byte readers', (): void => {
+  /**
+   * Packet with a 64-bit integer field
+   * @class
+   */
+  class Counter extends Packet.of({ value: Field.int64() }) {}
+
+  const counterProtocol = JsonProtocol.of({
+    /**
+     * Allow a large frame to exercise the digit cap directly
+     */
+    maxFrameLength: 100_000,
+  }).add<Counter>('counter', Counter)
+  const hugeDigits = `{"type":"counter","value":"${'9'.repeat(60_000)}"}`
+  const hugeBytes = new TextEncoder().encode(hugeDigits)
+  expect<() => object>((): object =>
+    counterProtocol.decodeBytes(hugeBytes, 0, hugeBytes.length),
+  ).toThrow('Number is invalid')
+
+  /**
+   * Recursive node holding nested children in a list
+   * @class
+   */
+  class ListNode {
+    /**
+     * Wire schema populated below for recursion
+     */
+    public static schema: Schema = Schema.of({})
+
+    /**
+     * Child nodes
+     */
+    public readonly children: readonly ListNode[]
+
+    /**
+     * @param children child nodes
+     */
+    public constructor(children: readonly ListNode[]) {
+      this.children = children
+    }
+
+    /**
+     * Builds a node from decoded fields
+     * @param values decoded fields
+     */
+    public static from(values: Readonly<Record<string, unknown>>): ListNode {
+      return new ListNode(
+        (values['children'] as readonly ListNode[] | undefined) ?? [],
+      )
+    }
+  }
+  ListNode.schema = Schema.of({
+    children: Field.list<ListNode>(Field.packet<ListNode>(ListNode)),
+  })
+
+  /**
+   * Recursive node holding a nested child in a tuple
+   * @class
+   */
+  class TupleNode {
+    /**
+     * Wire schema populated below for recursion
+     */
+    public static schema: Schema = Schema.of({})
+
+    /**
+     * Tag and optional child tuple
+     */
+    public readonly pair: readonly [number, TupleNode | null]
+
+    /**
+     * @param pair tag and optional child
+     */
+    public constructor(pair: readonly [number, TupleNode | null]) {
+      this.pair = pair
+    }
+
+    /**
+     * Builds a node from decoded fields
+     * @param values decoded fields
+     */
+    public static from(values: Readonly<Record<string, unknown>>): TupleNode {
+      return new TupleNode(
+        (values['pair'] as readonly [number, TupleNode | null] | undefined) ?? [
+          0,
+          null,
+        ],
+      )
+    }
+  }
+  TupleNode.schema = Schema.of({
+    pair: Field.tuple([
+      Field.uint8(),
+      Field.packet<TupleNode>(TupleNode).optional(),
+    ] as const),
+  })
+
+  const deepProtocol = JsonProtocol.of({
+    /**
+     * Allow large frames to test depth rejection directly
+     */
+    maxFrameLength: 100_000,
+  })
+    .add<ListNode>('list', ListNode)
+    .add<TupleNode>('tuple', TupleNode)
+
+  let listJson = '{"children":[]}'
+  for (let index = 0; index < 140; index++) {
+    listJson = `{"children":[${listJson}]}`
+  }
+
+  const deepList = new TextEncoder().encode(
+    `{"type":"list","children":[${listJson}]}`,
+  )
+  expect<() => object>((): object =>
+    deepProtocol.decodeBytes(deepList, 0, deepList.length),
+  ).toThrow('Packet is too deep')
+
+  let tupleJson = 'null'
+  for (let index = 0; index < 140; index++) {
+    tupleJson = `{"pair":[1,${tupleJson}]}`
+  }
+
+  const deepTuple = new TextEncoder().encode(
+    `{"type":"tuple","pair":[1,${tupleJson}]}`,
+  )
+  expect<() => object>((): object =>
+    deepProtocol.decodeBytes(deepTuple, 0, deepTuple.length),
+  ).toThrow('Packet is too deep')
 })

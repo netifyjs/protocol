@@ -1,4 +1,4 @@
-import { EncoderError } from '@netifyjs/netify'
+import { EncoderError } from '@netifyjs/netify/errors'
 
 import { FieldType } from '../base/index.ts'
 import type { Rule } from '../rule/index.ts'

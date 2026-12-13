@@ -49,6 +49,11 @@ export class Rpc {
   public static readonly defaultTimeout: number = 5000
 
   /**
+   * Longest timeout supported by signed 32-bit timers, in ms
+   */
+  public static readonly maxTimeout: number = 2_147_483_647
+
+  /**
    * Default concurrent pending request cap per session
    */
   public static readonly defaultMaxPending: number = 1024
@@ -120,7 +125,7 @@ export class Rpc {
     maxBody: number | null,
     exposeErrors: boolean,
   ): string | null {
-    if (!Number.isFinite(timeout) || timeout <= 0) {
+    if (!Number.isFinite(timeout) || timeout <= 0 || timeout > Rpc.maxTimeout) {
       return 'RPC timeout is invalid'
     }
 

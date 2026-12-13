@@ -10,6 +10,7 @@ import {
   Packet,
   Session,
   XmlProtocol,
+  type FieldType,
   type NestedField,
   type NumberField,
   type StandardResult,
@@ -1122,4 +1123,51 @@ test('round-trips uuid, flags, set, date, fixed bytes, linear text guards, discr
   const copyA = defaultSet.fresh() as Set<number>
   copyA.add(3)
   expect<number[]>(Array.from(defaultSet.fresh())).toEqual([1, 2])
+
+  const unsupportedItems: readonly FieldType<unknown>[] = [
+    Field.date(),
+    Field.bytes({ max: 8 }),
+    Field.flags(['a']),
+    Field.packet<JoinEvent>(JoinEvent),
+    Field.list<number>(Field.uint8()),
+    Field.set<number>(Field.uint8()),
+    Field.tuple([Field.uint8(), Field.uint8()] as const),
+    Field.map<string, number>(Field.string({ max: 8 }), Field.uint8()),
+    Field.union([Field.string({ max: 8 }), Field.uint8()] as const),
+    Field.discriminated('kind', { join: JoinEvent, kick: KickEvent }),
+    Field.json(),
+    Field.uint8().optional(),
+    Field.uint8().default(1),
+    Field.uint8().transform<string>({
+      /**
+       * Turns number into string
+       * @param value wire number
+       */
+      decode: (value: number): string => String(value),
+      /**
+       * Turns string into number
+       * @param value text representation
+       */
+      encode: (value: string): number => Number(value),
+    }),
+    Field.custom<number>({
+      /**
+       * Accepts numbers
+       */
+      refusal: (): string | null => null,
+      /**
+       * Reads zero
+       */
+      read: (): number => 0,
+      /**
+       * Writes nothing
+       */
+      write: (): void => undefined,
+    }),
+  ]
+  for (const item of unsupportedItems) {
+    expect<string | null>(
+      failure((): unknown => Field.set<unknown>(item)),
+    ).toBe('Set item is not supported')
+  }
 })

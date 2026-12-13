@@ -216,6 +216,11 @@ type Entry = {
   readonly name: string
 
   /**
+   * Its packet class
+   */
+  readonly type: SchemaType<object>
+
+  /**
    * Per-packet invalid handling override, or null
    */
   readonly invalid: InvalidOptions | null
@@ -309,6 +314,11 @@ export class JsonProtocol extends TextProtocol {
   private readonly names: Map<string, Entry>
 
   /**
+   * Outbound packet classes by wire name
+   */
+  private readonly writeNames: Map<string, unknown>
+
+  /**
    * Packets by class
    */
   private readonly types: Map<unknown, Entry>
@@ -388,6 +398,7 @@ export class JsonProtocol extends TextProtocol {
       `{${JSON.stringify(key)}:"`,
     )
     this.names = new Map<string, Entry>()
+    this.writeNames = new Map<string, unknown>()
     this.types = new Map<unknown, Entry>()
     this.registered = []
     this.shapes = new Map<unknown, TreeShape<unknown>>()
@@ -471,6 +482,7 @@ export class JsonProtocol extends TextProtocol {
     const shape = TreeShape.of<P>(type, this.treeStyle, this.shapes)
     const entry: Entry = {
       name,
+      type,
       invalid: type.schema.invalid,
       tagBytes: JsonProtocol.textEncoder.encode(
         `{${JSON.stringify(this.key)}:${JSON.stringify(name)}`,
@@ -490,7 +502,10 @@ export class JsonProtocol extends TextProtocol {
       if (entry.fastRead !== null) this.hasFastRead = true
     }
 
-    if (writes) this.types.set(type, entry)
+    if (writes) {
+      this.types.set(type, entry)
+      this.writeNames.set(name, type)
+    }
     this.registered.push({ id: name, type, sender })
 
     return this
@@ -622,6 +637,69 @@ export class JsonProtocol extends TextProtocol {
     }
 
     return super.write(packet, target, offset)
+  }
+
+  /**
+   * Packet class read from the JSON type property without parsing fields, or null
+   * @param bytes encoded wire frame
+   */
+  public override packetType(bytes: Uint8Array): unknown {
+    let start = 0
+    const end = bytes.length
+    while (start < end) {
+      const byte = bytes[start] ?? 0
+      if (byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d) {
+        start += 1
+        continue
+      }
+
+      break
+    }
+
+    const prefix = this.prefixBytes
+    if (
+      start + prefix.length >= end ||
+      !JsonProtocol.matches(bytes, start, prefix)
+    ) {
+      return null
+    }
+
+    const from = start + prefix.length
+    let close = from
+    let escaped = false
+    while (close < end) {
+      const byte = bytes[close] ?? 0
+      if (byte === 0x5c) {
+        escaped = true
+        close += 2
+        continue
+      }
+
+      if (byte === 0x22) break
+      if (byte < 0x20) return null
+
+      close += 1
+    }
+
+    if (close >= end) return null
+
+    let name: string
+    if (escaped) {
+      try {
+        const parsed: unknown = JSON.parse(
+          JsonProtocol.utf8Slice.call(bytes, from - 1, close + 1),
+        )
+        if (typeof parsed !== 'string') return null
+
+        name = parsed
+      } catch {
+        return null
+      }
+    } else {
+      name = JsonProtocol.utf8Slice.call(bytes, from, close)
+    }
+
+    return this.writeNames.get(name) ?? this.names.get(name)?.type ?? null
   }
 
   /**
@@ -968,7 +1046,7 @@ export class JsonProtocol extends TextProtocol {
       steps.push(`return ${build}`)
     }
 
-    const preamble = ['let at = start', 'let depth = 0', ...context.helpers]
+    const preamble = ['let at = start', 'let depth = 1', ...context.helpers]
     return Compiled.build<ByteReader>(
       parameters,
       values,
@@ -1202,6 +1280,7 @@ export class JsonProtocol extends TextProtocol {
           ? ''
           : `if (${value}.length < ${String(field.min)}) return null`
       return [
+        `if (depth >= ${String(JsonProtocol.deepest)}) return null`,
         'if (at >= end || bytes[at] !== 0x5b) return null',
         'at += 1',
         `${value} = []`,
@@ -1209,6 +1288,7 @@ export class JsonProtocol extends TextProtocol {
         'at += 1',
         minLine,
         '} else {',
+        'depth += 1',
         'for (;;) {',
         maxLine,
         `let ${itemVar}`,
@@ -1219,6 +1299,7 @@ export class JsonProtocol extends TextProtocol {
         'if (bytes[at] === 0x5d) { at += 1; break }',
         'return null',
         '}',
+        'depth -= 1',
         minLine,
         '}',
       ]
@@ -1246,6 +1327,7 @@ export class JsonProtocol extends TextProtocol {
           ? ''
           : `if (${value}.size < ${String(field.min)}) return null`
       return [
+        `if (depth >= ${String(JsonProtocol.deepest)}) return null`,
         'if (at >= end || bytes[at] !== 0x5b) return null',
         'at += 1',
         `${value} = new Set()`,
@@ -1253,6 +1335,7 @@ export class JsonProtocol extends TextProtocol {
         'at += 1',
         minLine,
         '} else {',
+        'depth += 1',
         'for (;;) {',
         maxLine,
         `let ${itemVar}`,
@@ -1264,6 +1347,7 @@ export class JsonProtocol extends TextProtocol {
         'if (bytes[at] === 0x5d) { at += 1; break }',
         'return null',
         '}',
+        'depth -= 1',
         minLine,
         '}',
       ]
@@ -1286,6 +1370,7 @@ export class JsonProtocol extends TextProtocol {
         'else if (bytes[at] >= 49 && bytes[at] <= 57) { at += 1; while (at < end && bytes[at] >= 48 && bytes[at] <= 57) at += 1 }',
         'else return null',
         'if (at >= end || bytes[at] !== 0x22) return null',
+        `if (at - bs_${tag} > 21) return null`,
         `${value} = BigInt(latin1Slice.call(bytes, bs_${tag}, at))`,
         'at += 1',
         `if (${value} < ${minParam} || ${value} > ${maxParam}) return null`,
@@ -1328,8 +1413,10 @@ export class JsonProtocol extends TextProtocol {
 
     if (TupleField.is(field)) {
       const steps: string[] = [
+        `if (depth >= ${String(JsonProtocol.deepest)}) return null`,
         'if (at >= end || bytes[at] !== 0x5b) return null',
         'at += 1',
+        'depth += 1',
       ]
       const vars: string[] = []
       for (let index = 0; index < field.items.length; index++) {
@@ -1360,6 +1447,7 @@ export class JsonProtocol extends TextProtocol {
       steps.push(
         'if (at >= end || bytes[at] !== 0x5d) return null',
         'at += 1',
+        'depth -= 1',
         `${value} = [${vars.join(', ')}]`,
       )
       return steps.join('\n')

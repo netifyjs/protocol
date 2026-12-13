@@ -93,6 +93,11 @@ type Entry = {
   readonly name: string
 
   /**
+   * Its packet class
+   */
+  readonly type: SchemaType<object>
+
+  /**
    * Per-packet invalid handling override, or null
    */
   readonly invalid: InvalidOptions | null
@@ -183,6 +188,11 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
    * Packets by name
    */
   private readonly names: Map<string, Entry>
+
+  /**
+   * Outbound packet classes by wire name
+   */
+  private readonly writeNames: Map<string, unknown>
 
   /**
    * Packets by class
@@ -279,6 +289,7 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
         : MessagePackProtocol.style
     this.keyBytes = MessagePackShape.encodeKey(key)
     this.names = new Map<string, Entry>()
+    this.writeNames = new Map<string, unknown>()
     this.types = new Map<unknown, Entry>()
     this.registered = []
     this.shapes = new Map<unknown, TreeShape<unknown>>()
@@ -363,6 +374,7 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
 
     const entry: Entry = {
       name,
+      type,
       invalid: type.schema.invalid,
       nameBytes,
       prefixBytes,
@@ -374,7 +386,10 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
       this.noteInvalidOverride(entry.invalid)
     }
 
-    if (writes) this.types.set(type, entry)
+    if (writes) {
+      this.types.set(type, entry)
+      this.writeNames.set(name, type)
+    }
     this.registered.push({ id: name, type, sender })
 
     return this
@@ -633,6 +648,53 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
   }
 
   /**
+   * Packet class read from the leading MessagePack type entry, or null
+   * @param bytes encoded wire frame
+   */
+  public override packetType(bytes: Uint8Array): unknown {
+    const start = this.lengthSize
+    const end = bytes.length
+    if (start >= end) return null
+
+    const head = bytes[start] ?? 0
+    let at: number
+    if (head >= 0x81 && head <= 0x8f) {
+      at = start + 1
+    } else if (head === 0xde && start + 3 <= end) {
+      const count = ((bytes[start + 1] ?? 0) << 8) | (bytes[start + 2] ?? 0)
+      if (count === 0) return null
+
+      at = start + 3
+    } else if (head === 0xdf && start + 5 <= end) {
+      const count =
+        (((bytes[start + 1] ?? 0) << 24) |
+          ((bytes[start + 2] ?? 0) << 16) |
+          ((bytes[start + 3] ?? 0) << 8) |
+          (bytes[start + 4] ?? 0)) >>>
+        0
+      if (count === 0) return null
+
+      at = start + 5
+    } else {
+      return null
+    }
+
+    const keyEnd = MessagePackProtocol.matchKeyBytes(
+      bytes,
+      at,
+      end,
+      this.key,
+      this.keyBytes,
+    )
+    if (keyEnd < 0 || keyEnd >= end) return null
+
+    const name = MessagePackProtocol.readStringAt(bytes, keyEnd, end)
+    if (name === null) return null
+
+    return this.writeNames.get(name) ?? this.names.get(name)?.type ?? null
+  }
+
+  /**
    * Reads one whole packet's MessagePack
    * @param bytes the packet without its length
    */
@@ -762,6 +824,101 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
     }
 
     return fast.read(bytes, nameEnd, end)
+  }
+
+  /**
+   * Offset just past a matching MessagePack key string, or -1
+   * @param bytes encoded frame bytes
+   * @param at starting offset of the key string
+   * @param end frame end offset
+   * @param key expected key string
+   * @param keyBytes pre-encoded fixstr bytes for key, or null
+   */
+  private static matchKeyBytes(
+    bytes: Uint8Array,
+    at: number,
+    end: number,
+    key: string,
+    keyBytes: Uint8Array | null,
+  ): number {
+    if (keyBytes !== null) {
+      const length = keyBytes.length
+      if (at + length > end) return -1
+
+      return MessagePackProtocol.matches(bytes, at, keyBytes) ? at + length : -1
+    }
+
+    const head = bytes[at] ?? 0
+    let length: number
+    let start: number
+    if ((head & 0xe0) === 0xa0) {
+      length = head & 0x1f
+      start = at + 1
+    } else if (head === 0xd9 && at + 2 <= end) {
+      length = bytes[at + 1] ?? 0
+      start = at + 2
+    } else if (head === 0xda && at + 3 <= end) {
+      length = ((bytes[at + 1] ?? 0) << 8) | (bytes[at + 2] ?? 0)
+      start = at + 3
+    } else if (head === 0xdb && at + 5 <= end) {
+      length =
+        (((bytes[at + 1] ?? 0) << 24) |
+          ((bytes[at + 2] ?? 0) << 16) |
+          ((bytes[at + 3] ?? 0) << 8) |
+          (bytes[at + 4] ?? 0)) >>>
+        0
+      start = at + 5
+    } else {
+      return -1
+    }
+
+    const finish = start + length
+    if (finish > end) return -1
+
+    return MessagePackProtocol.utf8Slice.call(bytes, start, finish) === key
+      ? finish
+      : -1
+  }
+
+  /**
+   * Decodes one MessagePack string at an offset, or null
+   * @param bytes encoded frame bytes
+   * @param at starting offset of the string
+   * @param end frame end offset
+   */
+  private static readStringAt(
+    bytes: Uint8Array,
+    at: number,
+    end: number,
+  ): string | null {
+    const head = bytes[at] ?? 0
+    let length: number
+    let start: number
+    if ((head & 0xe0) === 0xa0) {
+      length = head & 0x1f
+      start = at + 1
+    } else if (head === 0xd9 && at + 2 <= end) {
+      length = bytes[at + 1] ?? 0
+      start = at + 2
+    } else if (head === 0xda && at + 3 <= end) {
+      length = ((bytes[at + 1] ?? 0) << 8) | (bytes[at + 2] ?? 0)
+      start = at + 3
+    } else if (head === 0xdb && at + 5 <= end) {
+      length =
+        (((bytes[at + 1] ?? 0) << 24) |
+          ((bytes[at + 2] ?? 0) << 16) |
+          ((bytes[at + 3] ?? 0) << 8) |
+          (bytes[at + 4] ?? 0)) >>>
+        0
+      start = at + 5
+    } else {
+      return null
+    }
+
+    const finish = start + length
+    if (finish > end) return null
+
+    return MessagePackProtocol.utf8Slice.call(bytes, start, finish)
   }
 
   /**

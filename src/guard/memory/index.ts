@@ -27,6 +27,11 @@ export class MemoryLimitStore implements LimitStore {
   private readonly blocked: Set<string>
 
   /**
+   * Keys below their limit in insertion order
+   */
+  private readonly quiet: Set<string>
+
+  /**
    * Most keys kept in memory at once
    */
   private readonly maxEntries: number
@@ -47,6 +52,7 @@ export class MemoryLimitStore implements LimitStore {
 
     this.due = new Map<string, number>()
     this.blocked = new Set<string>()
+    this.quiet = new Set<string>()
     this.maxEntries = maxEntries
     this.swept = 0
   }
@@ -67,11 +73,12 @@ export class MemoryLimitStore implements LimitStore {
    */
   public static sourceKey(address: string): string {
     let plain = address.trim()
-    const zone = plain.indexOf('%')
-    if (zone >= 0) plain = plain.slice(0, zone)
     if (plain.startsWith('[') && plain.endsWith(']')) {
       plain = plain.slice(1, -1)
     }
+
+    const zone = plain.indexOf('%')
+    if (zone >= 0) plain = plain.slice(0, zone)
 
     plain = plain.toLowerCase()
     if (!plain.includes(':')) return plain
@@ -235,6 +242,7 @@ export class MemoryLimitStore implements LimitStore {
         this.due.delete(key)
         this.due.set(key, existing)
         this.blocked.add(key)
+        this.quiet.delete(key)
       }
 
       return false
@@ -245,8 +253,15 @@ export class MemoryLimitStore implements LimitStore {
     if (existing !== undefined) {
       this.due.delete(key)
       this.due.set(key, next)
-      if (saturated) this.blocked.add(key)
-      else this.blocked.delete(key)
+      if (saturated) {
+        this.blocked.add(key)
+        this.quiet.delete(key)
+      } else {
+        this.blocked.delete(key)
+        this.quiet.delete(key)
+        this.quiet.add(key)
+      }
+
       return true
     }
 
@@ -263,6 +278,7 @@ export class MemoryLimitStore implements LimitStore {
 
     this.due.set(key, next)
     if (saturated) this.blocked.add(key)
+    else this.quiet.add(key)
     return true
   }
 
@@ -270,16 +286,11 @@ export class MemoryLimitStore implements LimitStore {
    * Drops the oldest non-blocked key to prevent spoofed-IP lockouts
    */
   private evictQuiet(): void {
-    let checked = 0
-    for (const key of this.due.keys()) {
-      if (!this.blocked.has(key)) {
-        this.due.delete(key)
-        return
-      }
+    const oldest = this.quiet.values().next().value
+    if (oldest === undefined) return
 
-      checked += 1
-      if (checked >= MemoryLimitStore.probeLimit) return
-    }
+    this.quiet.delete(oldest)
+    this.due.delete(oldest)
   }
 
   /**
@@ -292,6 +303,7 @@ export class MemoryLimitStore implements LimitStore {
       if (due <= now) {
         this.due.delete(key)
         this.blocked.delete(key)
+        this.quiet.delete(key)
       }
 
       checked += 1
@@ -310,6 +322,7 @@ export class MemoryLimitStore implements LimitStore {
       if (due <= now) {
         this.due.delete(key)
         this.blocked.delete(key)
+        this.quiet.delete(key)
       }
     }
   }

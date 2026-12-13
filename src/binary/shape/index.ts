@@ -320,6 +320,11 @@ export class BinaryShape<P> {
   private readonly writes: Write[]
 
   /**
+   * How each validated field is written without re-running field checks
+   */
+  private readonly trustedWrites: Write[]
+
+  /**
    * Bytes the fields of a fixed width take together
    */
   private fixed: number
@@ -372,6 +377,7 @@ export class BinaryShape<P> {
     this.names = []
     this.reads = []
     this.writes = []
+    this.trustedWrites = []
     this.fixed = 0
     this.varied = []
     this.variedFields = []
@@ -462,6 +468,48 @@ export class BinaryShape<P> {
    */
   public write(packet: object, writer: PacketWriter): void {
     this.encoder(packet, writer)
+  }
+
+  /**
+   * Reads a single field by schema index, checking its rules
+   * @param index field position in schema order
+   * @param reader positioned at the field bytes
+   */
+  public readField(index: number, reader: PacketReader): unknown {
+    const read = this.reads[index]
+    if (read === undefined) throw new RangeError('Field index is out of range')
+
+    return read(reader)
+  }
+
+  /**
+   * Writes a single field by schema index, checking its rules
+   * @param index field position in schema order
+   * @param value field value to encode
+   * @param writer where the bytes go
+   */
+  public writeField(index: number, value: unknown, writer: PacketWriter): void {
+    const write = this.writes[index]
+    if (write === undefined) throw new RangeError('Field index is out of range')
+
+    write(value, writer)
+  }
+
+  /**
+   * Writes a single validated field by schema index without re-running field checks
+   * @param index field position in schema order
+   * @param value validated field value to encode
+   * @param writer where the bytes go
+   */
+  public writeFieldTrusted(
+    index: number,
+    value: unknown,
+    writer: PacketWriter,
+  ): void {
+    const write = this.trustedWrites[index]
+    if (write === undefined) throw new RangeError('Field index is out of range')
+
+    write(value, writer)
   }
 
   /**
@@ -2526,9 +2574,11 @@ export class BinaryShape<P> {
       : null
     if (cache !== null) this.caches.push(cache)
 
+    const plain = BinaryShape.plainWriter(entry.field, known)
     this.names.push(entry.name)
     this.reads.push(BinaryShape.reader(entry.field, known))
-    this.writes.push(BinaryShape.writer(entry.field, known, cache))
+    this.writes.push(BinaryShape.writer(entry.field, known, cache, plain))
+    this.trustedWrites.push(plain)
 
     const size = BinaryShape.sizer(entry.field, known, cache)
     if (!(
@@ -3232,17 +3282,19 @@ export class BinaryShape<P> {
    * @param field what it holds
    * @param known shapes compiled so far
    * @param cache optional wire value slot shared with the sizer
+   * @param plain prebuilt unchecked writer, or null
    */
   private static writer(
     field: FieldType<unknown>,
     known: Map<unknown, BinaryShape<unknown>>,
     cache: WireCache | null = null,
+    plain: Write | null = null,
   ): Write {
     if (TransformField.is(field)) {
       return BinaryShape.transformWriter(field, known, cache)
     }
 
-    const write = BinaryShape.plainWriter(field, known)
+    const write = plain ?? BinaryShape.plainWriter(field, known)
     if (field.kind === 'nested') {
       return (value: unknown, writer: PacketWriter): void => {
         if (typeof value !== 'object' || value === null) {

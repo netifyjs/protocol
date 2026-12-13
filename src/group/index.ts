@@ -1,5 +1,4 @@
 import {
-  ByteBuf,
   EncoderError,
   SlowConsumerGuard,
   type Channel,
@@ -270,7 +269,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
       for (const channel of channels) {
         if (channel === skipped) continue
         if (
-          (!channel.isWritable || slow.hasTracked) &&
+          (!channel.isWritable || slow.isTracked(channel)) &&
           !slow.check(channel, this.detachChannel)
         ) {
           continue
@@ -289,6 +288,38 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
 
     if (this.peers.size > 0) {
       bytes ??= this.encodePacket(packet)
+      count += this.sendPeers(packet, bytes, except)
+    }
+
+    return count
+  }
+
+  /**
+   * Sends a packet with its pre-encoded wire bytes to every member, saying how many got it
+   * @param packet packet instance for lane lookup
+   * @param bytes wire bytes encoded by this group's protocol
+   * @param except a member to leave out, or null
+   */
+  public sendPreEncoded(
+    packet: object,
+    bytes: Uint8Array,
+    except: Session<U> | null = null,
+  ): number {
+    const total = this.streams.size + this.messages.size + this.peers.size
+    if (total === 0) return 0
+    if (total === 1 && except !== null && this.has(except)) return 0
+
+    let count = 0
+
+    if (this.streams.size > 0) {
+      count += this.sendStreamBytes(bytes, except)
+    }
+
+    if (this.messages.size > 0) {
+      count += this.sendMessagesFromBytes(bytes, except)
+    }
+
+    if (this.peers.size > 0) {
       count += this.sendPeers(packet, bytes, except)
     }
 
@@ -347,7 +378,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
         if (!session.active || !predicate(session)) continue
         if (
           slow !== null &&
-          (!session.channel.isWritable || slow.hasTracked) &&
+          (!session.channel.isWritable || slow.isTracked(session.channel)) &&
           !slow.check(session.channel, this.detachChannel)
         ) {
           continue
@@ -363,6 +394,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
       const codecs = this.messageCodecs ?? []
       let lastCodecClass: unknown = null
       let lastRaw: Uint8Array | string | null = null
+      let hasLastRaw = false
       let lastFramed: unknown = null
       let raws: Map<unknown, Uint8Array | string | null> | null = null
       let frames: Map<unknown, unknown> | null = null
@@ -376,7 +408,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
         const channel = session.channel
         if (
           slow !== null &&
-          (!channel.isWritable || slow.hasTracked) &&
+          (!channel.isWritable || slow.isTracked(channel)) &&
           !slow.check(channel, this.detachChannel)
         ) {
           continue
@@ -394,7 +426,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
         if (session.directOutbound === codec) {
           let raw: Uint8Array | string | null
           const cachedRaw = raws === null ? undefined : raws.get(codecClass)
-          if (codecClass === lastCodecClass && lastRaw !== null) {
+          if (codecClass === lastCodecClass && hasLastRaw) {
             raw = lastRaw
           } else if (cachedRaw !== undefined) {
             raw = cachedRaw
@@ -403,11 +435,13 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
             if (lastCodecClass === null) {
               lastCodecClass = codecClass
               lastRaw = raw
+              hasLastRaw = true
             } else if (codecClass === lastCodecClass) {
               lastRaw = raw
+              hasLastRaw = true
             } else {
               raws ??= new Map<unknown, Uint8Array | string | null>()
-              if (lastRaw !== null) raws.set(lastCodecClass, lastRaw)
+              if (hasLastRaw) raws.set(lastCodecClass, lastRaw)
               raws.set(codecClass, raw)
             }
           }
@@ -512,7 +546,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
     for (const channel of channels) {
       if (channel === skipped) continue
       if (
-        (!channel.isWritable || slow.hasTracked) &&
+        (!channel.isWritable || slow.isTracked(channel)) &&
         !slow.check(channel, this.detachChannel)
       ) {
         continue
@@ -560,7 +594,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
   }
 
   /**
-   * Decodes wire bytes once for lane lookup and relays them to reliable UDP peers
+   * Resolves a lane from wire headers once and relays bytes to reliable UDP peers
    * @param bytes pre-encoded packet bytes
    * @param except a member to leave out, or null
    */
@@ -568,8 +602,8 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
     bytes: Uint8Array,
     except: Session<U> | null,
   ): number {
-    let decoded = false
-    let packet: object | null = null
+    let inspected = false
+    let type: unknown = null
     let lastChannel: unknown = null
     let lastCodec: ReliableCodec | null = null
     let lastLane = 0
@@ -583,12 +617,19 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
         lastChannel = channel
         lastCodec = ReliableCodec.on(channel)
         if (lastCodec !== null) {
-          if (!decoded) {
-            decoded = true
-            packet = this.protocol.decode(ByteBuf.wrap(bytes))
-          }
+          if (!lastCodec.hasLanes) {
+            lastLane = lastCodec.defaultLane
+          } else {
+            if (!inspected) {
+              inspected = true
+              type = this.protocol.packetType(bytes)
+            }
 
-          lastLane = lastCodec.laneOf(packet)
+            lastLane =
+              type === null
+                ? lastCodec.defaultLane
+                : lastCodec.laneForType(type)
+          }
         } else {
           lastLane = 0
         }
@@ -624,7 +665,13 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
       if (session === undefined || session === except) continue
 
       const channel = session.channel
-      if (slow !== null && !slow.check(channel, this.detachChannel)) continue
+      if (
+        slow !== null &&
+        (!channel.isWritable || slow.isTracked(channel)) &&
+        !slow.check(channel, this.detachChannel)
+      ) {
+        continue
+      }
 
       const codec = codecs[index] ?? null
       if (codec === null) {
@@ -744,7 +791,13 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
       }
 
       const channel = session.channel
-      if (slow !== null && !slow.check(channel, this.detachChannel)) continue
+      if (
+        slow !== null &&
+        (!channel.isWritable || slow.isTracked(channel)) &&
+        !slow.check(channel, this.detachChannel)
+      ) {
+        continue
+      }
 
       const codec = codecs[index] ?? null
       if (codec === null) {
@@ -846,6 +899,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
     const slow = this.slow
     let lastCodecClass: unknown = null
     let lastRaw: Uint8Array | string | null = null
+    let hasLastRaw = false
     let lastFramed: unknown = null
     let raws: Map<unknown, Uint8Array | string | null> | null = null
     let frames: Map<unknown, unknown> | null = null
@@ -856,7 +910,13 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
       if (session === undefined || session === except) continue
 
       const channel = session.channel
-      if (slow !== null && !slow.check(channel, this.detachChannel)) continue
+      if (
+        slow !== null &&
+        (!channel.isWritable || slow.isTracked(channel)) &&
+        !slow.check(channel, this.detachChannel)
+      ) {
+        continue
+      }
 
       const codec = codecs[index] ?? null
       if (codec === null) {
@@ -869,7 +929,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
       if (session.directOutbound === codec) {
         let raw: Uint8Array | string | null
         const cachedRaw = raws === null ? undefined : raws.get(codecClass)
-        if (codecClass === lastCodecClass && lastRaw !== null) {
+        if (codecClass === lastCodecClass && hasLastRaw) {
           raw = lastRaw
         } else if (cachedRaw !== undefined) {
           raw = cachedRaw
@@ -878,11 +938,13 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
           if (lastCodecClass === null) {
             lastCodecClass = codecClass
             lastRaw = raw
+            hasLastRaw = true
           } else if (codecClass === lastCodecClass) {
             lastRaw = raw
+            hasLastRaw = true
           } else {
             raws ??= new Map<unknown, Uint8Array | string | null>()
-            if (lastRaw !== null) raws.set(lastCodecClass, lastRaw)
+            if (hasLastRaw) raws.set(lastCodecClass, lastRaw)
             raws.set(codecClass, raw)
           }
         }

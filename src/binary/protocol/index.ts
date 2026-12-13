@@ -134,6 +134,11 @@ type Entry = {
   readonly opcode: number
 
   /**
+   * Its packet class
+   */
+  readonly type: SchemaType<object>
+
+  /**
    * Its schema as read and write steps
    */
   readonly shape: BinaryShape<object>
@@ -208,6 +213,11 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
    * Packets by opcode
    */
   private readonly opcodes: (Entry | null)[]
+
+  /**
+   * Outbound packet classes by opcode
+   */
+  private readonly writeOpcodes: Map<number, unknown>
 
   /**
    * Packets by class
@@ -301,6 +311,7 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
     this.endian = endian
     this.little = endian === 'little'
     this.opcodes = new Array<Entry | null>(2 ** (8 * options.opcode)).fill(null)
+    this.writeOpcodes = new Map<number, unknown>()
     this.types = new Map<unknown, Entry>()
     this.registered = []
     this.shapes = new Map<unknown, BinaryShape<unknown>>()
@@ -380,6 +391,7 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
     const shape = BinaryShape.of<P>(type, this.shapes)
     const entry: Entry = {
       opcode,
+      type,
       shape,
       invalid: type.schema.invalid,
       fastRead: reads ? shape.compileFastRead(this.endian) : null,
@@ -399,7 +411,10 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
       this.noteInvalidOverride(entry.invalid)
     }
 
-    if (writes) this.types.set(type, entry)
+    if (writes) {
+      this.types.set(type, entry)
+      this.writeOpcodes.set(opcode, type)
+    }
     this.registered.push({ id: opcode, type, sender })
 
     return this
@@ -631,6 +646,7 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
         ? this.body(entry, packet as object)
         : this.uncompressedBody(entry, packet as object, compression)
     } finally {
+      this.writer.release()
       entry.shape.clearCaches()
     }
   }
@@ -747,6 +763,7 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
       packet = entry.shape.read(reader)
       finished = reader.position === end
     } finally {
+      reader.reset()
       input.readerIndex = end
     }
 
@@ -764,6 +781,26 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
 
     this.clearFailurePolicy()
     return this.decodeCompressed(input, this.compression, false)
+  }
+
+  /**
+   * Packet class read from the frame opcode without decoding fields, or null
+   * @param bytes encoded wire frame
+   */
+  public override packetType(bytes: Uint8Array): unknown {
+    const start = this.lengthSize
+    if (this.compression !== null) {
+      if (bytes.length < start + 1 + this.opcodeSize) return null
+      if (bytes[start] !== 0) return null
+
+      const opcode = this.readInteger(bytes, start + 1, this.opcodeSize)
+      return this.writeOpcodes.get(opcode) ?? this.opcodes[opcode]?.type ?? null
+    }
+
+    if (bytes.length < start + this.opcodeSize) return null
+
+    const opcode = this.readInteger(bytes, start, this.opcodeSize)
+    return this.writeOpcodes.get(opcode) ?? this.opcodes[opcode]?.type ?? null
   }
 
   /**
@@ -1009,15 +1046,19 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
       const buffer = ByteBuf.wrap(decompressed)
       const reader = this.reader
       reader.begin(buffer, decompressed.length)
-      if (this.opcodeSize === 1) reader.uint8()
-      else reader.uint16()
+      try {
+        if (this.opcodeSize === 1) reader.uint8()
+        else reader.uint16()
 
-      const packet = entry.shape.read(reader)
-      if (reader.position !== decompressed.length) {
-        throw new DecoderError('Packet has bytes left over')
+        const packet = entry.shape.read(reader)
+        if (reader.position !== decompressed.length) {
+          throw new DecoderError('Packet has bytes left over')
+        }
+
+        return packet
+      } finally {
+        reader.reset()
       }
-
-      return packet
     } catch (error) {
       if (entry.invalid !== null) this.markFailurePolicy(entry.invalid)
       throw error

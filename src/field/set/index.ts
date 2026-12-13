@@ -1,4 +1,4 @@
-import { FieldType } from '../base/index.ts'
+import { FieldType, type FieldKind } from '../base/index.ts'
 import type { Rule } from '../rule/index.ts'
 import type { PrefixSize } from '../text/index.ts'
 
@@ -27,6 +27,31 @@ export type SetOptions = {
  * @class
  */
 export class SetField<T> extends FieldType<ReadonlySet<T>> {
+  /**
+   * Scalar item kinds with value equality in JavaScript Set
+   */
+  private static readonly supported: ReadonlySet<FieldKind> =
+    new Set<FieldKind>([
+      'int8',
+      'uint8',
+      'int16',
+      'uint16',
+      'int32',
+      'uint32',
+      'float32',
+      'float64',
+      'quantized',
+      'varint',
+      'varuint',
+      'int64',
+      'uint64',
+      'boolean',
+      'string',
+      'uuid',
+      'choice',
+      'literal',
+    ])
+
   /**
    * What every item is
    */
@@ -63,6 +88,10 @@ export class SetField<T> extends FieldType<ReadonlySet<T>> {
     rules: readonly Rule<never>[] = [],
   ) {
     super('set', rules)
+
+    if (!SetField.supported.has(item.kind)) {
+      throw new Error('Set item is not supported')
+    }
 
     const min = options.min ?? 0
     const max = options.max ?? Number.MAX_SAFE_INTEGER

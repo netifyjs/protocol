@@ -102,6 +102,20 @@ export class ReliableCodec
   }
 
   /**
+   * Whether any packet class uses a dedicated lane
+   */
+  public get hasLanes(): boolean {
+    return this.lanes.size > 0
+  }
+
+  /**
+   * Default lane for unlisted packet classes
+   */
+  public get defaultLane(): number {
+    return this.lane
+  }
+
+  /**
    * Registers itself on the channel
    * @param context the datagram channel
    */
@@ -237,13 +251,21 @@ export class ReliableCodec
   }
 
   /**
+   * Lane a packet class goes out on
+   * @param type packet constructor
+   */
+  public laneForType(type: unknown): number {
+    return this.lanes.get(type) ?? this.lane
+  }
+
+  /**
    * Lane a packet goes out on
    * @param packet what's sent
    */
   public laneOf(packet: unknown): number {
     const type: unknown =
       typeof packet === 'object' && packet !== null ? packet.constructor : null
-    return this.lanes.get(type) ?? this.lane
+    return this.laneForType(type)
   }
 
   /**

@@ -10,8 +10,40 @@ export type {
   BinaryOptions,
   FrameReader,
 } from './binary/index.ts'
+export {
+  BrowserBinaryProtocol,
+  BrowserBinaryReader,
+  BrowserBinaryShape,
+  BrowserBinaryWriter,
+  BrowserJsonProtocol,
+  BrowserMessagePackProtocol,
+  BrowserMessagePackReader,
+  BrowserMessagePackWriter,
+  BrowserProtocol,
+  ProtocolClient,
+} from './browser/index.ts'
+export type {
+  BrowserAskOptions,
+  BrowserBinaryOptions,
+  BrowserCloseEvent,
+  BrowserDelimiter,
+  BrowserEndian,
+  BrowserFormat,
+  BrowserHandshakeOptions,
+  BrowserJsonOptions,
+  BrowserMessageEvent,
+  BrowserMessagePackOptions,
+  BrowserReconnectOptions,
+  BrowserRole,
+  BrowserRpcOptions,
+  BrowserSocket,
+  BrowserSocketConstructor,
+  BrowserWire,
+  ProtocolClientOptions,
+} from './browser/index.ts'
 export { PacketCodec } from './codec/index.ts'
 export { DatagramCodec } from './datagram/index.ts'
+export { DeltaCodec, DeltaTracker } from './delta/index.ts'
 export { SchemaDescriber } from './describe/index.ts'
 export type {
   FieldDescription,
@@ -141,6 +173,10 @@ export { InvalidPolicy } from './invalid/index.ts'
 export type { InvalidAction, InvalidOptions } from './invalid/index.ts'
 export { PacketRooms } from './rooms/index.ts'
 export type { PacketRoomsOptions, RoomSendOptions } from './rooms/index.ts'
+export { SessionRegistry } from './registry/index.ts'
+export type { SessionRegistryOptions } from './registry/index.ts'
+export { SessionResume } from './resume/index.ts'
+export type { ResumeResult, SessionResumeOptions } from './resume/index.ts'
 export { Rpc, RpcReply, RpcRequest } from './rpc/index.ts'
 export type { AskOptions, RpcOptions } from './rpc/index.ts'
 export { ProtocolTest } from './testing/index.ts'
@@ -167,6 +203,7 @@ export { Schema } from './schema/index.ts'
 export type {
   Fields,
   Input,
+  SchemaDescriberHooks,
   SchemaEntry,
   SchemaType,
   Values,

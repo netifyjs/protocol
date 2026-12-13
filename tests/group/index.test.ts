@@ -14,9 +14,13 @@ import {
   BinaryProtocol,
   Field,
   JsonProtocol,
+  MessagePackProtocol,
   Packet,
+  PacketCodec,
   PacketRooms,
   Session,
+  XmlProtocol,
+  type Protocol,
 } from '../../src/index.ts'
 import { Notes } from '../fixtures/tally/index.ts'
 import { Wire } from '../fixtures/wire/index.ts'
@@ -569,4 +573,313 @@ test('delivers pre-encoded wire bytes across stream and WebSocket sessions via s
   await streamSession.close()
   await skippedSession.close()
   await wsSession.close()
+})
+
+test('relays server-only packets to reliable UDP peers without decoding and caches null rawFrame', async (): Promise<void> => {
+  /**
+   * Server-only broadcast packet
+   * @class
+   */
+  class Alert extends Packet.of({ text: Field.string({ max: 2048 }) }) {}
+
+  const protocols: Protocol[] = [
+    BinaryProtocol.of({
+      /**
+       * Two byte length
+       */
+      length: 2,
+      /**
+       * One byte opcode
+       */
+      opcode: 1,
+      /**
+       * Server role
+       */
+      role: 'server',
+    }).add<Alert>(7, Alert, 'server'),
+    MessagePackProtocol.of({
+      /**
+       * Server role
+       */
+      role: 'server',
+    }).add<Alert>('alert', Alert, 'server'),
+    JsonProtocol.of({
+      /**
+       * Server role
+       */
+      role: 'server',
+    }).add<Alert>('alert', Alert, 'server'),
+    XmlProtocol.of({
+      /**
+       * Server role
+       */
+      role: 'server',
+    }).add<Alert>('alert', Alert, 'server'),
+  ]
+
+  const sampleAlert = Alert.of({ text: 'server-only' })
+
+  for (const protocol of protocols) {
+    const bytes = protocol.encode(sampleAlert)
+    if (bytes === null) throw new Error('Encoding failed')
+
+    let decodeCalls = 0
+    protocol.decode = (): object | null => {
+      decodeCalls += 1
+      throw new Error('Unexpected decode')
+    }
+
+    const defaultSent: { readonly lane: number; readonly bytes: Uint8Array }[] =
+      []
+    const defaultCodec = protocol.reliable({
+      /**
+       * Default lane without class overrides
+       */
+      lane: 2,
+    })
+    expect<boolean>(defaultCodec.hasLanes).toBe(false)
+    expect<number>(defaultCodec.defaultLane).toBe(2)
+
+    const defaultChannel = EmbeddedChannel.of(defaultCodec)
+    const defaultPeer = {
+      /**
+       * Captures lane and payload
+       * @param lane target lane
+       * @param payload encoded wire bytes
+       */
+      send: (lane: number, payload: Uint8Array): void => {
+        defaultSent.push({ lane, bytes: payload })
+      },
+      /**
+       * No-op close
+       */
+      close: (): void => undefined,
+    }
+    const defaultSession = defaultCodec.session<string>(
+      defaultChannel,
+      defaultPeer as never,
+    )
+
+    const defaultGroup = protocol.group<string>().add(defaultSession)
+    expect<number>(defaultGroup.sendEncoded(bytes)).toBe(1)
+    expect<number>(decodeCalls).toBe(0)
+    expect<number>(defaultSent.length).toBe(1)
+    expect<number | undefined>(defaultSent[0]?.lane).toBe(2)
+
+    const lanedSent: { readonly lane: number; readonly bytes: Uint8Array }[] =
+      []
+    const lanedCodec = protocol.reliable({
+      /**
+       * Default lane
+       */
+      lane: 0,
+      /**
+       * Dedicated lane for Alert
+       */
+      lanes: new Map([[Alert, 3]]),
+    })
+    expect<boolean>(lanedCodec.hasLanes).toBe(true)
+    expect<number>(lanedCodec.laneForType(Alert)).toBe(3)
+
+    const lanedChannel = EmbeddedChannel.of(lanedCodec)
+    const lanedPeer = {
+      /**
+       * Captures lane and payload
+       * @param lane target lane
+       * @param payload encoded wire bytes
+       */
+      send: (lane: number, payload: Uint8Array): void => {
+        lanedSent.push({ lane, bytes: payload })
+      },
+      /**
+       * No-op close
+       */
+      close: (): void => undefined,
+    }
+    const lanedSession = lanedCodec.session<string>(
+      lanedChannel,
+      lanedPeer as never,
+    )
+
+    const lanedGroup = protocol.group<string>().add(lanedSession)
+    expect<number>(lanedGroup.sendEncoded(bytes)).toBe(1)
+    expect<number>(lanedGroup.sendPreEncoded(sampleAlert, bytes)).toBe(1)
+    expect<number>(decodeCalls).toBe(0)
+    expect<number[]>(
+      lanedSent.map((item: { readonly lane: number }): number => item.lane),
+    ).toEqual([3, 3])
+  }
+
+  const compressed = BinaryProtocol.of({
+    /**
+     * Two byte length
+     */
+    length: 2,
+    /**
+     * One byte opcode
+     */
+    opcode: 1,
+    /**
+     * Server role
+     */
+    role: 'server',
+    /**
+     * Compress large broadcasts
+     */
+    compression: {
+      /**
+       * Low threshold to force compression
+       */
+      threshold: 32,
+    },
+  }).add<Alert>(7, Alert, 'server')
+  const compressedBytes = compressed.encode(
+    Alert.of({ text: 'compressed-'.repeat(20) }),
+  )
+  if (compressedBytes === null) throw new Error('Encoding failed')
+
+  expect<number | undefined>(compressedBytes[2]).toBe(1)
+  expect<unknown>(compressed.packetType(compressedBytes)).toBeNull()
+
+  const compressedLanes: number[] = []
+  const compressedCodec = compressed.reliable({
+    /**
+     * Fallback lane for compressed frames
+     */
+    lane: 1,
+    /**
+     * Dedicated lane for uncompressed Alert
+     */
+    lanes: new Map([[Alert, 4]]),
+  })
+  const compressedChannel = EmbeddedChannel.of(compressedCodec)
+  const compressedSession = compressedCodec.session<string>(compressedChannel, {
+    /**
+     * Records relayed lane
+     * @param lane target lane
+     */
+    send: (lane: number): void => {
+      compressedLanes.push(lane)
+    },
+    /**
+     * No-op close
+     */
+    close: (): void => undefined,
+  } as never)
+  const compressedGroup = compressed.group<string>().add(compressedSession)
+  expect<number>(compressedGroup.sendEncoded(compressedBytes)).toBe(1)
+  expect<number[]>(compressedLanes).toEqual([1])
+
+  /**
+   * Framed codec returning null from rawFrame to verify single-slot null caching
+   * @class
+   */
+  class NullRawCodec extends PacketCodec {
+    /**
+     * Number of rawFrame calls observed across instances
+     */
+    public static rawCalls = 0
+
+    /**
+     * @param protocol underlying protocol
+     */
+    public constructor(protocol: Protocol) {
+      super(protocol, {})
+    }
+
+    /**
+     * Advertises framed outbound delivery
+     */
+    public override framed(): boolean {
+      return true
+    }
+
+    /**
+     * Advertises direct WebSocket framing support
+     */
+    public override directFrame(): boolean {
+      return true
+    }
+
+    /**
+     * Enables direct outbound dispatch on test channels
+     */
+    public override get soleOutbound(): boolean {
+      return true
+    }
+
+    /**
+     * Returns null for every frame
+     * @param bytes encoded packet bytes
+     */
+    public override rawFrame(bytes: Uint8Array): Uint8Array | string | null {
+      if (bytes.length === 0) return null
+
+      NullRawCodec.rawCalls += 1
+      return null
+    }
+
+    /**
+     * Returns the bytes unchanged as a framed message
+     * @param bytes encoded packet bytes
+     */
+    public override frame(bytes: Uint8Array): unknown {
+      return bytes
+    }
+
+    /**
+     * No-op inbound decoder
+     */
+    protected override decode(): void {
+      return
+    }
+  }
+
+  const json = JsonProtocol.of().add<Score>('score', Score)
+  const wireA = new Wire()
+  const wireB = new Wire()
+  const wireC = new Wire()
+  const makeNullRawChannel = (wire: Wire): Channel => {
+    const channel = new Channel(wire, {
+      /**
+       * Keeps logs quiet
+       */
+      logger: new Notes(),
+    })
+    channel.pipeline.addLast<NullRawCodec>('codec', new NullRawCodec(json))
+    channel.activate()
+    return channel
+  }
+
+  const channelA = makeNullRawChannel(wireA)
+  const channelB = makeNullRawChannel(wireB)
+  const channelC = makeNullRawChannel(wireC)
+  const sessionA = Session.of<string>(channelA)
+  const sessionB = Session.of<string>(channelB)
+  const sessionC = Session.of<string>(channelC)
+  const streamChannel = EmbeddedChannel.of(json.codec())
+  const streamSession = Session.of<string>(streamChannel)
+
+  const cachedGroup = json
+    .group<string>()
+    .add(streamSession)
+    .add(sessionA)
+    .add(sessionB)
+    .add(sessionC)
+  const score = Score.of({ points: 5 })
+  const scoreBytes = json.encode(score)
+  if (scoreBytes === null) throw new Error('Encoding failed')
+
+  NullRawCodec.rawCalls = 0
+  expect<number>(cachedGroup.sendEncoded(scoreBytes)).toBe(4)
+  expect<number>(NullRawCodec.rawCalls).toBe(1)
+
+  NullRawCodec.rawCalls = 0
+  cachedGroup.sendWhere(score, (): boolean => true)
+  expect<number>(NullRawCodec.rawCalls).toBe(1)
+
+  await sessionA.close()
+  await sessionB.close()
+  await sessionC.close()
+  await streamSession.close()
 })

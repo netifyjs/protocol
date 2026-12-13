@@ -602,3 +602,209 @@ test('bridges room broadcasts across shards over ShardLink with interest sync an
     await link1.close()
   }
 })
+
+test('drops unsynced absent or closed shards, survives re-entrant send and ignores malformed remote frames', async (): Promise<void> => {
+  const protocol = JsonProtocol.of().add<Notice>('notice', Notice)
+  const base = 28500 + Math.floor(Math.random() * 4000)
+  const peers = [
+    {
+      /**
+       * Shard 0 host
+       */
+      hostname: '127.0.0.1',
+      /**
+       * Shard 0 port
+       */
+      port: base,
+    },
+    {
+      /**
+       * Shard 1 host
+       */
+      hostname: '127.0.0.1',
+      /**
+       * Shard 1 port
+       */
+      port: base + 1,
+    },
+    {
+      /**
+       * Shard 2 host
+       */
+      hostname: '127.0.0.1',
+      /**
+       * Shard 2 port
+       */
+      port: base + 2,
+    },
+  ] as const
+
+  const link0 = await ShardLink.open({
+    /**
+     * Origin shard id
+     */
+    id: 0,
+    /**
+     * Cluster peers
+     */
+    peers,
+  })
+  const link1 = await ShardLink.open({
+    /**
+     * Shard with no room handler registered
+     */
+    id: 1,
+    /**
+     * Cluster peers
+     */
+    peers,
+  })
+  const link2 = await ShardLink.open({
+    /**
+     * Shard whose room sync returns false
+     */
+    id: 2,
+    /**
+     * Cluster peers
+     */
+    peers,
+  })
+
+  link2.handle('netify:rooms:sync', (): boolean => false)
+
+  const rooms0 = PacketRooms.of<string>({
+    /**
+     * Wire protocol for broadcasts
+     */
+    protocol,
+    /**
+     * Origin shard link
+     */
+    link: link0,
+    /**
+     * Short cap to exercise name bounds
+     */
+    maxNameLength: 16,
+  })
+
+  try {
+    await Bun.sleep(80)
+
+    const beforeAbsent = link0.stats.sent
+    rooms0.send('missing', Notice.of({ text: 'dropped' }))
+    rooms0.send('', Notice.of({ text: 'empty-name' }))
+    rooms0.send('x'.repeat(17), Notice.of({ text: 'too-long' }))
+    expect<number>(link0.stats.sent).toBe(beforeAbsent)
+
+    const rooms1 = PacketRooms.of<string>({
+      /**
+       * Wire protocol for shard 1
+       */
+      protocol,
+      /**
+       * Shard 1 link
+       */
+      link: link1,
+      /**
+       * Same cap as shard 0
+       */
+      maxNameLength: 16,
+    })
+
+    try {
+      const remoteChannel = EmbeddedChannel.of(protocol.codec())
+      const remoteSession = Session.of<string>(remoteChannel)
+      rooms1.join('main', remoteSession)
+      await Bun.sleep(80)
+
+      /**
+       * Triggers a re-entrant room send while local delivery runs
+       * @class
+       */
+      class ReentrantHook extends OutboundHandlerAdapter {
+        /**
+         * Whether the inner send has fired
+         */
+        private fired: boolean
+
+        /**
+         * Starts unarmed
+         */
+        public constructor() {
+          super()
+
+          this.fired = false
+        }
+
+        /**
+         * Sends to another room on the first outbound write
+         * @param context channel pipeline context
+         * @param message outbound packet or bytes
+         */
+        public override write(context: HandlerContext, message: unknown): void {
+          if (!this.fired) {
+            this.fired = true
+            rooms0.send('local-only', Notice.of({ text: 'inner' }))
+          }
+
+          context.write(message)
+        }
+      }
+
+      const triggerChannel = EmbeddedChannel.of(
+        new ReentrantHook(),
+        protocol.websocket(),
+      )
+      const localOnlyChannel = EmbeddedChannel.of(protocol.codec())
+      rooms0.join('main', Session.of<string>(triggerChannel))
+      rooms0.join('local-only', Session.of<string>(localOnlyChannel))
+
+      rooms0.send('main', Notice.of({ text: 'outer' }))
+
+      const decoder = new TextDecoder()
+      const remoteBytes = await readNext(remoteChannel)
+      expect<string>(decoder.decode(remoteBytes)).toBe(
+        '{"type":"notice","text":"outer"}\n',
+      )
+      expect<string>(
+        decoder.decode(localOnlyChannel.readOutbound() ?? new Uint8Array()),
+      ).toBe('{"type":"notice","text":"inner"}\n')
+
+      const validBody = protocol.encode(Notice.of({ text: 'ok' }))
+      if (validBody === null) throw new Error('Encoding failed')
+
+      const longName = new Uint8Array(4 + 60 + validBody.length)
+      longName[3] = 60
+      longName.fill(0x61, 4, 64)
+      longName.set(validBody, 64)
+
+      const emptyBody = new Uint8Array(8)
+      emptyBody[3] = 4
+      emptyBody.set(new TextEncoder().encode('main'), 4)
+
+      const zeroName = new Uint8Array(4 + validBody.length)
+      zeroName.set(validBody, 4)
+
+      const unknownRoom = new Uint8Array(4 + 5 + validBody.length)
+      unknownRoom[3] = 5
+      unknownRoom.set(new TextEncoder().encode('ghost'), 4)
+      unknownRoom.set(validBody, 9)
+
+      link0.relay([1], 'netify:rooms:data', new Uint8Array([0, 0, 0, 1]))
+      link0.relay([1], 'netify:rooms:data', zeroName)
+      link0.relay([1], 'netify:rooms:data', longName)
+      link0.relay([1], 'netify:rooms:data', emptyBody)
+      link0.relay([1], 'netify:rooms:data', unknownRoom)
+      await Bun.sleep(60)
+
+      expect<Uint8Array | null>(remoteChannel.readOutbound()).toBeNull()
+    } finally {
+      await rooms1.close()
+    }
+  } finally {
+    await rooms0.close()
+    await link0.close()
+    await link1.close()
+    await link2.close()
+  }
+})

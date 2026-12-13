@@ -271,3 +271,35 @@ test('describes protocols and exports standard JSON Schema with recursive $defs'
     richSchema.properties['action']?.oneOf?.length,
   ).toBe(2)
 })
+
+test('registers schema introspection on demand without loading it in browser bundles', async (): Promise<void> => {
+  const browserEntry = new URL(
+    '../../src/browser/binary/index.ts',
+    import.meta.url,
+  ).pathname
+  const describeEntry = new URL('../../src/describe/index.ts', import.meta.url)
+    .pathname
+  const script = [
+    `const { Field, Packet } = await import(${JSON.stringify(browserEntry)})`,
+    'class Ping extends Packet.of({ id: Field.uint32() }) {}',
+    'let threw = false',
+    'try { Ping.schema.describe() } catch (error) { threw = error instanceof Error && error.message === "Schema describer is unavailable" }',
+    'if (!threw) throw new Error("Expected describer to be unavailable")',
+    `await import(${JSON.stringify(describeEntry)})`,
+    'const described = Ping.schema.describe()',
+    'if (described.id?.kind !== "uint32") throw new Error("Expected describe to work")',
+    'const json = Ping.schema.toJsonSchema()',
+    'if (json.properties.id?.type !== "integer") throw new Error("Expected toJsonSchema to work")',
+  ].join('\n')
+
+  const process = Bun.spawn([Bun.which('bun') ?? 'bun', '-e', script], {
+    /**
+     * Capture stderr for failure diagnostics
+     */
+    stderr: 'pipe',
+  })
+  const exitCode = await process.exited
+  const stderr = await new Response(process.stderr).text()
+  expect<string>(stderr).toBe('')
+  expect<number>(exitCode).toBe(0)
+})

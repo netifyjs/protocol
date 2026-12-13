@@ -3,6 +3,7 @@ import { expect, test } from 'bun:test'
 import { ByteBuf, EmbeddedChannel } from '@netifyjs/netify'
 
 import {
+  Arrival,
   BinaryProtocol,
   Field,
   Guards,
@@ -913,4 +914,171 @@ test('unifies invalid strikes, hides internal decode errors and rejects oversize
     expect<boolean>(decoded.ok).toBe(false)
     expect<string>(decoded.error).toBe('Packet is invalid')
   }
+
+  expect<() => Protocol>((): Protocol =>
+    BinaryProtocol.of({
+      /**
+       * Two byte length
+       */
+      length: 2,
+      /**
+       * One byte opcode
+       */
+      opcode: 1,
+    })
+      .add<Double>(1, Double)
+      .rpc({
+        /**
+         * Exceeds signed 32-bit timer limit
+         */
+        timeout: 2_147_483_648,
+      }),
+  ).toThrow('RPC timeout is invalid')
+
+  const overflowClient = BinaryProtocol.of({
+    /**
+     * Two byte length
+     */
+    length: 2,
+    /**
+     * One byte opcode
+     */
+    opcode: 1,
+    /**
+     * Client role
+     */
+    role: 'client',
+  })
+    .add<Double>(1, Double)
+    .rpc({
+      /**
+       * Largest legal 32-bit timer value
+       */
+      timeout: 2_147_483_647,
+    })
+  const overflowChannel = EmbeddedChannel.of(
+    overflowClient.codec(),
+    PacketDispatcher.of<unknown>(),
+  )
+  const overflowSession = Session.of<unknown>(overflowChannel)
+
+  const overMaxError = await overflowSession
+    .ask<Doubled>(Double.of({ value: 1 }), {
+      /**
+       * Exceeds signed 32-bit timer limit
+       */
+      timeout: 2_147_483_648,
+    })
+    .catch((error: unknown): unknown => error)
+  expect<string>(
+    overMaxError instanceof Error ? overMaxError.message : '',
+  ).toBe('Timeout is invalid')
+
+  const maxController = new AbortController()
+  const maxCall = overflowSession
+    .ask<Doubled>(Double.of({ value: 1 }), {
+      /**
+       * Maximum valid 32-bit timeout
+       */
+      timeout: 2_147_483_647,
+      /**
+       * Cancels the call cleanly
+       */
+      signal: maxController.signal,
+    })
+    .catch((error: unknown): unknown => error)
+  await Bun.sleep(10)
+  maxController.abort(new Error('Cancelled'))
+  const maxResult = await maxCall
+  expect<string>(maxResult instanceof Error ? maxResult.message : '').toBe(
+    'Cancelled',
+  )
+})
+
+test('silently drops inbound RPC requests on plain UDP sessions', async (): Promise<void> => {
+  const serverProtocol = BinaryProtocol.of({
+    /**
+     * Two byte length
+     */
+    length: 2,
+    /**
+     * One byte opcode
+     */
+    opcode: 1,
+    /**
+     * Server role
+     */
+    role: 'server',
+  })
+    .add<Double>(1, Double)
+    .add<Doubled>(2, Doubled)
+    .rpc()
+  const clientProtocol = BinaryProtocol.of({
+    /**
+     * Two byte length
+     */
+    length: 2,
+    /**
+     * One byte opcode
+     */
+    opcode: 1,
+    /**
+     * Client role
+     */
+    role: 'client',
+  })
+    .add<Double>(1, Double)
+    .add<Doubled>(2, Doubled)
+    .rpc()
+
+  const trace: string[] = []
+  const delivered: unknown[] = []
+  const dispatcher = PacketDispatcher.of<unknown>()
+    .add<Calculator>(new Calculator())
+    .use(
+      (
+        context: MiddlewareContext<unknown>,
+        next: () => void | Promise<void>,
+      ): void | Promise<void> => {
+        trace.push(context.route)
+        return next()
+      },
+    )
+  const channel = EmbeddedChannel.of(dispatcher)
+  const link: SessionLink = {
+    /**
+     * Records any outbound reply attempt
+     * @param _session target session
+     * @param packet outbound packet
+     */
+    deliver: (_session: Session, packet: unknown): void => {
+      delivered.push(packet)
+    },
+  }
+  const udpSession = Session.sender<unknown>(
+    channel,
+    {
+      /**
+       * Spoofed sender host
+       */
+      hostname: '198.51.100.7',
+      /**
+       * Spoofed sender port
+       */
+      port: 4444,
+    },
+    link,
+    serverProtocol,
+  )
+  const body = clientProtocol.encodeInner(Double.of({ value: 12 }))
+  if (body === null) throw new Error('Expected encoded request body')
+
+  channel.writeInbound(Arrival.of(udpSession, RpcRequest.of({ id: 7, body })))
+  await channel.settle()
+
+  expect<unknown[]>(delivered).toEqual([])
+  expect<string[]>(trace).toEqual([])
+  expect<() => void>((): void => {
+    channel.checkException()
+  }).not.toThrow()
 })

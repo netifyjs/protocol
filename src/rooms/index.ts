@@ -618,6 +618,13 @@ export class PacketRooms<U = unknown> {
     packet: object,
     options?: RoomSendOptions<U>,
   ): void {
+    if (
+      room.length === 0 ||
+      (this.maxNameLength > 0 && room.length > this.maxNameLength)
+    ) {
+      return
+    }
+
     const group = this.rooms.get(room)
     const except = options?.except ?? null
     const link = this.link
@@ -628,27 +635,21 @@ export class PacketRooms<U = unknown> {
       return
     }
 
-    const targets = this.targets
-    targets.length = 0
-    if (!this.closed && link.isOpen) {
-      const remote = this.remoteByRoom.get(room)
-      if (remote !== undefined) {
-        for (const shard of remote) targets.push(shard)
-      }
-
-      if (this.unsyncedShards.size > 0) {
-        for (const shard of this.unsyncedShards) targets.push(shard)
-      }
-    }
+    const remote = this.remoteByRoom.get(room)
+    const hasRemote =
+      !this.closed &&
+      link.isOpen &&
+      ((remote !== undefined && remote.size > 0) ||
+        this.unsyncedShards.size > 0)
 
     const hasLocal =
       group !== undefined &&
       group.size > 0 &&
       !(group.size === 1 && except !== null && group.has(except))
 
-    if (!hasLocal && targets.length === 0) return
+    if (!hasLocal && !hasRemote) return
 
-    if (targets.length === 0) {
+    if (!hasRemote) {
       group?.send(packet, except)
       return
     }
@@ -659,9 +660,9 @@ export class PacketRooms<U = unknown> {
     const bytes = protocol.encode(packet)
     if (bytes === null) throw new EncoderError('Packet is unknown')
 
-    if (hasLocal) group.sendEncoded(bytes, except)
+    if (hasLocal) group.sendPreEncoded(packet, bytes, except)
 
-    link.relay(targets, this.dataTopic, this.packFrame(room, bytes))
+    this.relayRemote(room, bytes)
   }
 
   /**
@@ -700,6 +701,9 @@ export class PacketRooms<U = unknown> {
 
     this.rooms.clear()
     this.memberships.clear()
+    this.roomHeaders.clear()
+    this.lastPackRoom = ''
+    this.lastPackHeader = null
     if (hadRooms) this.announceEmpty()
   }
 
@@ -738,8 +742,36 @@ export class PacketRooms<U = unknown> {
     this.remoteByRoom.clear()
     this.unsyncedShards.clear()
     this.owed.clear()
+    this.lastRemoteRoom = ''
+    this.lastRemoteBytes = null
     this.clear()
     return Promise.resolve()
+  }
+
+  /**
+   * Relays pre-encoded bytes to every remote or unsynced shard hosting a room
+   * @param room target room name
+   * @param bytes pre-encoded packet bytes
+   */
+  private relayRemote(room: string, bytes: Uint8Array): void {
+    const link = this.link
+    if (this.closed || link === null) return
+    if (!link.isOpen) return
+
+    const targets = this.targets
+    targets.length = 0
+    const remote = this.remoteByRoom.get(room)
+    if (remote !== undefined) {
+      for (const shard of remote) targets.push(shard)
+    }
+
+    if (this.unsyncedShards.size > 0) {
+      for (const shard of this.unsyncedShards) targets.push(shard)
+    }
+
+    if (targets.length === 0) return
+
+    link.relay(targets, this.dataTopic, this.packFrame(room, bytes))
   }
 
   /**
@@ -801,10 +833,14 @@ export class PacketRooms<U = unknown> {
 
     link
       .request<boolean>(shard, this.syncTopic, [...this.rooms.keys()])
+      .then((accepted: boolean): void => {
+        if (!accepted && !this.closed) this.unsyncedShards.delete(shard)
+      })
       .catch((error: unknown): void => {
         const absent =
           error instanceof Error && error.message === PacketRooms.absent
-        if (!absent) this.owe(shard)
+        if (absent) this.unsyncedShards.delete(shard)
+        else this.owe(shard)
       })
   }
 
@@ -932,7 +968,7 @@ export class PacketRooms<U = unknown> {
    * @param payload length-prefixed room name followed by encoded packet bytes
    */
   private deliverRemote(payload: Uint8Array): void {
-    if (this.closed || payload.length < 4) return
+    if (this.closed || this.rooms.size === 0 || payload.length < 5) return
 
     const nameLength =
       (((payload[0] ?? 0) << 24) |
@@ -941,11 +977,22 @@ export class PacketRooms<U = unknown> {
         (payload[3] ?? 0)) >>>
       0
     const bodyStart = 4 + nameLength
-    if (nameLength === 0 || bodyStart > payload.length) return
+    if (
+      nameLength === 0 ||
+      (this.maxNameLength > 0 && nameLength > 3 * this.maxNameLength) ||
+      bodyStart >= payload.length
+    ) {
+      return
+    }
 
     const room = this.decodeRemoteRoom(payload, nameLength)
     const group = this.rooms.get(room)
     if (group === undefined) return
+
+    if (room !== this.lastRemoteRoom || this.lastRemoteBytes === null) {
+      this.lastRemoteRoom = room
+      this.lastRemoteBytes = payload.slice(4, bodyStart)
+    }
 
     group.sendEncoded(payload.subarray(bodyStart))
   }
@@ -969,10 +1016,7 @@ export class PacketRooms<U = unknown> {
       if (same) return this.lastRemoteRoom
     }
 
-    const room = PacketRooms.utf8Slice.call(payload, 4, 4 + nameLength)
-    this.lastRemoteRoom = room
-    this.lastRemoteBytes = payload.slice(4, 4 + nameLength)
-    return room
+    return PacketRooms.utf8Slice.call(payload, 4, 4 + nameLength)
   }
 
   /**

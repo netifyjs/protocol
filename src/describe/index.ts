@@ -26,7 +26,7 @@ import { TupleField } from '../field/tuple/index.ts'
 import { UnionField } from '../field/union/index.ts'
 import { UuidField } from '../field/uuid/index.ts'
 import type { Role } from '../protocol/index.ts'
-import type { Schema, SchemaType } from '../schema/index.ts'
+import { Schema, type SchemaType } from '../schema/index.ts'
 
 /**
  * Wire format spoken by a built-in protocol
@@ -1488,3 +1488,18 @@ export class SchemaDescriber {
     return 'Packet'
   }
 }
+
+Schema.registerDescriber({
+  /**
+   * Produces a structured description of a schema
+   * @param schema schema to inspect
+   */
+  describeSchema: (schema: Schema): SchemaDescription =>
+    SchemaDescriber.describeSchema(schema),
+  /**
+   * Produces a JSON Schema object for a schema
+   * @param schema schema to convert
+   */
+  toJsonSchema: (schema: Schema): JsonSchemaObject =>
+    SchemaDescriber.toJsonSchema(schema),
+})

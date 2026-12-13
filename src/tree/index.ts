@@ -1,4 +1,4 @@
-import { DecoderError, EncoderError } from '@netifyjs/netify'
+import { DecoderError, EncoderError } from '@netifyjs/netify/errors'
 
 import { Compiled } from '../compiled/index.ts'
 import type { FieldType } from '../field/base/index.ts'
@@ -158,11 +158,50 @@ export class TreeShape<P> {
   private static readonly print = (value: unknown): string => String(value)
 
   /**
+   * Standard base64 encoding alphabet
+   */
+  private static readonly base64Alphabet: string =
+    'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+
+  /**
+   * Lookup table from ASCII code to 6-bit base64 value, or -1
+   */
+  private static readonly base64Table: Int8Array = TreeShape.buildBase64Table()
+
+  /**
+   * Native Uint8Array.prototype.toBase64 helper, or null
+   */
+  private static readonly nativeToBase64:
+    ((this: Uint8Array) => string) | null =
+    typeof (Uint8Array.prototype as { readonly toBase64?: unknown })
+      .toBase64 === 'function'
+      ? (
+          Uint8Array.prototype as {
+            readonly toBase64: (this: Uint8Array) => string
+          }
+        ).toBase64
+      : null
+
+  /**
+   * Native Uint8Array.fromBase64 helper, or null
+   */
+  private static readonly nativeFromBase64:
+    ((text: string) => Uint8Array) | null =
+    typeof (Uint8Array as { readonly fromBase64?: unknown }).fromBase64 ===
+    'function'
+      ? (
+          Uint8Array as {
+            readonly fromBase64: (text: string) => Uint8Array
+          }
+        ).fromBase64
+      : null
+
+  /**
    * Writes bytes as base64
    * @param value what the field holds
    */
   private static readonly encodeBase64 = (value: unknown): string =>
-    (value as Uint8Array).toBase64()
+    TreeShape.toBase64(value as Uint8Array)
 
   /**
    * A number, or a small bigint some MessagePack encoders send
@@ -455,7 +494,7 @@ export class TreeShape<P> {
       ...this.reads,
     ]
 
-    this.decoder = Compiled.build<Decode<P>>(
+    const decoder = Compiled.tryBuild<Decode<P>>(
       readParams,
       readValues,
       [
@@ -465,29 +504,149 @@ export class TreeShape<P> {
         '}',
       ].join('\n'),
     )
-    this.plainDecoder = Compiled.build<Decode<P>>(
-      readParams,
-      readValues,
-      ['return function readPlain(raw, skip) {', ...bodyLines, '}'].join('\n'),
-    )
+    const plainDecoder =
+      decoder === null
+        ? null
+        : Compiled.tryBuild<Decode<P>>(
+            readParams,
+            readValues,
+            ['return function readPlain(raw, skip) {', ...bodyLines, '}'].join(
+              '\n',
+            ),
+          )
+    const encoder =
+      plainDecoder === null
+        ? null
+        : Compiled.tryBuild<Encode>(
+            ['schema', 'Failure', ...TreeShape.labels('w', this.writes.length)],
+            [this.type.schema, EncoderError, ...this.writes],
+            [
+              'return function write(packet, target) {',
+              check('Failure'),
+              ...keys.map((key: string, index: number): string => {
+                const at = String(index)
+                const omitNull = entries[index]?.field instanceof OptionalField
+                const guard = omitNull
+                  ? `x${at} !== undefined && x${at} !== null`
+                  : `x${at} !== undefined`
+                return `const x${at} = w${at}(packet[${key}])\nif (${guard}) target[${key}] = x${at}`
+              }),
+              '}',
+            ].join('\n'),
+          )
 
-    this.encoder = Compiled.build<Encode>(
-      ['schema', 'Failure', ...TreeShape.labels('w', this.writes.length)],
-      [this.type.schema, EncoderError, ...this.writes],
-      [
-        'return function write(packet, target) {',
-        check('Failure'),
-        ...keys.map((key: string, index: number): string => {
-          const at = String(index)
-          const omitNull = entries[index]?.field instanceof OptionalField
-          const guard = omitNull
-            ? `x${at} !== undefined && x${at} !== null`
-            : `x${at} !== undefined`
-          return `const x${at} = w${at}(packet[${key}])\nif (${guard}) target[${key}] = x${at}`
-        }),
-        '}',
-      ].join('\n'),
-    )
+    if (decoder !== null && plainDecoder !== null && encoder !== null) {
+      this.decoder = decoder
+      this.plainDecoder = plainDecoder
+      this.encoder = encoder
+      return
+    }
+
+    this.sealFallback(style)
+  }
+
+  /**
+   * Installs non-compiled read and write loops for strict CSP environments
+   * @param style how leaves look
+   */
+  private sealFallback(style: TreeStyle): void {
+    const type = this.type
+    const schema = type.schema
+    const entries = schema.entries
+    const names = this.names
+    const optional = this.optional
+    const inherited = this.inherited
+    const reads = this.reads
+    const writes = this.writes
+    const strip = style.unknownFields === 'strip'
+    const hasRules = schema.rules.length > 0
+
+    const readPlain: Decode<P> = (raw: unknown, skip: string | null): P => {
+      const source = raw as Readonly<Record<string, unknown>>
+      let found = 0
+
+      if (strip) {
+        if (
+          Object.hasOwn(source, '__proto__') ||
+          Object.hasOwn(source, 'constructor') ||
+          Object.hasOwn(source, 'prototype')
+        ) {
+          throw new DecoderError('Key is invalid')
+        }
+      } else if (
+        skip !== null &&
+        Object.hasOwn(source, skip) &&
+        source[skip] !== undefined
+      ) {
+        found = 1
+      }
+
+      const record: Record<string, unknown> = {}
+      for (let index = 0; index < names.length; index++) {
+        const name = names[index]
+        const read = reads[index]
+        if (name === undefined || read === undefined) continue
+
+        const value =
+          inherited[index] === true
+            ? Object.hasOwn(source, name)
+              ? source[name]
+              : undefined
+            : source[name]
+        if (strip) {
+          if (value === undefined && optional[index] !== true) {
+            throw new DecoderError('Field is missing')
+          }
+        } else if (value !== undefined) {
+          found += 1
+        } else if (optional[index] !== true) {
+          throw new DecoderError('Field is missing')
+        }
+
+        record[name] = read(value)
+      }
+
+      if (!strip && Object.keys(source).length !== found) {
+        throw new DecoderError('Field is unknown')
+      }
+
+      const packet = type.from(record)
+      if (hasRules) {
+        const reason = schema.breach(packet as object)
+        if (reason !== null) throw new DecoderError(reason)
+      }
+
+      return packet
+    }
+
+    this.plainDecoder = readPlain
+    this.decoder = (raw: unknown, skip: string | null): P => {
+      if (!TreeShape.plain(raw)) throw new DecoderError('Packet is invalid')
+
+      return readPlain(raw, skip)
+    }
+
+    this.encoder = (packet: object, target: Record<string, unknown>): void => {
+      if (hasRules) {
+        const reason = schema.breach(packet)
+        if (reason !== null) throw new EncoderError(reason)
+      }
+
+      const source = packet as Readonly<Record<string, unknown>>
+      for (let index = 0; index < names.length; index++) {
+        const name = names[index]
+        const write = writes[index]
+        if (name === undefined || write === undefined) continue
+
+        const value = write(source[name])
+        const omitNull = entries[index]?.field instanceof OptionalField
+        if (
+          omitNull ? value !== undefined && value !== null : value !== undefined
+        ) {
+          target[name] = value
+        }
+      }
+    }
   }
 
   /**
@@ -1629,6 +1788,128 @@ export class TreeShape<P> {
   }
 
   /**
+   * Builds the ASCII lookup table for base64 decoding
+   */
+  private static buildBase64Table(): Int8Array {
+    const table = new Int8Array(128).fill(-1)
+    const alphabet = TreeShape.base64Alphabet
+    for (let index = 0; index < alphabet.length; index++) {
+      table[alphabet.charCodeAt(index)] = index
+    }
+
+    return table
+  }
+
+  /**
+   * Encodes bytes as standard base64 text
+   * @param bytes raw bytes to encode
+   */
+  private static toBase64(bytes: Uint8Array): string {
+    if (TreeShape.nativeToBase64 !== null) {
+      return TreeShape.nativeToBase64.call(bytes)
+    }
+
+    const length = bytes.length
+    if (length === 0) return ''
+
+    const alphabet = TreeShape.base64Alphabet
+    const chunks: string[] = []
+    let out = ''
+    for (let index = 0; index < length; index += 3) {
+      const first = bytes[index] ?? 0
+      const hasSecond = index + 1 < length
+      const hasThird = index + 2 < length
+      const second = hasSecond ? (bytes[index + 1] ?? 0) : 0
+      const third = hasThird ? (bytes[index + 2] ?? 0) : 0
+      const combined = (first << 16) | (second << 8) | third
+
+      out +=
+        (alphabet[(combined >>> 18) & 0x3f] ?? '') +
+        (alphabet[(combined >>> 12) & 0x3f] ?? '') +
+        (hasSecond ? (alphabet[(combined >>> 6) & 0x3f] ?? '') : '=') +
+        (hasThird ? (alphabet[combined & 0x3f] ?? '') : '=')
+
+      if (out.length >= 4096) {
+        chunks.push(out)
+        out = ''
+      }
+    }
+
+    if (chunks.length === 0) return out
+    if (out.length > 0) chunks.push(out)
+    return chunks.join('')
+  }
+
+  /**
+   * Decodes standard base64 text into bytes
+   * @param text base64 string to decode
+   */
+  private static fromBase64(text: string): Uint8Array {
+    if (TreeShape.nativeFromBase64 !== null) {
+      return TreeShape.nativeFromBase64(text)
+    }
+
+    const length = text.length
+    if (length === 0) return new Uint8Array(0)
+    if (length % 4 !== 0) throw new SyntaxError('Base64 length is invalid')
+
+    const padding = text.endsWith('==') ? 2 : text.endsWith('=') ? 1 : 0
+    const output = new Uint8Array((length / 4) * 3 - padding)
+    const table = TreeShape.base64Table
+    const fullEnd = padding > 0 ? length - 4 : length
+    let write = 0
+
+    for (let index = 0; index < fullEnd; index += 4) {
+      const code0 = text.charCodeAt(index)
+      const code1 = text.charCodeAt(index + 1)
+      const code2 = text.charCodeAt(index + 2)
+      const code3 = text.charCodeAt(index + 3)
+      if ((code0 | code1 | code2 | code3) >= 128) {
+        throw new SyntaxError('Base64 character is invalid')
+      }
+
+      const v0 = table[code0] ?? -1
+      const v1 = table[code1] ?? -1
+      const v2 = table[code2] ?? -1
+      const v3 = table[code3] ?? -1
+      if ((v0 | v1 | v2 | v3) < 0) {
+        throw new SyntaxError('Base64 character is invalid')
+      }
+
+      output[write++] = (v0 << 2) | (v1 >>> 4)
+      output[write++] = ((v1 & 0x0f) << 4) | (v2 >>> 2)
+      output[write++] = ((v2 & 0x03) << 6) | v3
+    }
+
+    if (padding > 0) {
+      const code0 = text.charCodeAt(fullEnd)
+      const code1 = text.charCodeAt(fullEnd + 1)
+      if ((code0 | code1) >= 128) {
+        throw new SyntaxError('Base64 character is invalid')
+      }
+
+      const v0 = table[code0] ?? -1
+      const v1 = table[code1] ?? -1
+      if ((v0 | v1) < 0) {
+        throw new SyntaxError('Base64 character is invalid')
+      }
+
+      output[write++] = (v0 << 2) | (v1 >>> 4)
+      if (padding === 1) {
+        const code2 = text.charCodeAt(fullEnd + 2)
+        if (code2 >= 128) throw new SyntaxError('Base64 character is invalid')
+
+        const v2 = table[code2] ?? -1
+        if (v2 < 0) throw new SyntaxError('Base64 character is invalid')
+
+        output[write] = ((v1 & 0x0f) << 4) | (v2 >>> 2)
+      }
+    }
+
+    return output
+  }
+
+  /**
    * Reads base64 text, refusing text too long for the field before decoding it
    * @param field the bytes field
    */
@@ -1643,7 +1924,7 @@ export class TreeShape<P> {
       if (raw.length > longest) throw new DecoderError('Bytes are too long')
 
       try {
-        return Uint8Array.fromBase64(raw)
+        return TreeShape.fromBase64(raw)
       } catch (cause) {
         throw new DecoderError('Bytes are invalid', { cause })
       }

@@ -4,8 +4,22 @@
   "version": "1.2.0",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "browser": "./src/browser/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./browser": "./src/browser/index.ts",
+    "./browser/binary": "./src/browser/binary/index.ts",
+    "./browser/json": "./src/browser/json/index.ts",
+    "./browser/msgpack": "./src/browser/msgpack/index.ts",
+    "./describe": "./src/describe/index.ts"
   },
+  "sideEffects": [
+    "./src/field/optional/index.ts",
+    "./src/field/fallback/index.ts",
+    "./src/field/transform/index.ts",
+    "./src/describe/index.ts"
+  ],
   "files": [
     "src"
   ],

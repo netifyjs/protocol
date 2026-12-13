@@ -212,6 +212,11 @@ type Entry = {
   readonly name: string
 
   /**
+   * Its packet class
+   */
+  readonly type: SchemaType<object>
+
+  /**
    * Per-packet invalid handling override, or null
    */
   readonly invalid: InvalidOptions | null
@@ -305,6 +310,11 @@ export class XmlProtocol extends TextProtocol {
   private readonly names: Map<string, Entry>
 
   /**
+   * Outbound packet classes by element name
+   */
+  private readonly writeNames: Map<string, unknown>
+
+  /**
    * Packets by class
    */
   private readonly types: Map<unknown, Entry>
@@ -376,6 +386,7 @@ export class XmlProtocol extends TextProtocol {
     super(options, 'null')
 
     this.names = new Map<string, Entry>()
+    this.writeNames = new Map<string, unknown>()
     this.types = new Map<unknown, Entry>()
     this.registered = []
     this.elements = new Map<unknown, XmlShape>()
@@ -446,6 +457,7 @@ export class XmlProtocol extends TextProtocol {
     const shape = TreeShape.of<P>(type, XmlProtocol.style, this.shapes)
     const entry: Entry = {
       name,
+      type,
       invalid: type.schema.invalid,
       openBytes: XmlProtocol.textEncoder.encode(`<${name}>`),
       xml,
@@ -463,7 +475,10 @@ export class XmlProtocol extends TextProtocol {
       if (entry.fastRead !== null) this.hasFastRead = true
     }
 
-    if (writes) this.types.set(type, entry)
+    if (writes) {
+      this.types.set(type, entry)
+      this.writeNames.set(name, type)
+    }
     this.registered.push({ id: name, type, sender })
 
     return this
@@ -595,6 +610,41 @@ export class XmlProtocol extends TextProtocol {
     }
 
     return super.write(packet, target, offset)
+  }
+
+  /**
+   * Packet class read from the XML root element name without parsing fields, or null
+   * @param bytes encoded wire frame
+   */
+  public override packetType(bytes: Uint8Array): unknown {
+    let start = 0
+    const end = bytes.length
+    while (start < end) {
+      const byte = bytes[start] ?? 0
+      if (byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d) {
+        start += 1
+        continue
+      }
+
+      break
+    }
+
+    if (start >= end || bytes[start] !== 0x3c) return null
+
+    const from = start + 1
+    let close = from
+    while (close < end) {
+      const byte = bytes[close] ?? 0
+      if (byte === 0x3e || byte === 0x2f || byte <= 0x20) break
+      if (byte === 0x3c || byte === 0x21 || byte === 0x3f) return null
+
+      close += 1
+    }
+
+    if (close >= end || close === from) return null
+
+    const name = XmlProtocol.utf8Slice.call(bytes, from, close)
+    return this.writeNames.get(name) ?? this.names.get(name)?.type ?? null
   }
 
   /**
@@ -1004,7 +1054,7 @@ export class XmlProtocol extends TextProtocol {
         : `return new make(${args.join(', ')})`,
     )
 
-    const preamble = ['let at = start', 'let depth = 0', ...context.helpers]
+    const preamble = ['let at = start', 'let depth = 2', ...context.helpers]
     return Compiled.build<ByteReader>(
       parameters,
       values,
@@ -1181,7 +1231,9 @@ export class XmlProtocol extends TextProtocol {
           : `if (${value}.length < ${String(field.min)}) return null`
       return [
         `${value} = []`,
+        'depth += 1',
         `while (${XmlProtocol.emitByteCondition(itemOpen)}) {`,
+        `if (depth > ${String(XmlProtocol.deepest)}) return null`,
         maxLine,
         `at += ${String(itemOpen.length)}`,
         `let ${itemVar}`,
@@ -1189,6 +1241,7 @@ export class XmlProtocol extends TextProtocol {
         XmlProtocol.emitByteMatch(itemClose),
         `${value}.push(${itemVar})`,
         '}',
+        'depth -= 1',
         minLine,
       ]
         .filter((line: string): boolean => line.length > 0)
@@ -1219,7 +1272,9 @@ export class XmlProtocol extends TextProtocol {
           : `if (${value}.size < ${String(field.min)}) return null`
       return [
         `${value} = new Set()`,
+        'depth += 1',
         `while (${XmlProtocol.emitByteCondition(itemOpen)}) {`,
+        `if (depth > ${String(XmlProtocol.deepest)}) return null`,
         maxLine,
         `at += ${String(itemOpen.length)}`,
         `let ${itemVar}`,
@@ -1228,6 +1283,7 @@ export class XmlProtocol extends TextProtocol {
         `if (${value}.has(${itemVar})) return null`,
         `${value}.add(${itemVar})`,
         '}',
+        'depth -= 1',
         minLine,
       ]
         .filter((line: string): boolean => line.length > 0)
@@ -1247,6 +1303,7 @@ export class XmlProtocol extends TextProtocol {
         'else if (bytes[at] >= 49 && bytes[at] <= 57) { at += 1; while (at < end && bytes[at] >= 48 && bytes[at] <= 57) at += 1 }',
         'else return null',
         'if (at >= end || bytes[at] !== 0x3c) return null',
+        `if (at - bs_${tag} > 21) return null`,
         `${value} = BigInt(latin1Slice.call(bytes, bs_${tag}, at))`,
         `if (${value} < ${minParam} || ${value} > ${maxParam}) return null`,
       ].join('\n')
@@ -1286,7 +1343,13 @@ export class XmlProtocol extends TextProtocol {
     if (TupleField.is(field)) {
       const itemOpen = XmlProtocol.textEncoder.encode('<item>')
       const itemClose = XmlProtocol.textEncoder.encode('</item>')
-      const steps: string[] = []
+      const steps: string[] =
+        field.items.length > 0
+          ? [
+              `if (depth >= ${String(XmlProtocol.deepest)}) return null`,
+              'depth += 1',
+            ]
+          : []
       const vars: string[] = []
       for (let index = 0; index < field.items.length; index++) {
         const itemField = field.items[index]
@@ -1312,6 +1375,7 @@ export class XmlProtocol extends TextProtocol {
         vars.push(itemVar)
       }
 
+      if (field.items.length > 0) steps.push('depth -= 1')
       steps.push(`${value} = [${vars.join(', ')}]`)
       return steps.join('\n')
     }
@@ -1349,10 +1413,10 @@ export class XmlProtocol extends TextProtocol {
           ? ''
           : `if (${value}.size < ${String(field.min)}) return null`
       return [
-        `if (depth >= ${String(XmlProtocol.deepest)}) return null`,
         `${value} = new Map()`,
-        'depth += 1',
+        'depth += 2',
         `while (${XmlProtocol.emitByteCondition(entryOpen)}) {`,
+        `if (depth > ${String(XmlProtocol.deepest)}) return null`,
         maxLine,
         `at += ${String(entryOpen.length)}`,
         `let ${keyVar}`,
@@ -1365,7 +1429,7 @@ export class XmlProtocol extends TextProtocol {
         `if (${value}.has(${keyVar})) return null`,
         `${value}.set(${keyVar}, ${valVar})`,
         '}',
-        'depth -= 1',
+        'depth -= 2',
         minLine,
       ]
         .filter((line: string): boolean => line.length > 0)

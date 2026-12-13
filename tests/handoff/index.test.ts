@@ -19,6 +19,7 @@ import {
   Closed,
   Field,
   JsonProtocol,
+  Move,
   Moved,
   Opened,
   Packet,
@@ -533,4 +534,219 @@ test('emits Closed once on disconnect during in-flight shard handoff', async ():
   failDeferred.resolve(false)
   await failedChannel.settle()
   expect<readonly (string | null)[]>(failedClosed).toEqual([null])
+})
+
+test('validates Move role, port, host and same-host redirect policy on clients', async (): Promise<void> => {
+  const [first, second, map] = await shards()
+  const serverProtocol = game('server').sharded({ link: first, shards: map })
+  const serverChannel = EmbeddedChannel.of(
+    serverProtocol.codec(),
+    PacketDispatcher.of(),
+  )
+  const serverSession = Session.of(serverChannel)
+
+  expect<() => void>((): void => {
+    serverChannel.writeInbound(
+      Move.of({ host: '127.0.0.1', port: map.portOf(1), token: '0.a' }),
+    )
+  }).toThrow('Move is unexpected')
+  expect<boolean>(serverSession.moving).toBe(false)
+  expect<boolean>(serverChannel.isActive).toBe(false)
+
+  const unsharded = EmbeddedChannel.of(
+    game('client').codec(),
+    PacketDispatcher.of(),
+  )
+  expect<() => void>((): void => {
+    unsharded.writeInbound(
+      Move.of({ host: '127.0.0.1', port: map.portOf(1), token: '0.a' }),
+    )
+  }).toThrow('Move is unexpected')
+  expect<boolean>(Session.of(unsharded).moving).toBe(false)
+
+  const clientProtocol = game('client').sharded()
+  const clientChannel = EmbeddedChannel.of(
+    clientProtocol.codec(),
+    PacketDispatcher.of(),
+  )
+  expect<() => void>((): void => {
+    clientChannel.writeInbound(
+      serverProtocol.encode(Move.of({ host: '', port: 0, token: '0.a' })),
+    )
+  }).toThrow('Move port is invalid')
+  expect<boolean>(Session.of(clientChannel).moving).toBe(false)
+
+  for (const badHost of [
+    'evil.com/path',
+    'user@127.0.0.1',
+    'host name',
+    '127.0.0.1\n',
+    'host?a=1',
+    'host#frag',
+    'bad_host!',
+    '127.0.0.1:9000',
+    '..',
+  ]) {
+    const channel = EmbeddedChannel.of(
+      clientProtocol.codec(),
+      PacketDispatcher.of(),
+    )
+    expect<() => void>((): void => {
+      channel.writeInbound(
+        serverProtocol.encode(
+          Move.of({ host: badHost, port: map.portOf(1), token: '0.a' }),
+        ),
+      )
+    }).toThrow('Move host is invalid')
+    expect<boolean>(Session.of(channel).moving).toBe(false)
+  }
+
+  const crossHostErrors: string[] = []
+  const crossServer = await new ServerBootstrap()
+    .childHandler((channel: Channel): void => {
+      const protocol = game('server').sharded({
+        link: first,
+        shards: map,
+        host: '127.0.0.2',
+      })
+      channel.pipeline
+        .addLast<ChannelHandler>('game', protocol.codec())
+        .addLast<PacketDispatcher<Player>>(
+          'doors',
+          PacketDispatcher.of<Player>().add<Door>(new Door(first.id, [])),
+        )
+    })
+    .bind({ hostname: '127.0.0.1', port: map.portOf(0) })
+  servers.push(crossServer)
+
+  const refusedDone = Promise.withResolvers<undefined>()
+  const blockedClient = new ReconnectingClient(
+    new Bootstrap().handler((channel: Channel): void => {
+      channel.pipeline
+        .addLast<ChannelHandler>('game', game('client').sharded().codec())
+        .addLast<PacketDispatcher>(
+          'traveller',
+          PacketDispatcher.of().add<Traveller>(new Traveller()),
+        )
+        .addLast<ChannelHandler>('catch', {
+          /**
+           * Records the refused cross-host redirect error
+           * @param _context pipeline context
+           * @param error caught failure
+           */
+          exceptionCaught: (_context, error: unknown): void => {
+            crossHostErrors.push(error instanceof Error ? error.message : '')
+            refusedDone.resolve(undefined)
+          },
+        })
+    }),
+    { hostname: '127.0.0.1', port: map.portOf(0) },
+  )
+  clients.push(blockedClient)
+
+  await blockedClient.start()
+  await refusedDone.promise
+  expect<string[]>(crossHostErrors).toContain('Move host is refused')
+  await blockedClient.stop()
+
+  const secondSeen: string[] = []
+  const secondServer = await new ServerBootstrap()
+    .childHandler((channel: Channel): void => {
+      const protocol = game('server').sharded({ link: second, shards: map })
+      channel.pipeline
+        .addLast<ChannelHandler>('game', protocol.codec())
+        .addLast<PacketDispatcher<Player>>(
+          'doors',
+          PacketDispatcher.of<Player>().add<Door>(
+            new Door(second.id, secondSeen),
+          ),
+        )
+    })
+    .bind({ hostname: '127.0.0.2', port: map.portOf(1) })
+  servers.push(secondServer)
+
+  const crossTraveller = new Traveller()
+  const allowedClient = new ReconnectingClient(
+    new Bootstrap().handler((channel: Channel): void => {
+      channel.pipeline
+        .addLast<ChannelHandler>(
+          'game',
+          game('client')
+            .sharded({
+              /**
+               * Explicitly opts into cross-host redirects
+               */
+              allowCrossHostMove: true,
+            })
+            .codec(),
+        )
+        .addLast<PacketDispatcher>(
+          'traveller',
+          PacketDispatcher.of().add<Traveller>(crossTraveller),
+        )
+    }),
+    { hostname: '127.0.0.1', port: map.portOf(0) },
+  )
+  clients.push(allowedClient)
+
+  await allowedClient.start()
+  await crossTraveller.answered.promise
+  expect<string[]>(crossTraveller.seen).toEqual([
+    'opened',
+    'moved',
+    '1 ada: hi',
+  ])
+  expect<string[]>(secondSeen).toEqual(['1 moved ada 7'])
+
+  const [v6First, v6Second, v6Map] = await shards()
+  const v6Seen: string[] = []
+  const v6ServerOne = await new ServerBootstrap()
+    .childHandler((channel: Channel): void => {
+      const protocol = game('server').sharded({
+        link: v6First,
+        shards: v6Map,
+        host: '[::1]',
+      })
+      channel.pipeline
+        .addLast<ChannelHandler>('game', protocol.codec())
+        .addLast<PacketDispatcher<Player>>(
+          'doors',
+          PacketDispatcher.of<Player>().add<Door>(new Door(v6First.id, v6Seen)),
+        )
+    })
+    .bind({ hostname: '::1', port: v6Map.portOf(0) })
+  servers.push(v6ServerOne)
+
+  const v6ServerTwo = await new ServerBootstrap()
+    .childHandler((channel: Channel): void => {
+      const protocol = game('server').sharded({ link: v6Second, shards: v6Map })
+      channel.pipeline
+        .addLast<ChannelHandler>('game', protocol.codec())
+        .addLast<PacketDispatcher<Player>>(
+          'doors',
+          PacketDispatcher.of<Player>().add<Door>(
+            new Door(v6Second.id, v6Seen),
+          ),
+        )
+    })
+    .bind({ hostname: '::1', port: v6Map.portOf(1) })
+  servers.push(v6ServerTwo)
+
+  const v6Traveller = new Traveller()
+  const v6Client = new ReconnectingClient(
+    new Bootstrap().handler((channel: Channel): void => {
+      channel.pipeline
+        .addLast<ChannelHandler>('game', game('client').sharded().codec())
+        .addLast<PacketDispatcher>(
+          'traveller',
+          PacketDispatcher.of().add<Traveller>(v6Traveller),
+        )
+    }),
+    { hostname: '::1', port: v6Map.portOf(0) },
+  )
+  clients.push(v6Client)
+
+  await v6Client.start()
+  await v6Traveller.answered.promise
+  expect<string[]>(v6Traveller.seen).toEqual(['opened', 'moved', '1 ada: hi'])
 })

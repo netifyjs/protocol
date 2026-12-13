@@ -178,11 +178,36 @@ export class FlagsField<T extends string> extends FieldType<FlagMap<T>> {
     }
 
     lines.push('return mask')
-    return Compiled.build<FlagPacker>(
+    const built = Compiled.tryBuild<FlagPacker>(
       [],
       [],
       ['return function pack(value) {', ...lines, '}'].join('\n'),
     )
+    if (built !== null) return built
+
+    const count = names.length
+    return (value: unknown): number => {
+      if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+        return -1
+      }
+
+      const proto: unknown = Object.getPrototypeOf(value)
+      if (proto !== Object.prototype && proto !== null) return -1
+      if (Object.keys(value).length !== count) return -1
+
+      const record = value as Readonly<Record<string, unknown>>
+      let mask = 0
+      for (let index = 0; index < count; index++) {
+        const name = names[index]
+        if (name === undefined) continue
+
+        const entry = Object.hasOwn(record, name) ? record[name] : undefined
+        if (typeof entry !== 'boolean') return -1
+        if (entry) mask = (mask | ((1 << index) >>> 0)) >>> 0
+      }
+
+      return mask
+    }
   }
 
   /**
@@ -196,10 +221,24 @@ export class FlagsField<T extends string> extends FieldType<FlagMap<T>> {
       const bit = String((1 << index) >>> 0)
       return `${Compiled.key(name)}: ((mask & ${bit}) !== 0)`
     })
-    return Compiled.build<FlagUnpacker<T>>(
+    const built = Compiled.tryBuild<FlagUnpacker<T>>(
       [],
       [],
       `return function unpack(mask) { return { ${props.join(', ')} } }`,
     )
+    if (built !== null) return built
+
+    const count = names.length
+    return (mask: number): FlagMap<T> => {
+      const target: Record<string, boolean> = {}
+      for (let index = 0; index < count; index++) {
+        const name = names[index]
+        if (name === undefined) continue
+
+        target[name] = (mask & ((1 << index) >>> 0)) !== 0
+      }
+
+      return target as FlagMap<T>
+    }
   }
 }

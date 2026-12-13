@@ -1,4 +1,4 @@
-import { DecoderError } from '@netifyjs/netify'
+import { DecoderError } from '@netifyjs/netify/errors'
 
 import { FieldType } from '../base/index.ts'
 import type { Rule } from '../rule/index.ts'

@@ -7,7 +7,6 @@ import {
   WebSocketChannel,
   WebSocketHandshakeComplete,
   type Channel,
-  type ConnectOptions,
   type HandlerContext,
 } from '@netifyjs/netify'
 
@@ -89,6 +88,11 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
    * Reusable byte buffer for synchronous RPC request decoding
    */
   private static readonly rpcBuffer: ByteBuf = ByteBuf.wrap(new Uint8Array(0))
+
+  /**
+   * Pattern matching permitted characters in a shard redirect hostname
+   */
+  private static readonly validMoveHost: RegExp = /^[A-Za-z0-9.:\-[\]]+$/
 
   /**
    * Handlers by packet class
@@ -695,6 +699,8 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     session: Session<U>,
     request: RpcRequest,
   ): void {
+    if (session.address !== null && session.peer === null) return
+
     const protocol = session.protocol
     const terms = protocol?.calls ?? null
     if (protocol === null || terms === null) {
@@ -1164,43 +1170,137 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
    * @param move where to go
    */
   private follow(context: HandlerContext, session: Session, move: Move): void {
-    session.leave()
+    const handoff = session.handoff
+    if (handoff?.role !== 'client') {
+      PacketDispatcher.hangUp(context, session, new Error('Move is unexpected'))
+      return
+    }
 
-    const listened = this.events.has(Move)
-    if (listened) this.emit(context, session, move)
+    if (!Number.isInteger(move.port) || move.port < 1 || move.port > 65535) {
+      PacketDispatcher.hangUp(
+        context,
+        session,
+        new Error('Move port is invalid'),
+      )
+      return
+    }
+
+    const explicitHost =
+      move.host.length > 0 ? PacketDispatcher.normaliseHost(move.host) : ''
+    if (explicitHost === null) {
+      PacketDispatcher.hangUp(
+        context,
+        session,
+        new Error('Move host is invalid'),
+      )
+      return
+    }
 
     const client = ReconnectingClient.of(session.channel)
     if (client === null) {
-      if (!listened) {
-        PacketDispatcher.hangUp(
-          context,
-          session,
-          new Error('Move needs a reconnecting client'),
-        )
+      session.leave()
+      if (this.events.has(Move)) {
+        this.emit(context, session, move)
+        return
       }
 
+      PacketDispatcher.hangUp(
+        context,
+        session,
+        new Error('Move needs a reconnecting client'),
+      )
       return
     }
 
-    const hostname = PacketDispatcher.hostname(move, client.target)
-    if (hostname === null) {
+    const currentRaw = 'hostname' in client.target ? client.target.hostname : ''
+    const currentHost =
+      currentRaw.length > 0 ? PacketDispatcher.normaliseHost(currentRaw) : null
+    const hostname = explicitHost.length > 0 ? explicitHost : currentHost
+    if (hostname === null || hostname.length === 0) {
       PacketDispatcher.hangUp(context, session, new Error('Move needs a host'))
       return
     }
+
+    if (
+      explicitHost.length > 0 &&
+      !handoff.allowCrossHostMove &&
+      (currentHost === null || explicitHost !== currentHost)
+    ) {
+      PacketDispatcher.hangUp(
+        context,
+        session,
+        new Error('Move host is refused'),
+      )
+      return
+    }
+
+    session.leave()
+    if (this.events.has(Move)) this.emit(context, session, move)
 
     client.attributes.set<string>(Handoff.token, move.token)
     client.redirect({ hostname, port: move.port })
   }
 
   /**
-   * The host a move sends the client to, or null
-   * @param move where to go
-   * @param target where the client is connected now
+   * Validates and canonicalises a redirect hostname without IPv6 brackets, or null
+   * @param host candidate hostname or IP literal
    */
-  private static hostname(move: Move, target: ConnectOptions): string | null {
-    if (move.host !== '') return move.host
+  private static normaliseHost(host: string): string | null {
+    if (host.length === 0 || host.length > 253) return null
+    if (!PacketDispatcher.validMoveHost.test(host)) return null
 
-    return 'hostname' in target ? target.hostname : null
+    let candidate: string
+    if (host.includes(':')) {
+      if (host.startsWith('[')) {
+        if (!host.endsWith(']')) return null
+        candidate = host
+      } else {
+        if (host.includes('[') || host.includes(']')) return null
+        candidate = `[${host}]`
+      }
+    } else {
+      if (host.includes('[') || host.includes(']')) return null
+
+      const labels = host.split('.')
+      for (const label of labels) {
+        if (
+          label.length === 0 ||
+          label.length > 63 ||
+          label.startsWith('-') ||
+          label.endsWith('-')
+        ) {
+          return null
+        }
+      }
+
+      candidate = host
+    }
+
+    let probe: URL
+    try {
+      probe = new URL(`http://${candidate}:80`)
+    } catch {
+      return null
+    }
+
+    if (
+      probe.username.length > 0 ||
+      probe.password.length > 0 ||
+      probe.pathname !== '/' ||
+      probe.search.length > 0 ||
+      probe.hash.length > 0 ||
+      probe.port.length > 0 ||
+      probe.hostname.length === 0
+    ) {
+      return null
+    }
+
+    const resolved = probe.hostname
+    if (resolved.startsWith('[') && resolved.endsWith(']')) {
+      return resolved.slice(1, -1)
+    }
+
+    return resolved
   }
 
   /**

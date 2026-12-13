@@ -132,7 +132,7 @@ export class Packet {
       assigns.push(`this[${Compiled.key(entry.name)}] = ${name}`)
     }
 
-    return Compiled.build<unknown>(
+    return Compiled.tryBuild<unknown>(
       ['prototype'],
       [type.prototype],
       [

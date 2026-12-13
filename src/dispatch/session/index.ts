@@ -17,7 +17,7 @@ import { Hello, Refused, Welcome } from '../../handshake/packets/index.ts'
 import type { Handshake } from '../../handshake/terms/index.ts'
 import type { Protocol } from '../../protocol/index.ts'
 import { RpcReply, RpcRequest } from '../../rpc/packets/index.ts'
-import type { AskOptions } from '../../rpc/terms/index.ts'
+import { Rpc, type AskOptions } from '../../rpc/terms/index.ts'
 
 /**
  * A group that removes a session on disconnect
@@ -704,7 +704,7 @@ export class Session<U = unknown> {
     }
 
     const timeout = options.timeout ?? terms.timeout
-    if (!Number.isFinite(timeout) || timeout <= 0) {
+    if (!Number.isFinite(timeout) || timeout <= 0 || timeout > Rpc.maxTimeout) {
       return Promise.reject(new Error('Timeout is invalid'))
     }
 
@@ -929,7 +929,10 @@ export class Session<U = unknown> {
     if (this.rpcTimer !== null) clearTimeout(this.rpcTimer)
 
     this.rpcNextDeadline = deadline
-    const delay = Math.max(0, Math.ceil(deadline - performance.now()))
+    const delay = Math.min(
+      Rpc.maxTimeout,
+      Math.max(0, Math.ceil(deadline - performance.now())),
+    )
     let sweep = this.rpcSweep
     if (sweep === null) {
       sweep = (): void => {

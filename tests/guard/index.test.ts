@@ -1134,4 +1134,35 @@ test('Guards.for scopes guard and limit decorators to one user type', (): void =
     'Rate is limited',
   ])
   expect<number>(pingHandler.count).toBe(1)
+  expect<string>(MemoryLimitStore.sourceKey('[fe80::1%eth0]')).toBe(
+    'fe80:0:0:0::/64',
+  )
+  expect<string>(MemoryLimitStore.sourceKey('fe80::1%eth0')).toBe(
+    'fe80:0:0:0::/64',
+  )
+  expect<string>(MemoryLimitStore.sourceKey('[fe80::1]')).toBe(
+    'fe80:0:0:0::/64',
+  )
+})
+
+test('evicts quiet keys behind saturated head entries at capacity', (): void => {
+  const capped = new MemoryLimitStore(10)
+
+  for (let index = 0; index < 8; index++) {
+    const key = `blocked-${String(index)}`
+    expect<boolean>(capped.take(key, 1, 60_000)).toBe(true)
+    expect<boolean>(capped.take(key, 1, 60_000)).toBe(false)
+  }
+
+  expect<boolean>(capped.take('quiet-0', 5, 60_000)).toBe(true)
+  expect<boolean>(capped.take('quiet-1', 5, 60_000)).toBe(true)
+
+  expect<boolean>(capped.take('fresh-0', 5, 60_000)).toBe(true)
+  expect<boolean>(capped.take('fresh-1', 5, 60_000)).toBe(true)
+
+  for (let index = 0; index < 8; index++) {
+    expect<boolean>(capped.take(`blocked-${String(index)}`, 1, 60_000)).toBe(
+      false,
+    )
+  }
 })

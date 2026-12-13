@@ -23,6 +23,11 @@ type Utf8Source = {
  */
 export class PacketReader {
   /**
+   * Empty buffer held between reads so incoming buffers are not retained
+   */
+  private static readonly empty: ByteBuf = ByteBuf.allocate(0)
+
+  /**
    * Decodes UTF-8 straight from any Uint8Array
    */
   private static readonly utf8Slice: Utf8Slice = (
@@ -85,8 +90,8 @@ export class PacketReader {
   public constructor(endian: Endian) {
     this.endian = endian
     this.little = endian === 'little'
-    this.input = ByteBuf.allocate(0)
-    this.source = this.input.array
+    this.input = PacketReader.empty
+    this.source = PacketReader.empty.array
     this.base = 0
     this.at = 0
     this.limit = 0
@@ -120,6 +125,18 @@ export class PacketReader {
     this.base = base
     this.at = base + input.readerIndex
     this.limit = base + end
+    this.nesting = 0
+  }
+
+  /**
+   * Releases references to the active buffer after a decode
+   */
+  public reset(): void {
+    this.input = PacketReader.empty
+    this.source = PacketReader.empty.array
+    this.base = 0
+    this.at = 0
+    this.limit = 0
     this.nesting = 0
   }
 

@@ -29,6 +29,11 @@ export type HandoffOptions = {
    * Rate limit store for arrival claims, an in-process store by default
    */
   readonly store?: LimitStore
+
+  /**
+   * Allows client shard redirects to a different host, false by default
+   */
+  readonly allowCrossHostMove?: boolean
 }
 
 /**
@@ -85,11 +90,17 @@ export class Handoff {
   private readonly arrivals: LimitStore
 
   /**
+   * Whether client shard redirects may switch hosts
+   */
+  public readonly allowCrossHostMove: boolean
+
+  /**
    * @param role which end this is
    * @param link the shard's link, or null
    * @param shards ports of every shard, or null
    * @param host host sent with each move
    * @param store arrival rate limit store
+   * @param allowCrossHostMove whether client redirects may switch hosts
    */
   private constructor(
     role: Role,
@@ -97,12 +108,14 @@ export class Handoff {
     shards: ShardMap | null,
     host: string,
     store: LimitStore,
+    allowCrossHostMove: boolean,
   ) {
     this.role = role
     this.link = link
     this.shards = shards
     this.host = host
     this.arrivals = store
+    this.allowCrossHostMove = allowCrossHostMove
   }
 
   /**
@@ -120,6 +133,7 @@ export class Handoff {
       options.shards ?? null,
       options.host ?? '',
       options.store ?? new MemoryLimitStore(),
+      options.allowCrossHostMove === true,
     )
   }
 

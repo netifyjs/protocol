@@ -1,4 +1,4 @@
-import { Quantizer, type QuantizerOptions } from '@netifyjs/netify'
+import { Quantizer, type QuantizerOptions } from '@netifyjs/netify/quantizer'
 
 import { FieldType } from '../base/index.ts'
 import type { Rule } from '../rule/index.ts'
