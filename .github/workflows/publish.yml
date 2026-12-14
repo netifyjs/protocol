@@ -48,16 +48,32 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: protocol
+
+      - uses: actions/checkout@v4
+        with:
+          repository: netifyjs/netify
+          path: netify
 
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version-file: .tool-versions
+          bun-version-file: protocol/.tool-versions
+
+      - name: Link Netify
+        working-directory: netify
+        run: bun link
+
+      - run: bun install --frozen-lockfile
+        working-directory: protocol
 
       - run: bun publish --tag latest
+        working-directory: protocol
         env:
           NPM_CONFIG_TOKEN: ${{ secrets.NPM_TOKEN }}
 
-      - run: >-
+      - working-directory: protocol
+        run: >-
           gh release create "v${{ needs.version.outputs.version }}"
           --target "${GITHUB_SHA}"
           --title "v${{ needs.version.outputs.version }}"
