@@ -42,10 +42,16 @@ export type {
   BigIntOptions,
   BrowserAskOptions,
   BrowserCloseEvent,
+  BrowserDelimiter,
+  BrowserFormat,
+  BrowserHandshakeOptions,
   BrowserMessageEvent,
   BrowserReconnectOptions,
+  BrowserRole,
+  BrowserRpcOptions,
   BrowserSocket,
   BrowserSocketConstructor,
+  BrowserWire,
   BytesOptions,
   CustomOptions,
   DateOptions,
@@ -91,24 +97,14 @@ export {
   BrowserBinaryWriter,
 } from './binary/codec/index.ts'
 export type { BrowserEndian } from './binary/codec/index.ts'
+export { BrowserBinaryProtocol } from './binary/protocol/index.ts'
+export type { BrowserBinaryOptions } from './binary/protocol/index.ts'
+export { BrowserJsonProtocol } from './json/protocol/index.ts'
+export type { BrowserJsonOptions } from './json/protocol/index.ts'
 export {
   BrowserMessagePackReader,
   BrowserMessagePackWriter,
 } from './msgpack/codec/index.ts'
-export {
-  BrowserBinaryProtocol,
-  BrowserJsonProtocol,
-  BrowserMessagePackProtocol,
-  BrowserProtocol,
-} from './wire/index.ts'
-export type {
-  BrowserBinaryOptions,
-  BrowserDelimiter,
-  BrowserFormat,
-  BrowserHandshakeOptions,
-  BrowserJsonOptions,
-  BrowserMessagePackOptions,
-  BrowserRole,
-  BrowserRpcOptions,
-  BrowserWire,
-} from './wire/index.ts'
+export { BrowserMessagePackProtocol } from './msgpack/protocol/index.ts'
+export type { BrowserMessagePackOptions } from './msgpack/protocol/index.ts'
+export { BrowserProtocol } from './wire/index.ts'

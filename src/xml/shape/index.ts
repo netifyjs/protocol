@@ -125,7 +125,7 @@ export class XmlShape {
    * Characters XML 1.0 can't carry
    */
   private static readonly forbidden: RegExp =
-    // eslint-disable-next-line no-control-regex
+    /* eslint-disable-next-line no-control-regex */
     /[\u0000-\u0008\u000b\u000c\u000e-\u001f￾￿]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/
 
   /**

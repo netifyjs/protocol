@@ -14,7 +14,12 @@ import {
   Packet,
   Session,
   SessionRegistry,
+  type SessionLink,
 } from '../../src/index.ts'
+import { RegistryFrame } from '../../src/registry/frame/index.ts'
+import { LocalSessions } from '../../src/registry/local/index.ts'
+import { RemotePresence } from '../../src/registry/remote/index.ts'
+import { RegistrySync } from '../../src/registry/sync/index.ts'
 
 /**
  * Direct message delivered through SessionRegistry
@@ -511,5 +516,83 @@ test('breaks simultaneous duplicate ties deterministically, preserves pipeline h
     await registry1.close()
     await link0.close()
     await link1.close()
+  }
+})
+
+test('evicts every displaced session on snapshot even if onEvict throws and rejects plain UDP senders', async (): Promise<void> => {
+  const protocol = JsonProtocol.of().add<Whisper>('whisper', Whisper)
+  const evicted: string[] = []
+  const local = new LocalSessions<string>(
+    0,
+    64,
+    (_session: Session<string>, id: string): void => {
+      evicted.push(id)
+      if (id === 'alice') throw new Error('Evict callback failed')
+    },
+    (): boolean => true,
+  )
+  const fakeLink = {
+    id: 1,
+    isOpen: true,
+    has: (shard: number): boolean => shard === 2,
+    send: (): boolean => true,
+  } as unknown as ShardLink
+  const sync = new RegistrySync<string>(
+    fakeLink,
+    protocol,
+    true,
+    'netify:registry:evict',
+    local,
+    new RemotePresence(0),
+    new RegistryFrame(64),
+    new Set<number>([2]),
+    (): void => undefined,
+  )
+
+  const alice = Session.of<string>(EmbeddedChannel.of(protocol.codec()))
+  const bob = Session.of<string>(EmbeddedChannel.of(protocol.codec()))
+  local.bind('alice', alice)
+  local.bind('bob', bob)
+
+  expect<() => void>((): void => {
+    sync.applySnapshot(2, [
+      ['alice', 10],
+      ['bob', 10],
+    ])
+  }).toThrow('Evict callback failed')
+
+  expect<string[]>(evicted).toEqual(['alice', 'bob'])
+  expect<boolean>(alice.active).toBe(false)
+  expect<boolean>(bob.active).toBe(false)
+  expect<number>(local.size).toBe(0)
+
+  const registry = SessionRegistry.of<string>()
+  try {
+    const udpChannel = EmbeddedChannel.of()
+    const noopLink: SessionLink = {
+      /**
+       * Ignores outbound packets
+       */
+      deliver: (): void => undefined,
+    }
+    const udpSession = Session.sender<string>(
+      udpChannel,
+      {
+        /**
+         * Loopback host
+         */
+        hostname: '127.0.0.1',
+        /**
+         * Ephemeral port
+         */
+        port: 4123,
+      },
+      noopLink,
+      protocol,
+    )
+    expect<boolean>(registry.register('udp-user', udpSession)).toBe(false)
+    expect<number>(registry.size).toBe(0)
+  } finally {
+    await registry.close()
   }
 })

@@ -239,10 +239,15 @@ export class MemoryLimitStore implements LimitStore {
     const start = due > now ? due : now
     if (start - now > ceiling) {
       if (existing !== undefined) {
-        this.due.delete(key)
-        this.due.set(key, existing)
-        this.blocked.add(key)
-        this.quiet.delete(key)
+        if (this.due.size >= this.maxEntries >>> 1) {
+          this.due.delete(key)
+          this.due.set(key, existing)
+        }
+
+        if (!this.blocked.has(key)) {
+          this.blocked.add(key)
+          this.quiet.delete(key)
+        }
       }
 
       return false
@@ -251,15 +256,23 @@ export class MemoryLimitStore implements LimitStore {
     const next = start + emission
     const saturated = next - now > window - interval + Clock.slack
     if (existing !== undefined) {
-      this.due.delete(key)
+      const pressured = this.due.size >= this.maxEntries >>> 1
+      if (pressured) this.due.delete(key)
+
       this.due.set(key, next)
       if (saturated) {
-        this.blocked.add(key)
-        this.quiet.delete(key)
+        if (!this.blocked.has(key)) {
+          this.blocked.add(key)
+          this.quiet.delete(key)
+        }
       } else {
-        this.blocked.delete(key)
-        this.quiet.delete(key)
-        this.quiet.add(key)
+        const wasBlocked = this.blocked.size > 0 && this.blocked.delete(key)
+        if (wasBlocked) {
+          this.quiet.add(key)
+        } else if (pressured) {
+          this.quiet.delete(key)
+          this.quiet.add(key)
+        }
       }
 
       return true

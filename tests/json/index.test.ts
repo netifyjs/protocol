@@ -4,6 +4,7 @@ import {
   ByteBuf,
   Channel,
   EmbeddedChannel,
+  Runtime,
   WebSocketBootstrap,
   type WebSocketChannel,
 } from '@netifyjs/netify'
@@ -22,6 +23,7 @@ import {
   type TextCodec,
   type TextFrameCodec,
 } from '../../src/index.ts'
+import { JsonByteReader } from '../../src/json/read/compiler/index.ts'
 import {
   Chat,
   Sample,
@@ -604,4 +606,81 @@ test('caps huge bigint strings and enforces container nesting depth in JSON byte
   expect<() => object>((): object =>
     deepProtocol.decodeBytes(deepTuple, 0, deepTuple.length),
   ).toThrow('Packet is too deep')
+})
+
+test('decodes 16-digit safe integers on the JSON byte reader fast path', (): void => {
+  /**
+   * Packet holding 16-digit safe integer values and map keys
+   * @class
+   */
+  class SafeIntegerPacket extends Packet.of({
+    /**
+     * Signed safe integer
+     */
+    signed: Field.varint(),
+    /**
+     * Unsigned safe integer
+     */
+    unsigned: Field.varuint(),
+    /**
+     * Map keyed by signed safe integers
+     */
+    table: Field.map(Field.varint(), Field.uint8()),
+  }) {}
+
+  const protocol = JsonProtocol.of({
+    /**
+     * Frame size limit
+     */
+    maxFrameLength: 1024,
+  }).add<SafeIntegerPacket>('safe', SafeIntegerPacket)
+  const fastReader = JsonByteReader.compile<SafeIntegerPacket>(
+    SafeIntegerPacket,
+    Runtime.current.bytes,
+  )
+  if (fastReader === null) throw new Error('Expected compiled JSON byte reader')
+
+  const encoder = new TextEncoder()
+  const maxSafe = 9_007_199_254_740_991
+  const minSafe = -9_007_199_254_740_991
+
+  const validJson = `{"type":"safe","signed":${String(minSafe)},"unsigned":${String(maxSafe)},"table":{"${String(minSafe)}":1,"${String(maxSafe)}":2}}`
+  const validBytes = encoder.encode(validJson)
+  const bodyStart = '{"type":"safe"'.length
+
+  const fastDecoded = fastReader(
+    validBytes,
+    bodyStart,
+    validBytes.length,
+  ) as SafeIntegerPacket | null
+  expect<boolean>(fastDecoded !== null).toBe(true)
+  expect<number | undefined>(fastDecoded?.signed).toBe(minSafe)
+  expect<number | undefined>(fastDecoded?.unsigned).toBe(maxSafe)
+  expect<number | undefined>(fastDecoded?.table.get(minSafe)).toBe(1)
+  expect<number | undefined>(fastDecoded?.table.get(maxSafe)).toBe(2)
+
+  const roundTrip = protocol.decodeBytes(
+    validBytes,
+    0,
+    validBytes.length,
+  ) as SafeIntegerPacket
+  expect<number>(roundTrip.signed).toBe(minSafe)
+  expect<number>(roundTrip.unsigned).toBe(maxSafe)
+  expect<number | undefined>(roundTrip.table.get(minSafe)).toBe(1)
+  expect<number | undefined>(roundTrip.table.get(maxSafe)).toBe(2)
+
+  const overflowCases = [
+    `{"type":"safe","signed":9007199254740992,"unsigned":1,"table":{}}`,
+    `{"type":"safe","signed":-9007199254740992,"unsigned":1,"table":{}}`,
+    `{"type":"safe","signed":1,"unsigned":9007199254740992,"table":{}}`,
+    `{"type":"safe","signed":1,"unsigned":1,"table":{"9007199254740992":1}}`,
+    `{"type":"safe","signed":1,"unsigned":1,"table":{"-9007199254740992":1}}`,
+  ]
+  for (const payload of overflowCases) {
+    const bytes = encoder.encode(payload)
+    expect<unknown>(fastReader(bytes, bodyStart, bytes.length)).toBeNull()
+    expect<() => object>((): object =>
+      protocol.decodeBytes(bytes, 0, bytes.length),
+    ).toThrow()
+  }
 })

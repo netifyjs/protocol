@@ -7,6 +7,7 @@ import {
   DeltaTracker,
   Field,
   Packet,
+  Schema,
   type PacketReader,
   type PacketWriter,
 } from '../../src/index.ts'
@@ -689,7 +690,7 @@ test('diffs transformed, union, custom class and bijective collection fields acc
   expect<boolean>(changedCustomSet !== null).toBe(true)
 })
 
-test('validates fields once in encodeDiff and skips unchanged fields on trusted apply', (): void => {
+test('skips unchanged fields on trusted encodeDiff and apply while validating untrusted inputs', (): void => {
   let aChecks = 0
   let bChecks = 0
   let ruleChecks = 0
@@ -737,8 +738,18 @@ test('validates fields once in encodeDiff and skips unchanged fields on trusted 
   const patch = codec.encodeDiff(base, next)
   if (patch === null) throw new Error('Expected delta patch')
   expect<number>(aChecks).toBe(1)
-  expect<number>(bChecks).toBe(1)
+  expect<number>(bChecks).toBe(0)
   expect<number>(ruleChecks).toBe(1)
+
+  expect<() => Uint8Array | null>((): Uint8Array | null =>
+    codec.encodeDiff(base, PairState.of({ a: 80, b: 50 })),
+  ).toThrow(EncoderError)
+
+  const plainBase = { a: 10, b: 500 } as unknown as PairState
+  const plainNext = { a: 20, b: 500 } as unknown as PairState
+  expect<() => Uint8Array | null>((): Uint8Array | null =>
+    codec.encodeDiff(plainBase, plainNext),
+  ).toThrow(EncoderError)
 
   aChecks = 0
   bChecks = 0
@@ -750,8 +761,242 @@ test('validates fields once in encodeDiff and skips unchanged fields on trusted 
   expect<number>(bChecks).toBe(0)
   expect<number>(ruleChecks).toBe(1)
 
-  const plainBase = { a: 10, b: 500 } as unknown as PairState
   expect<() => PairState>((): PairState =>
     codec.apply(plainBase, patch),
   ).toThrow(DecoderError)
+})
+
+test('rejects cyclic or overly deep graphs in encodeDiff without stack overflow', (): void => {
+  /**
+   * Self-referencing node for recursive delta equality tests
+   * @class
+   */
+  class ChainNode {
+    /**
+     * Wire schema populated below for recursion
+     */
+    public static schema: Schema = Schema.of({})
+
+    /**
+     * Optional child node
+     */
+    public next: ChainNode | null
+
+    /**
+     * @param next child node
+     */
+    public constructor(next: ChainNode | null) {
+      this.next = next
+    }
+
+    /**
+     * Builds a node from decoded fields
+     * @param values decoded fields
+     */
+    public static from(values: Readonly<Record<string, unknown>>): ChainNode {
+      return new ChainNode((values['next'] as ChainNode | null) ?? null)
+    }
+  }
+  ChainNode.schema = Schema.of({
+    /**
+     * Next link in the chain
+     */
+    next: Field.packet<ChainNode>(ChainNode).optional(),
+  })
+
+  const codec = DeltaCodec.of<ChainNode>(ChainNode)
+  const leftCycle = new ChainNode(null)
+  const rightCycle = new ChainNode(null)
+  leftCycle.next = leftCycle
+  rightCycle.next = rightCycle
+
+  expect<() => Uint8Array | null>((): Uint8Array | null =>
+    codec.encodeDiff(leftCycle, rightCycle),
+  ).toThrow(EncoderError)
+
+  let leftDeep = new ChainNode(null)
+  let rightDeep = new ChainNode(null)
+  for (let index = 0; index < 270; index++) {
+    leftDeep = new ChainNode(leftDeep)
+    rightDeep = new ChainNode(rightDeep)
+  }
+
+  expect<() => Uint8Array | null>((): Uint8Array | null =>
+    codec.encodeDiff(leftDeep, rightDeep),
+  ).toThrow(EncoderError)
+
+  const shallowLeft = new ChainNode(new ChainNode(null))
+  const shallowRight = new ChainNode(new ChainNode(null))
+  expect<Uint8Array | null>(
+    codec.encodeDiff(shallowLeft, shallowRight),
+  ).toBeNull()
+})
+
+test('caches TransformField encoding in encodeDiff and matches projected collections', (): void => {
+  let encodesForNext = 0
+  let trackedTarget: OpaqueValue | null = null
+
+  /**
+   * State exercising transform encoding count and projected sets and maps
+   * @class
+   */
+  class ProjectedState extends Packet.of({
+    /**
+     * Transformed integer with packet rule
+     */
+    score: Field.uint16({
+      /**
+       * Upper bound on wire value
+       */
+      max: 100,
+    })
+      .transform<OpaqueValue>({
+        /**
+         * Encodes opaque value into uint16
+         * @param value opaque instance
+         */
+        encode: (value: OpaqueValue): number => {
+          if (value === trackedTarget) encodesForNext += 1
+
+          const points = value.read()
+          if (points < 0) throw new RangeError('Score is negative')
+
+          return points
+        },
+        /**
+         * Restores opaque value from uint16
+         * @param wire decoded integer
+         */
+        decode: (wire: number): OpaqueValue => new OpaqueValue(wire),
+      })
+      .check((value: OpaqueValue): string | null =>
+        value.read() % 2 === 0 ? null : 'Score must be even',
+      ),
+    /**
+     * Quantised coordinate set
+     */
+    coords: Field.set(
+      Field.quantized({
+        /**
+         * Lower bound
+         */
+        min: 0,
+        /**
+         * Upper bound
+         */
+        max: 100,
+        /**
+         * Bit precision
+         */
+        bits: 8,
+      }),
+    ),
+    /**
+     * Timestamp map keyed by slot id
+     */
+    timeline: Field.map(Field.uint16(), Field.date()),
+    /**
+     * Flag map keyed by slot id
+     */
+    statuses: Field.map(
+      Field.uint16(),
+      Field.flags(['active', 'alert'] as const),
+    ),
+  }) {}
+
+  const codec = DeltaCodec.of<ProjectedState>(ProjectedState)
+  const t1 = new Date(1_700_000_000_000)
+  const t2 = new Date(1_700_000_005_000)
+  const base = ProjectedState.of({
+    score: new OpaqueValue(10),
+    coords: new Set<number>([0.0001, 0.0002, 50]),
+    timeline: new Map<number, Date>([
+      [1, t1],
+      [2, t2],
+    ]),
+    statuses: new Map<
+      number,
+      { readonly active: boolean; readonly alert: boolean }
+    >([
+      [1, { active: true, alert: false }],
+      [2, { active: false, alert: true }],
+    ]),
+  })
+
+  const updatedScore = new OpaqueValue(24)
+  trackedTarget = updatedScore
+  encodesForNext = 0
+  const changedScore = codec.encodeDiff(
+    base,
+    codec.merge(base, { score: updatedScore }),
+  )
+  if (changedScore === null) throw new Error('Expected score patch')
+  expect<number>(encodesForNext).toBe(1)
+  expect<number>(codec.apply(base, changedScore).score.read()).toBe(24)
+
+  trackedTarget = base.score
+  encodesForNext = 0
+  expect<Uint8Array | null>(codec.encodeDiff(base, base)).toBeNull()
+  expect<number>(encodesForNext).toBe(0)
+
+  expect<() => Uint8Array | null>((): Uint8Array | null =>
+    codec.encodeDiff(base, codec.merge(base, { score: new OpaqueValue(-5) })),
+  ).toThrow(EncoderError)
+  expect<() => Uint8Array | null>((): Uint8Array | null =>
+    codec.encodeDiff(base, codec.merge(base, { score: new OpaqueValue(200) })),
+  ).toThrow(EncoderError)
+  expect<() => Uint8Array | null>((): Uint8Array | null =>
+    codec.encodeDiff(base, codec.merge(base, { score: new OpaqueValue(13) })),
+  ).toThrow(EncoderError)
+
+  const equivalent = ProjectedState.of({
+    score: new OpaqueValue(10),
+    coords: new Set<number>([50, 0.0001, 0.0003]),
+    timeline: new Map<number, Date>([
+      [2, new Date(1_700_000_005_000)],
+      [1, new Date(1_700_000_000_000)],
+    ]),
+    statuses: new Map<
+      number,
+      { readonly active: boolean; readonly alert: boolean }
+    >([
+      [2, { active: false, alert: true }],
+      [1, { active: true, alert: false }],
+    ]),
+  })
+  expect<Uint8Array | null>(codec.encodeDiff(base, equivalent)).toBeNull()
+
+  const differentMultiplicity = codec.merge(base, {
+    coords: new Set<number>([0.0001, 50, 50.0001]),
+  })
+  expect<boolean>(codec.encodeDiff(base, differentMultiplicity) !== null).toBe(
+    true,
+  )
+
+  const changedTimeline = codec.merge(base, {
+    timeline: new Map<number, Date>([
+      [1, new Date(1_700_000_009_000)],
+      [2, new Date(1_700_000_005_000)],
+    ]),
+  })
+  const timelinePatch = codec.encodeDiff(base, changedTimeline)
+  if (timelinePatch === null) throw new Error('Expected timeline patch')
+  expect<number | undefined>(
+    codec.apply(base, timelinePatch).timeline.get(1)?.getTime(),
+  ).toBe(1_700_000_009_000)
+
+  const changedStatuses = codec.merge(base, {
+    statuses: new Map<
+      number,
+      { readonly active: boolean; readonly alert: boolean }
+    >([
+      [1, { active: true, alert: true }],
+      [2, { active: false, alert: true }],
+    ]),
+  })
+  const statusesPatch = codec.encodeDiff(base, changedStatuses)
+  if (statusesPatch === null) throw new Error('Expected statuses patch')
+  expect<boolean | undefined>(
+    codec.apply(base, statusesPatch).statuses.get(1)?.alert,
+  ).toBe(true)
 })

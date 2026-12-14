@@ -1436,6 +1436,9 @@ test('rejects invalid URLs, shard redirects, TLS downgrades, bad options and mal
   expect<() => unknown>((): unknown => binaryReader.bytes(Number.NaN)).toThrow(
     DecoderError,
   )
+  expect<() => void>((): void => {
+    binaryReader.narrow(Number.NaN)
+  }).toThrow(DecoderError)
 
   const msgpackReader = new BrowserMessagePackReader()
   expect<() => unknown>((): unknown =>
@@ -1767,4 +1770,147 @@ test('works under strict CSP, without native base64, and handles nested containe
   const stderr = await new Response(process.stderr).text()
   expect<string>(stderr).toBe('')
   expect<number>(exitCode).toBe(0)
+})
+
+test('guards custom shard resolvers, repeated unsubscribes, flags and trusted types', async (): Promise<void> => {
+  const sockets: FakeSocket[] = []
+  const factory: BrowserSocketConstructor = class extends FakeSocket {
+    /**
+     * @param url target WebSocket URL
+     */
+    public constructor(url: string) {
+      super(url)
+      sockets.push(this)
+    }
+  }
+
+  let resolverCalls = 0
+  let resolvedUrl = 'wss://user:pass@127.0.0.1:4003/game'
+  const shardErrors: string[] = []
+  const shardClient = ProtocolClient.connect('wss://127.0.0.1:4000/game', {
+    /**
+     * JSON protocol with handoff enabled
+     */
+    protocol: BrowserProtocol.json().add<Chat>('chat', Chat).enableHandoff(),
+    /**
+     * Disable reconnects
+     */
+    reconnect: false,
+    /**
+     * Returns controlled shard URLs
+     */
+    resolveShardUrl: (): string => {
+      resolverCalls += 1
+      return resolvedUrl
+    },
+    /**
+     * Fake socket factory
+     */
+    webSocket: factory,
+  })
+  shardClient.onError((error: Error): void => {
+    shardErrors.push(error.message)
+  })
+  sockets[0]?.triggerOpen()
+
+  for (const injected of [
+    '{"type":"_move","host":"evil.example/path","port":4001,"token":"t1"}',
+    '{"type":"_move","host":"user@127.0.0.1","port":4001,"token":"t2"}',
+    '{"type":"_move","host":"127.0.0.1\\r\\n","port":4001,"token":"t3"}',
+  ]) {
+    sockets[0]?.triggerMessage(injected)
+  }
+
+  expect<number>(resolverCalls).toBe(0)
+
+  sockets[0]?.triggerMessage(
+    '{"type":"_move","host":"127.0.0.1","port":4003,"token":"t4"}',
+  )
+  resolvedUrl = 'wss://127.0.0.1:4003/game#frag'
+  sockets[0]?.triggerMessage(
+    '{"type":"_move","host":"127.0.0.1","port":4003,"token":"t5"}',
+  )
+  expect<number>(resolverCalls).toBe(2)
+  expect<number>(sockets.length).toBe(1)
+  expect<string[]>(shardErrors).toEqual([
+    'Shard host is invalid',
+    'Shard host is invalid',
+    'Shard host is invalid',
+    'Shard URL is invalid',
+    'Shard URL is invalid',
+  ])
+
+  const delivered: string[] = []
+  const offFirst = shardClient.on<Chat>(Chat, (packet: Chat): void => {
+    delivered.push(`first:${packet.text}`)
+  })
+  offFirst()
+  shardClient.on<Chat>(Chat, (packet: Chat): void => {
+    delivered.push(`second:${packet.text}`)
+  })
+  offFirst()
+
+  sockets[0]?.triggerMessage('{"type":"chat","room":1,"text":"alive"}')
+  expect<string[]>(delivered).toEqual(['second:alive'])
+  shardClient.close()
+
+  /**
+   * Packet carrying ruled permission flags
+   * @class
+   */
+  class Flagged extends Packet.of({
+    permissions: Field.flags(['read', 'write', 'admin']).check(
+      (
+        value: Readonly<Record<'read' | 'write' | 'admin', boolean>>,
+      ): string | null =>
+        value.admin && !value.read ? 'Admin requires read' : null,
+    ),
+  }) {}
+
+  const binary = BrowserProtocol.binary({ length: 2, opcode: 1 }).add<Flagged>(
+    1,
+    Flagged,
+  )
+  const valid = Flagged.of({
+    permissions: { read: true, write: false, admin: true },
+  })
+  expect<object>(binary.decode(binary.encode(valid))).toEqual(valid)
+  expect<() => unknown>((): unknown =>
+    binary.encode(
+      Flagged.of({
+        permissions: { read: false, write: false, admin: true },
+      }),
+    ),
+  ).toThrow('Admin requires read')
+  expect<() => unknown>((): unknown =>
+    binary.encode(
+      Flagged.of({
+        permissions: {
+          read: true,
+        } as unknown as Readonly<Record<'read' | 'write' | 'admin', boolean>>,
+      }),
+    ),
+  ).toThrow('Flags are invalid')
+
+  const compiledEntry = new URL('../../src/compiled/index.ts', import.meta.url)
+    .pathname
+  const trustedScript = [
+    'Object.defineProperty(globalThis, "trustedTypes", { value: {}, configurable: true })',
+    'const Blocked = function () { throw new TypeError("Requires TrustedScript") }',
+    'Object.defineProperty(globalThis, "Function", { value: Blocked, configurable: true })',
+    `const { Compiled } = await import(${JSON.stringify(compiledEntry)})`,
+    'const built = Compiled.tryBuild([], [], "return () => 1")',
+    'if (built !== null || Compiled.supported()) throw new Error("Expected Trusted Types fallback")',
+  ].join('\n')
+
+  const child = Bun.spawn([Bun.which('bun') ?? 'bun', '-e', trustedScript], {
+    /**
+     * Capture stderr for diagnostic failures
+     */
+    stderr: 'pipe',
+  })
+  const childCode = await child.exited
+  const childStderr = await new Response(child.stderr).text()
+  expect<string>(childStderr).toBe('')
+  expect<number>(childCode).toBe(0)
 })

@@ -1,0 +1,467 @@
+import { Compiled } from '../../../compiled/index.ts'
+import type { FieldType } from '../../../field/base/index.ts'
+import { ChoiceField } from '../../../field/choice/index.ts'
+import { FallbackField } from '../../../field/fallback/index.ts'
+import { ListField } from '../../../field/list/index.ts'
+import { MapField } from '../../../field/map/index.ts'
+import { NestedField } from '../../../field/nested/index.ts'
+import { OptionalField } from '../../../field/optional/index.ts'
+import { SetField } from '../../../field/set/index.ts'
+import { TextField } from '../../../field/text/index.ts'
+import { TupleField } from '../../../field/tuple/index.ts'
+import { UuidField } from '../../../field/uuid/index.ts'
+import { Packet } from '../../../packet/index.ts'
+import type { SchemaType } from '../../../schema/index.ts'
+import { ShapeBytes } from '../bytes/index.ts'
+import { ShapePlan } from '../plan/index.ts'
+import { ShapeReaders } from '../readers/index.ts'
+
+/**
+ * Reads a packet straight off MessagePack map entries, or null
+ */
+type Decode<P> = (bytes: Uint8Array, start: number, end: number) => P | null
+
+/**
+ * Compiles direct schema-order MessagePack decoders
+ * @class
+ */
+export class DecodeCompiler {
+  /**
+   * Compiles a direct decoder for fields in schema order, or null
+   * @param keyBytes pre-encoded key bytes per field
+   * @param type the packet class
+   */
+  public static compile<P>(
+    keyBytes: readonly Uint8Array[],
+    type: SchemaType<P>,
+  ): Decode<P> | null {
+    const schema = type.schema
+    const entries = schema.entries
+    const maker = Packet.maker<P>(type)
+    const plan = new ShapePlan(
+      ['type', 'runtimeBytes', 'Shape', 'Uuid', 'sb', 'sv'],
+      [
+        type,
+        ShapeBytes.runtimeBytes,
+        ShapeBytes,
+        UuidField,
+        ShapeBytes.scratchBytes,
+        ShapeBytes.scratchView,
+      ],
+    )
+    if (maker !== null) plan.bind('make', maker)
+    if (schema.rules.length > 0) plan.bind('schema', schema)
+
+    const steps: string[] = []
+    const fields: string[] = []
+    const args: string[] = []
+
+    for (let index = 0; index < entries.length; index++) {
+      const entry = entries[index]
+      const key = keyBytes[index]
+      if (entry === undefined || key === undefined) return null
+
+      const valueName = `v${String(index)}`
+      const step = DecodeCompiler.emitValue(
+        entry.field,
+        valueName,
+        String(index),
+        plan,
+      )
+      if (step === null) return null
+
+      steps.push(ShapeReaders.emitKeyMatch(key), `let ${valueName}`, step)
+      fields.push(`${Compiled.key(entry.name)}: ${valueName}`)
+      args.push(valueName)
+    }
+
+    steps.push('if (at !== end) return null')
+    const build =
+      maker === null
+        ? `type.from({ ${fields.join(', ')} })`
+        : `new make(${args.join(', ')})`
+    if (schema.rules.length > 0) {
+      steps.push(
+        `const packet = ${build}`,
+        'if (schema.breach(packet) !== null) return null',
+        'return packet',
+      )
+    } else {
+      steps.push(`return ${build}`)
+    }
+
+    const preamble = ['let at = start', 'let depth = 1', ...plan.helpers]
+    return Compiled.build<Decode<P>>(
+      plan.parameters,
+      plan.values,
+      [
+        'return function read(bytes, start, end) {',
+        ...preamble,
+        ...steps,
+        '}',
+      ].join('\n'),
+    )
+  }
+
+  /**
+   * Statements decoding one MessagePack field value into an existing variable, or null
+   * @param field what it holds
+   * @param value target variable name
+   * @param tag suffix for helper variables
+   * @param plan compilation state
+   */
+  private static emitValue(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    plan: ShapePlan,
+  ): string | null {
+    const code = DecodeCompiler.emitValueBody(field, value, tag, plan)
+    if (code === null || field.rules.length === 0) return code
+
+    const ruleParam = `rf_${tag}`
+    plan.bind(ruleParam, field)
+    return `${code}\nif (${ruleParam}.breach(${value}) !== null) return null`
+  }
+
+  /**
+   * Unwrapped decode statements for one MessagePack field value, or null
+   * @param field what it holds
+   * @param value target variable name
+   * @param tag suffix for helper variables
+   * @param plan compilation state
+   */
+  private static emitValueBody(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    plan: ShapePlan,
+  ): string | null {
+    const scalar = ShapeReaders.emitScalar(field, value, tag, plan)
+    if (scalar !== null) return scalar
+
+    if (FallbackField.is(field)) {
+      return DecodeCompiler.emitValue(field.inner, value, `${tag}_d`, plan)
+    }
+
+    if (field instanceof OptionalField) {
+      const inner = DecodeCompiler.emitValue(
+        field.inner,
+        value,
+        `${tag}_o`,
+        plan,
+      )
+      if (inner === null) return null
+
+      return [
+        'if (at >= end) return null',
+        `if (bytes[at] === 0xc0) { ${value} = null; at += 1 } else {`,
+        inner,
+        '}',
+      ].join('\n')
+    }
+
+    if (field instanceof ListField) {
+      const itemVar = `li_${tag}`
+      const inner = DecodeCompiler.emitValue(
+        field.item,
+        itemVar,
+        `${tag}_l`,
+        plan,
+      )
+      if (inner === null) return null
+
+      const lines = [
+        `if (depth >= ${String(ShapeBytes.deepest)}) return null`,
+        'if (at >= end) return null',
+        `const lh_${tag} = bytes[at++]`,
+        `let lc_${tag}`,
+        `if ((lh_${tag} & 0xf0) === 0x90) lc_${tag} = lh_${tag} & 0x0f`,
+        `else if (lh_${tag} === 0xdc) { if (at + 2 > end) return null; lc_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
+        `else if (lh_${tag} === 0xdd) { if (at + 4 > end) return null; lc_${tag} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+        'else return null',
+      ]
+      if (field.min > 0) {
+        lines.push(`if (lc_${tag} < ${String(field.min)}) return null`)
+      }
+
+      if (field.max !== null) {
+        lines.push(`if (lc_${tag} > ${String(field.max)}) return null`)
+      }
+
+      lines.push(
+        `if (lc_${tag} > end - at) return null`,
+        `${value} = new Array(lc_${tag})`,
+        'depth += 1',
+        `for (let idx_${tag} = 0; idx_${tag} < lc_${tag}; idx_${tag}++) {`,
+        `let ${itemVar}`,
+        inner,
+        `${value}[idx_${tag}] = ${itemVar}`,
+        '}',
+        'depth -= 1',
+      )
+      return lines.join('\n')
+    }
+
+    if (field instanceof SetField) {
+      const itemVar = `si_${tag}`
+      const inner = DecodeCompiler.emitValue(
+        field.item,
+        itemVar,
+        `${tag}_s`,
+        plan,
+      )
+      if (inner === null) return null
+
+      const lines = [
+        `if (depth >= ${String(ShapeBytes.deepest)}) return null`,
+        'if (at >= end) return null',
+        `const ah_${tag} = bytes[at++]`,
+        `let ec_${tag}`,
+        `if ((ah_${tag} & 0xf0) === 0x90) ec_${tag} = ah_${tag} & 0x0f`,
+        `else if (ah_${tag} === 0xdc) { if (at + 2 > end) return null; ec_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
+        `else if (ah_${tag} === 0xdd) { if (at + 4 > end) return null; ec_${tag} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+        'else return null',
+      ]
+      if (field.min > 0) {
+        lines.push(`if (ec_${tag} < ${String(field.min)}) return null`)
+      }
+
+      if (field.max !== null) {
+        lines.push(`if (ec_${tag} > ${String(field.max)}) return null`)
+      }
+
+      lines.push(
+        `if (ec_${tag} > end - at) return null`,
+        `${value} = new Set()`,
+        'depth += 1',
+        `for (let idx_${tag} = 0; idx_${tag} < ec_${tag}; idx_${tag}++) {`,
+        `let ${itemVar}`,
+        inner,
+        `if (${value}.has(${itemVar})) return null`,
+        `${value}.add(${itemVar})`,
+        '}',
+        'depth -= 1',
+      )
+      return lines.join('\n')
+    }
+
+    if (TupleField.is(field)) {
+      const length = field.items.length
+      const lines = [
+        `if (depth >= ${String(ShapeBytes.deepest)}) return null`,
+        'if (at >= end) return null',
+        `const th_${tag} = bytes[at++]`,
+        `let tc_${tag}`,
+        `if ((th_${tag} & 0xf0) === 0x90) tc_${tag} = th_${tag} & 0x0f`,
+        `else if (th_${tag} === 0xdc) { if (at + 2 > end) return null; tc_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
+        'else return null',
+        `if (tc_${tag} !== ${String(length)}) return null`,
+        'depth += 1',
+      ]
+      const itemVars: string[] = []
+      for (let index = 0; index < length; index++) {
+        const item = field.items[index]
+        if (item === undefined) continue
+
+        const itemVar = `ti_${tag}_${String(index)}`
+        const inner = DecodeCompiler.emitValue(
+          item,
+          itemVar,
+          `${tag}_t${String(index)}`,
+          plan,
+        )
+        if (inner === null) return null
+
+        lines.push(`let ${itemVar}`, inner)
+        itemVars.push(itemVar)
+      }
+
+      lines.push('depth -= 1', `${value} = [${itemVars.join(', ')}]`)
+      return lines.join('\n')
+    }
+
+    if (field instanceof MapField) {
+      return DecodeCompiler.emitMap(field, value, tag, plan)
+    }
+
+    if (field instanceof NestedField) {
+      return DecodeCompiler.emitNested(field, value, plan)
+    }
+
+    return null
+  }
+
+  /**
+   * Statements decoding a MessagePack map into a Map instance, or null
+   * @param field map field definition
+   * @param value target variable name
+   * @param tag suffix for helper variables
+   * @param plan compilation state
+   */
+  private static emitMap(
+    field: MapField<unknown, unknown>,
+    value: string,
+    tag: string,
+    plan: ShapePlan,
+  ): string | null {
+    if (
+      !(field.key instanceof TextField) &&
+      !ChoiceField.is(field.key) &&
+      !(field.key instanceof UuidField)
+    ) {
+      return null
+    }
+
+    const keyVar = `mk_${tag}`
+    const itemVar = `mv_${tag}`
+    let keyStep: string | null
+    if (field.key instanceof UuidField) {
+      const keyLines = [
+        ShapeReaders.emitReadRawString(keyVar, `${tag}_mk`),
+        `if (!Uuid.isValid(${keyVar})) return null`,
+        `${keyVar} = Uuid.normalise(${keyVar})`,
+      ]
+      if (field.key.rules.length > 0) {
+        const keyRule = `rkf_${tag}`
+        plan.bind(keyRule, field.key)
+        keyLines.push(`if (${keyRule}.breach(${keyVar}) !== null) return null`)
+      }
+
+      keyStep = keyLines.join('\n')
+    } else {
+      keyStep = DecodeCompiler.emitValue(field.key, keyVar, `${tag}_mk`, plan)
+    }
+    if (keyStep === null) return null
+
+    const valStep = DecodeCompiler.emitValue(
+      field.value,
+      itemVar,
+      `${tag}_mv`,
+      plan,
+    )
+    if (valStep === null) return null
+
+    const lines = [
+      `if (depth >= ${String(ShapeBytes.deepest)}) return null`,
+      'if (at >= end) return null',
+      `const mh_${tag} = bytes[at++]`,
+      `let mc_${tag}`,
+      `if ((mh_${tag} & 0xf0) === 0x80) mc_${tag} = mh_${tag} & 0x0f`,
+      `else if (mh_${tag} === 0xde) { if (at + 2 > end) return null; mc_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
+      `else if (mh_${tag} === 0xdf) { if (at + 4 > end) return null; mc_${tag} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+      'else return null',
+    ]
+    if (field.min > 0) {
+      lines.push(`if (mc_${tag} < ${String(field.min)}) return null`)
+    }
+
+    if (field.max !== null) {
+      lines.push(`if (mc_${tag} > ${String(field.max)}) return null`)
+    }
+
+    lines.push(
+      `if (2 * mc_${tag} > end - at) return null`,
+      `${value} = new Map()`,
+      'depth += 1',
+      `for (let idx_${tag} = 0; idx_${tag} < mc_${tag}; idx_${tag}++) {`,
+      `let ${keyVar}`,
+      keyStep,
+      `if (${keyVar} === '__proto__' || ${value}.has(${keyVar})) return null`,
+      `let ${itemVar}`,
+      valStep,
+      `${value}.set(${keyVar}, ${itemVar})`,
+      '}',
+      'depth -= 1',
+    )
+    return lines.join('\n')
+  }
+
+  /**
+   * Statements decoding a nested schema via a reusable helper, or null
+   * @param field nested schema field
+   * @param value target variable name
+   * @param plan compilation state
+   */
+  private static emitNested(
+    field: NestedField<unknown>,
+    value: string,
+    plan: ShapePlan,
+  ): string | null {
+    let helper = plan.helperOf(field.type)
+    if (helper === undefined) {
+      const nestedSchema = field.type.schema
+      if (nestedSchema.entries.length > 0xffff) return null
+
+      const helperId = plan.allocateHelperId()
+      helper = `rn_${String(helperId)}`
+      plan.registerHelper(field.type, helper)
+
+      const nestedMaker = Packet.maker<unknown>(field.type)
+      const typeParam = `nt_${String(helperId)}`
+      const makerParam = `nm_${String(helperId)}`
+      const schemaParam = `ns_${String(helperId)}`
+      plan.bind(typeParam, field.type)
+      if (nestedMaker !== null) plan.bind(makerParam, nestedMaker)
+      if (nestedSchema.rules.length > 0) plan.bind(schemaParam, nestedSchema)
+
+      const count = nestedSchema.entries.length
+      const headerCheck =
+        count <= 15
+          ? `if (at >= end || bytes[at] !== ${String(0x80 | count)}) return null\nat += 1`
+          : `if (at + 3 > end || bytes[at] !== 0xde || bytes[at + 1] !== ${String((count >>> 8) & 0xff)} || bytes[at + 2] !== ${String(count & 0xff)}) return null\nat += 3`
+      const nestedSteps: string[] = [
+        `if (depth >= ${String(ShapeBytes.deepest)}) return null`,
+        headerCheck,
+        'depth += 1',
+      ]
+      const nestedFields: string[] = []
+      const nestedArgs: string[] = []
+      for (let index = 0; index < count; index++) {
+        const entry = nestedSchema.entries[index]
+        if (entry === undefined) continue
+
+        const encodedKey = ShapeBytes.encodeKey(entry.name)
+        if (encodedKey === null) return null
+
+        const fieldVar = `nv_${String(helperId)}_${String(index)}`
+        const step = DecodeCompiler.emitValue(
+          entry.field,
+          fieldVar,
+          `n${String(helperId)}_${String(index)}`,
+          plan,
+        )
+        if (step === null) return null
+
+        nestedSteps.push(
+          ShapeReaders.emitKeyMatch(encodedKey),
+          `let ${fieldVar}`,
+          step,
+        )
+        nestedFields.push(`${Compiled.key(entry.name)}: ${fieldVar}`)
+        nestedArgs.push(fieldVar)
+      }
+
+      const build =
+        nestedMaker === null
+          ? `${typeParam}.from({ ${nestedFields.join(', ')} })`
+          : `new ${makerParam}(${nestedArgs.join(', ')})`
+      if (nestedSchema.rules.length > 0) {
+        nestedSteps.push(
+          'depth -= 1',
+          `const nested = ${build}`,
+          `if (${schemaParam}.breach(nested) !== null) return null`,
+          'return nested',
+        )
+      } else {
+        nestedSteps.push('depth -= 1', `return ${build}`)
+      }
+
+      plan.pushHelper(
+        [`function ${helper}() {`, ...nestedSteps, '}'].join('\n'),
+      )
+    }
+
+    return `${value} = ${helper}()\nif (${value} === null) return null`
+  }
+}

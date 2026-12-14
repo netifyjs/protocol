@@ -14,6 +14,7 @@ import {
   Session,
   SessionResume,
   type ResumeResult,
+  type SessionLink,
 } from '../../src/index.ts'
 
 /**
@@ -466,6 +467,77 @@ test('enforces timer cap, token length bounds, active issue guard, pipeline batc
     expect<number>(resume.parked).toBe(0)
     expect<boolean>(expiredUsers.includes('first-expired')).toBe(true)
     expect<boolean>(expiredUsers.includes('second-expired')).toBe(true)
+  } finally {
+    resume.close()
+  }
+})
+
+test('rejects plain UDP senders and batch-flushes framed WebSocket replays', (): void => {
+  const protocol = JsonProtocol.of().add<EventPacket>('event', EventPacket)
+  const resume = SessionResume.of<string>({
+    /**
+     * Signing secret
+     */
+    secret: '0123456789abcdef-udp-ws-key',
+    /**
+     * Resumption window
+     */
+    ttlMs: 5_000,
+  })
+
+  try {
+    const udpChannel = EmbeddedChannel.of()
+    const noopLink: SessionLink = {
+      /**
+       * Ignores outbound packets
+       */
+      deliver: (): void => undefined,
+    }
+    const udpSession = Session.sender<string>(
+      udpChannel,
+      {
+        /**
+         * Loopback host
+         */
+        hostname: '127.0.0.1',
+        /**
+         * Ephemeral port
+         */
+        port: 4124,
+      },
+      noopLink,
+      protocol,
+    )
+
+    expect<() => string>((): string => resume.issue(udpSession)).toThrow(
+      'Session is not resumable',
+    )
+
+    const source = Session.of<string>(EmbeddedChannel.of(protocol.codec()))
+    const token = resume.issue(source)
+    resume.record(source, encodeEvent(protocol, 'ws-1'))
+    resume.record(source, encodeEvent(protocol, 'ws-2'))
+    resume.record(source, encodeEvent(protocol, 'ws-3'))
+    resume.detach(source)
+
+    const udpAttempt = resume.resume(token, udpSession, 0)
+    expect<boolean>(udpAttempt.ok).toBe(false)
+    if (!udpAttempt.ok) {
+      expect<string>(udpAttempt.reason).toBe('Session is not resumable')
+    }
+
+    expect<number>(resume.parked).toBe(1)
+
+    const inspector = new StreamInspector()
+    const wsChannel = EmbeddedChannel.of(inspector, protocol.websocket())
+    const wsSession = Session.of<string>(wsChannel)
+    const resumed = resume.resume(token, wsSession, 0)
+    expect<boolean>(resumed.ok).toBe(true)
+    if (!resumed.ok) throw new Error('Expected WebSocket resume to succeed')
+
+    expect<number>(resumed.replayed).toBe(3)
+    expect<number>(inspector.writes.length).toBe(3)
+    expect<number>(inspector.flushes).toBe(1)
   } finally {
     resume.close()
   }

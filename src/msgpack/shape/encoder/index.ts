@@ -1,0 +1,382 @@
+import { EncoderError } from '@netifyjs/netify'
+
+import { Compiled } from '../../../compiled/index.ts'
+import type { FieldType } from '../../../field/base/index.ts'
+import { FallbackField } from '../../../field/fallback/index.ts'
+import { ListField } from '../../../field/list/index.ts'
+import { MapField } from '../../../field/map/index.ts'
+import { NestedField } from '../../../field/nested/index.ts'
+import { OptionalField } from '../../../field/optional/index.ts'
+import { SetField } from '../../../field/set/index.ts'
+import { TupleField } from '../../../field/tuple/index.ts'
+import { UuidField } from '../../../field/uuid/index.ts'
+import type { SchemaType } from '../../../schema/index.ts'
+import { ShapeBytes } from '../bytes/index.ts'
+import { ShapePlan } from '../plan/index.ts'
+import { ShapeWriters } from '../writers/index.ts'
+
+/**
+ * Writes a packet's MessagePack body into a target array and says how many bytes it took
+ */
+type Encode = (packet: object, target: Uint8Array, offset: number) => number
+
+/**
+ * Compiles direct MessagePack body encoders for schemas
+ * @class
+ */
+export class EncodeCompiler {
+  /**
+   * Compiles the direct MessagePack body encoder, or null
+   * @param head pre-encoded prefix bytes
+   * @param keyBytes pre-encoded key bytes per field
+   * @param type the packet class
+   */
+  public static compile<P>(
+    head: Uint8Array,
+    keyBytes: readonly Uint8Array[],
+    type: SchemaType<P>,
+  ): Encode | null {
+    const schema = type.schema
+    const entries = schema.entries
+    const plan = new ShapePlan(
+      ['schema', 'Failure', 'Shape', 'Uuid', 'sb', 'sv'],
+      [
+        schema,
+        EncoderError,
+        ShapeBytes,
+        UuidField,
+        ShapeBytes.scratchBytes,
+        ShapeBytes.scratchView,
+      ],
+    )
+    const steps: string[] = [
+      ...(schema.rules.length > 0
+        ? [
+            'const reason = schema.breach(packet)',
+            'if (reason !== null) throw new Failure(reason)',
+          ]
+        : []),
+      ...ShapeWriters.emitCopy(head, plan),
+    ]
+
+    for (let index = 0; index < entries.length; index++) {
+      const entry = entries[index]
+      if (entry === undefined) continue
+
+      const valueName = `v${String(index)}`
+      const step = EncodeCompiler.emitValue(
+        entry.field,
+        valueName,
+        String(index),
+        plan,
+      )
+      if (step === null) return null
+
+      if (index > 0) {
+        const keyBuffer = keyBytes[index]
+        if (keyBuffer === undefined) return null
+
+        steps.push(...ShapeWriters.emitCopy(keyBuffer, plan))
+      }
+
+      steps.push(`const ${valueName} = packet[${Compiled.key(entry.name)}]`)
+      steps.push(step)
+    }
+
+    steps.push('return at - offset')
+
+    const preamble =
+      plan.helpers.length > 0
+        ? ['let at = offset', 'let depth = 0', ...plan.helpers]
+        : ['let at = offset']
+    return Compiled.build<Encode>(
+      plan.parameters,
+      plan.values,
+      [
+        'return function write(packet, target, offset) {',
+        ...preamble,
+        ...steps,
+        '}',
+      ].join('\n'),
+    )
+  }
+
+  /**
+   * Statements validating and writing one MessagePack field value, or null
+   * @param field what it holds
+   * @param value local variable holding the value
+   * @param tag suffix for helper variables
+   * @param plan compilation state
+   */
+  private static emitValue(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    plan: ShapePlan,
+  ): string | null {
+    const code = EncodeCompiler.emitValueBody(field, value, tag, plan)
+    if (code === null || field.rules.length === 0) return code
+
+    const ruleParam = `rf_${tag}`
+    plan.bind(ruleParam, field)
+    return `${code}\nconst rr_${tag} = ${ruleParam}.breach(${value})\nif (rr_${tag} !== null) throw new Failure(rr_${tag})`
+  }
+
+  /**
+   * Unwrapped encode statements for one MessagePack field value, or null
+   * @param field what it holds
+   * @param value local variable holding the value
+   * @param tag suffix for helper variables
+   * @param plan compilation state
+   */
+  private static emitValueBody(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    plan: ShapePlan,
+  ): string | null {
+    const scalar = ShapeWriters.emitScalar(field, value, tag, plan)
+    if (scalar !== null) return scalar
+
+    if (FallbackField.is(field)) {
+      return EncodeCompiler.emitValue(field.inner, value, `${tag}_d`, plan)
+    }
+
+    if (field instanceof OptionalField) {
+      const inner = EncodeCompiler.emitValue(
+        field.inner,
+        value,
+        `${tag}_o`,
+        plan,
+      )
+      if (inner === null) return null
+
+      return `if (${value} === null) { target[at++] = 0xc0 } else {\n${inner}\n}`
+    }
+
+    if (field instanceof ListField) {
+      const itemVar = `li_${tag}`
+      const inner = EncodeCompiler.emitValue(
+        field.item,
+        itemVar,
+        `${tag}_l`,
+        plan,
+      )
+      if (inner === null) return null
+
+      const fieldName = `f_${tag}`
+      plan.bind(fieldName, field)
+      const listChecks = [`!Array.isArray(${value})`]
+      if (field.min > 0) {
+        listChecks.push(`${value}.length < ${String(field.min)}`)
+      }
+
+      if (field.max !== null) {
+        listChecks.push(`${value}.length > ${String(field.max)}`)
+      }
+
+      return [
+        `if (${listChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'List is invalid')`,
+        `const ll_${tag} = ${value}.length`,
+        `if (ll_${tag} < 0x10) { target[at++] = 0x90 | ll_${tag} }`,
+        `else if (ll_${tag} < 0x10000) { target[at++] = 0xdc; target[at++] = ll_${tag} >>> 8; target[at++] = ll_${tag} }`,
+        `else { target[at++] = 0xdd; target[at++] = ll_${tag} >>> 24; target[at++] = ll_${tag} >>> 16; target[at++] = ll_${tag} >>> 8; target[at++] = ll_${tag} }`,
+        `for (let idx_${tag} = 0; idx_${tag} < ll_${tag}; idx_${tag}++) {`,
+        `const ${itemVar} = ${value}[idx_${tag}]`,
+        inner,
+        '}',
+      ].join('\n')
+    }
+
+    if (field instanceof SetField) {
+      const itemVar = `si_${tag}`
+      const inner = EncodeCompiler.emitValue(
+        field.item,
+        itemVar,
+        `${tag}_s`,
+        plan,
+      )
+      if (inner === null) return null
+
+      const fieldName = `f_${tag}`
+      plan.bind(fieldName, field)
+      const setChecks = [`!(${value} instanceof Set)`]
+      if (field.min > 0) setChecks.push(`${value}.size < ${String(field.min)}`)
+      if (field.max !== null) {
+        setChecks.push(`${value}.size > ${String(field.max)}`)
+      }
+
+      return [
+        `if (${setChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Set is invalid')`,
+        `const sl_${tag} = ${value}.size`,
+        `if (sl_${tag} < 0x10) { target[at++] = 0x90 | sl_${tag} }`,
+        `else if (sl_${tag} < 0x10000) { target[at++] = 0xdc; target[at++] = sl_${tag} >>> 8; target[at++] = sl_${tag} }`,
+        `else { target[at++] = 0xdd; target[at++] = sl_${tag} >>> 24; target[at++] = sl_${tag} >>> 16; target[at++] = sl_${tag} >>> 8; target[at++] = sl_${tag} }`,
+        `for (const ${itemVar} of ${value}) {`,
+        inner,
+        '}',
+      ].join('\n')
+    }
+
+    if (TupleField.is(field)) {
+      const length = field.items.length
+      const lines: string[] = [
+        `if (!Array.isArray(${value}) || ${value}.length !== ${String(length)}) throw new Failure('Tuple is invalid')`,
+        ...(length < 0x10
+          ? [`target[at++] = ${String(0x90 | length)}`]
+          : [
+              'target[at++] = 0xdc',
+              `target[at++] = ${String((length >>> 8) & 0xff)}`,
+              `target[at++] = ${String(length & 0xff)}`,
+            ]),
+      ]
+      for (let index = 0; index < length; index++) {
+        const item = field.items[index]
+        if (item === undefined) continue
+
+        const itemVar = `ti_${tag}_${String(index)}`
+        const inner = EncodeCompiler.emitValue(
+          item,
+          itemVar,
+          `${tag}_t${String(index)}`,
+          plan,
+        )
+        if (inner === null) return null
+
+        lines.push(`const ${itemVar} = ${value}[${String(index)}]`, inner)
+      }
+
+      return lines.join('\n')
+    }
+
+    if (field instanceof MapField) {
+      const keyVar = `mk_${tag}`
+      const itemVar = `mv_${tag}`
+      const keyCheck = ShapeWriters.emitCheckMapKey(
+        field.key,
+        keyVar,
+        `${tag}_mk`,
+        plan,
+      )
+      if (keyCheck === null) return null
+
+      const valStep = EncodeCompiler.emitValue(
+        field.value,
+        itemVar,
+        `${tag}_mv`,
+        plan,
+      )
+      if (valStep === null) return null
+
+      const fieldName = `f_${tag}`
+      plan.bind(fieldName, field)
+      const mapChecks = [`!(${value} instanceof Map)`]
+      if (field.min > 0) mapChecks.push(`${value}.size < ${String(field.min)}`)
+      if (field.max !== null) {
+        mapChecks.push(`${value}.size > ${String(field.max)}`)
+      }
+
+      const keyWrite =
+        field.key instanceof UuidField
+          ? `at = Shape.writeString(target, at, Uuid.normalise(${keyVar}))`
+          : `at = Shape.writeString(target, at, typeof ${keyVar} === 'string' ? ${keyVar} : String(${keyVar}))`
+      return [
+        `if (${mapChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Map is invalid')`,
+        `const ml_${tag} = ${value}.size`,
+        `if (ml_${tag} < 0x10) { target[at++] = 0x80 | ml_${tag} }`,
+        `else if (ml_${tag} < 0x10000) { target[at++] = 0xde; target[at++] = ml_${tag} >>> 8; target[at++] = ml_${tag} }`,
+        `else { target[at++] = 0xdf; target[at++] = ml_${tag} >>> 24; target[at++] = ml_${tag} >>> 16; target[at++] = ml_${tag} >>> 8; target[at++] = ml_${tag} }`,
+        `for (const [${keyVar}, ${itemVar}] of ${value}) {`,
+        `if (${keyVar} === '__proto__') throw new Failure('Key is invalid')`,
+        keyCheck,
+        keyWrite,
+        valStep,
+        '}',
+      ].join('\n')
+    }
+
+    if (field instanceof NestedField) {
+      return EncodeCompiler.emitNested(field, value, plan)
+    }
+
+    return null
+  }
+
+  /**
+   * Statements writing a nested schema value via a reusable helper, or null
+   * @param field nested schema field
+   * @param value local variable holding the nested value
+   * @param plan compilation state
+   */
+  private static emitNested(
+    field: NestedField<unknown>,
+    value: string,
+    plan: ShapePlan,
+  ): string | null {
+    let helper = plan.helperOf(field.type)
+    if (helper === undefined) {
+      const nestedSchema = field.type.schema
+      const count = nestedSchema.entries.length
+      if (count > 0xffff) return null
+
+      const helperId = plan.allocateHelperId()
+      helper = `wn_${String(helperId)}`
+      plan.registerHelper(field.type, helper)
+
+      const nestedSteps: string[] = [
+        "if (typeof packet !== 'object' || packet === null) throw new Failure('Packet is invalid')",
+        `if (depth >= ${String(ShapeBytes.deepest)}) throw new Failure('Value is too deep')`,
+        'depth += 1',
+      ]
+      if (nestedSchema.rules.length > 0) {
+        const schemaParam = `ns_${String(helperId)}`
+        plan.bind(schemaParam, nestedSchema)
+        nestedSteps.push(
+          `const nr = ${schemaParam}.breach(packet)`,
+          'if (nr !== null) throw new Failure(nr)',
+        )
+      }
+
+      if (count <= 15) {
+        nestedSteps.push(`target[at++] = ${String(0x80 | count)}`)
+      } else {
+        nestedSteps.push(
+          'target[at++] = 0xde',
+          `target[at++] = ${String((count >>> 8) & 0xff)}`,
+          `target[at++] = ${String(count & 0xff)}`,
+        )
+      }
+
+      for (let index = 0; index < count; index++) {
+        const entry = nestedSchema.entries[index]
+        if (entry === undefined) continue
+
+        const encodedKey = ShapeBytes.encodeKey(entry.name)
+        if (encodedKey === null) return null
+
+        const subKey = Compiled.key(entry.name)
+        const subVar = `nv_${String(helperId)}_${String(index)}`
+        const step = EncodeCompiler.emitValue(
+          entry.field,
+          subVar,
+          `n${String(helperId)}_${String(index)}`,
+          plan,
+        )
+        if (step === null) return null
+
+        nestedSteps.push(
+          `const ${subVar} = packet[${subKey}]`,
+          ...ShapeWriters.emitCopy(encodedKey, plan),
+          step,
+        )
+      }
+
+      nestedSteps.push('depth -= 1')
+      plan.pushHelper(
+        [`function ${helper}(packet) {`, ...nestedSteps, '}'].join('\n'),
+      )
+    }
+
+    return `${helper}(${value})`
+  }
+}

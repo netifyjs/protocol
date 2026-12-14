@@ -3,6 +3,7 @@ import { expect, test } from 'bun:test'
 import { ByteBuf, EmbeddedChannel } from '@netifyjs/netify'
 
 import { Field, Packet, Schema, Session, XmlProtocol } from '../../src/index.ts'
+import { XmlReadCompiler } from '../../src/xml/protocol/bytes/reader/compiler/index.ts'
 import { XmlShape } from '../../src/xml/shape/index.ts'
 import {
   Chat,
@@ -354,4 +355,71 @@ test('caps huge bigint strings and enforces container nesting depth in XML byte 
   expect<() => object>((): object =>
     deepProtocol.decodeBytes(deepMap, 0, deepMap.length),
   ).toThrow('Packet is too deep')
+})
+
+test('decodes 16-digit safe integers on the XML byte reader fast path', (): void => {
+  /**
+   * Packet holding 16-digit safe integer values
+   * @class
+   */
+  class SafeIntegerPacket extends Packet.of({
+    /**
+     * Signed safe integer
+     */
+    signed: Field.varint(),
+    /**
+     * Unsigned safe integer
+     */
+    unsigned: Field.varuint(),
+  }) {}
+
+  const protocol = XmlProtocol.of({
+    /**
+     * Frame size limit
+     */
+    maxFrameLength: 1024,
+  }).add<SafeIntegerPacket>('safe', SafeIntegerPacket)
+  const fastReader = XmlReadCompiler.compile<SafeIntegerPacket>(
+    'safe',
+    SafeIntegerPacket,
+  )
+  if (fastReader === null) throw new Error('Expected compiled XML byte reader')
+
+  const encoder = new TextEncoder()
+  const maxSafe = 9_007_199_254_740_991
+  const minSafe = -9_007_199_254_740_991
+  const openTagLength = '<safe>'.length
+
+  const validXml = `<safe><signed>${String(minSafe)}</signed><unsigned>${String(maxSafe)}</unsigned></safe>`
+  const validBytes = encoder.encode(validXml)
+
+  const fastDecoded = fastReader(
+    validBytes,
+    openTagLength,
+    validBytes.length,
+  ) as SafeIntegerPacket | null
+  expect<boolean>(fastDecoded !== null).toBe(true)
+  expect<number | undefined>(fastDecoded?.signed).toBe(minSafe)
+  expect<number | undefined>(fastDecoded?.unsigned).toBe(maxSafe)
+
+  const roundTrip = protocol.decodeBytes(
+    validBytes,
+    0,
+    validBytes.length,
+  ) as SafeIntegerPacket
+  expect<number>(roundTrip.signed).toBe(minSafe)
+  expect<number>(roundTrip.unsigned).toBe(maxSafe)
+
+  const overflowCases = [
+    '<safe><signed>9007199254740992</signed><unsigned>1</unsigned></safe>',
+    '<safe><signed>-9007199254740992</signed><unsigned>1</unsigned></safe>',
+    '<safe><signed>1</signed><unsigned>9007199254740992</unsigned></safe>',
+  ]
+  for (const payload of overflowCases) {
+    const bytes = encoder.encode(payload)
+    expect<unknown>(fastReader(bytes, openTagLength, bytes.length)).toBeNull()
+    expect<() => object>((): object =>
+      protocol.decodeBytes(bytes, 0, bytes.length),
+    ).toThrow()
+  }
 })

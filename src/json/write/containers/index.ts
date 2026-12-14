@@ -1,0 +1,344 @@
+import type { FieldType } from '../../../field/base/index.ts'
+import { ChoiceField } from '../../../field/choice/index.ts'
+import { ListField } from '../../../field/list/index.ts'
+import { MapField } from '../../../field/map/index.ts'
+import { NestedField } from '../../../field/nested/index.ts'
+import { NumberField } from '../../../field/number/index.ts'
+import { OptionalField } from '../../../field/optional/index.ts'
+import { SetField } from '../../../field/set/index.ts'
+import { TextField } from '../../../field/text/index.ts'
+import { TupleField } from '../../../field/tuple/index.ts'
+import { UuidField } from '../../../field/uuid/index.ts'
+import type { JsonWriteContext } from '../context/index.ts'
+import type { WriteEmitter } from '../emitter/index.ts'
+import { JsonWriteNested } from '../nested/index.ts'
+import type { WritePlan } from '../plan/index.ts'
+
+/**
+ * Emits direct JSON byte sizer and writer plans for container fields
+ * @class
+ */
+export class JsonWriteContainers {
+  /**
+   * Static helper only
+   */
+  private constructor() {
+    return
+  }
+
+  /**
+   * Bound and write plan for one container or nested JSON field, or null
+   * @param field what it holds
+   * @param value local variable holding the value
+   * @param tag suffix for helper variables
+   * @param sizeVar accumulator variable name for bound steps
+   * @param failReturn expression returned on escape fallback
+   * @param context compilation state
+   * @param emitValue recursive field write emitter
+   */
+  public static emit(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    sizeVar: string,
+    failReturn: string,
+    context: JsonWriteContext,
+    emitValue: WriteEmitter,
+  ): WritePlan | null {
+    const fieldName = `f_${tag}`
+    const bindWriteField = (): void => {
+      context.writeParameters.push(fieldName)
+      context.writeValues.push(field)
+    }
+
+    if (field instanceof OptionalField) {
+      const inner = emitValue(
+        field.inner,
+        value,
+        `${tag}_o`,
+        sizeVar,
+        failReturn,
+        context,
+      )
+      if (inner === null) return null
+
+      return {
+        fixed: 0,
+        bound: [
+          `if (${value} === null) { ${sizeVar} += 4 } else {`,
+          `${sizeVar} += ${String(inner.fixed)}`,
+          ...inner.bound,
+          '}',
+        ],
+        write: [
+          `if (${value} === null) { target[at] = 110; target[at + 1] = 117; target[at + 2] = 108; target[at + 3] = 108; at += 4 } else {`,
+          ...inner.write,
+          '}',
+        ],
+      }
+    }
+
+    if (field instanceof ListField) {
+      const itemVar = `li_${tag}`
+      const inner = emitValue(
+        field.item,
+        itemVar,
+        `${tag}_l`,
+        sizeVar,
+        failReturn,
+        context,
+      )
+      if (inner === null) return null
+
+      bindWriteField()
+      const listChecks = [`!Array.isArray(${value})`]
+      if (field.min > 0) {
+        listChecks.push(`${value}.length < ${String(field.min)}`)
+      }
+
+      if (field.max !== null) {
+        listChecks.push(`${value}.length > ${String(field.max)}`)
+      }
+
+      const boundLoop =
+        inner.bound.length === 0
+          ? [`${sizeVar} += ${value}.length * ${String(inner.fixed + 1)}`]
+          : [
+              `${sizeVar} += ${value}.length * ${String(inner.fixed + 1)}`,
+              `for (let bi_${tag} = 0; bi_${tag} < ${value}.length; bi_${tag}++) {`,
+              `const ${itemVar} = ${value}[bi_${tag}]`,
+              ...inner.bound,
+              '}',
+            ]
+      return {
+        fixed: 2,
+        bound: [`if (!Array.isArray(${value})) return -1`, ...boundLoop],
+        write: [
+          `if (${listChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'List is invalid')`,
+          'target[at++] = 0x5b',
+          `for (let idx_${tag} = 0; idx_${tag} < ${value}.length; idx_${tag}++) {`,
+          `if (idx_${tag} > 0) target[at++] = 0x2c`,
+          `const ${itemVar} = ${value}[idx_${tag}]`,
+          ...inner.write,
+          '}',
+          'target[at++] = 0x5d',
+        ],
+      }
+    }
+
+    if (field instanceof SetField) {
+      const itemVar = `si_${tag}`
+      const inner = emitValue(
+        field.item,
+        itemVar,
+        `${tag}_s`,
+        sizeVar,
+        failReturn,
+        context,
+      )
+      if (inner === null) return null
+
+      bindWriteField()
+      const setChecks = [`!(${value} instanceof Set)`]
+      if (field.min > 0) {
+        setChecks.push(`${value}.size < ${String(field.min)}`)
+      }
+
+      if (field.max !== null) {
+        setChecks.push(`${value}.size > ${String(field.max)}`)
+      }
+
+      const boundLoop =
+        inner.bound.length === 0
+          ? [`${sizeVar} += ${value}.size * ${String(inner.fixed + 1)}`]
+          : [
+              `${sizeVar} += ${value}.size * ${String(inner.fixed + 1)}`,
+              `for (const ${itemVar} of ${value}) {`,
+              ...inner.bound,
+              '}',
+            ]
+      return {
+        fixed: 2,
+        bound: [`if (!(${value} instanceof Set)) return -1`, ...boundLoop],
+        write: [
+          `if (${setChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Set is invalid')`,
+          'target[at++] = 0x5b',
+          `let ss_${tag} = false`,
+          `for (const ${itemVar} of ${value}) {`,
+          `if (ss_${tag}) target[at++] = 0x2c; else ss_${tag} = true`,
+          ...inner.write,
+          '}',
+          'target[at++] = 0x5d',
+        ],
+      }
+    }
+
+    if (TupleField.is(field)) {
+      const boundSteps: string[] = [
+        `if (!Array.isArray(${value}) || ${value}.length !== ${String(field.items.length)}) return -1`,
+      ]
+      const writeSteps: string[] = [
+        `if (!Array.isArray(${value}) || ${value}.length !== ${String(field.items.length)}) throw new Failure('Tuple is invalid')`,
+        'target[at++] = 0x5b',
+      ]
+      let tupleFixed = 2 + Math.max(0, field.items.length - 1)
+      for (let index = 0; index < field.items.length; index++) {
+        const itemField = field.items[index]
+        if (itemField === undefined) return null
+
+        const itemVar = `ti_${tag}_${String(index)}`
+        const inner = emitValue(
+          itemField,
+          itemVar,
+          `${tag}_t${String(index)}`,
+          sizeVar,
+          failReturn,
+          context,
+        )
+        if (inner === null) return null
+
+        tupleFixed += inner.fixed
+        if (inner.bound.length > 0) {
+          boundSteps.push(
+            `const ${itemVar} = ${value}[${String(index)}]`,
+            ...inner.bound,
+          )
+        }
+
+        if (index > 0) writeSteps.push('target[at++] = 0x2c')
+        writeSteps.push(
+          `const ${itemVar} = ${value}[${String(index)}]`,
+          ...inner.write,
+        )
+      }
+
+      writeSteps.push('target[at++] = 0x5d')
+      return {
+        fixed: tupleFixed,
+        bound: boundSteps,
+        write: writeSteps,
+      }
+    }
+
+    if (field instanceof MapField) {
+      return JsonWriteContainers.emitMap(
+        field,
+        value,
+        tag,
+        fieldName,
+        sizeVar,
+        failReturn,
+        context,
+        emitValue,
+      )
+    }
+
+    if (field instanceof NestedField) {
+      return JsonWriteNested.emit(
+        field.type,
+        value,
+        tag,
+        sizeVar,
+        failReturn,
+        context,
+        emitValue,
+      )
+    }
+
+    return null
+  }
+
+  /**
+   * Bound and write plan for a JSON object map field, or null
+   * @param field the map field
+   * @param value local variable holding the map
+   * @param tag suffix for helper variables
+   * @param fieldName bound parameter name holding the field
+   * @param sizeVar accumulator variable name for bound steps
+   * @param failReturn expression returned on escape fallback
+   * @param context compilation state
+   * @param emitValue recursive field write emitter
+   */
+  private static emitMap(
+    field: MapField<unknown, unknown>,
+    value: string,
+    tag: string,
+    fieldName: string,
+    sizeVar: string,
+    failReturn: string,
+    context: JsonWriteContext,
+    emitValue: WriteEmitter,
+  ): WritePlan | null {
+    const keyField: FieldType<unknown> = field.key
+    const keyVar = `mk_${tag}`
+    const valVar = `mv_${tag}`
+    const numericKey = field.key instanceof NumberField && field.key.whole
+    if (
+      !(field.key instanceof TextField) &&
+      !(field.key instanceof UuidField) &&
+      !ChoiceField.is(field.key) &&
+      !numericKey
+    ) {
+      return null
+    }
+
+    const keyPlan = emitValue(
+      keyField,
+      keyVar,
+      `${tag}_mk`,
+      sizeVar,
+      failReturn,
+      context,
+    )
+    const valPlan = emitValue(
+      field.value,
+      valVar,
+      `${tag}_mv`,
+      sizeVar,
+      failReturn,
+      context,
+    )
+    if (keyPlan === null || valPlan === null) return null
+
+    context.writeParameters.push(fieldName)
+    context.writeValues.push(field)
+    const mapChecks = [`!(${value} instanceof Map)`]
+    if (field.min > 0) mapChecks.push(`${value}.size < ${String(field.min)}`)
+    if (field.max !== null) {
+      mapChecks.push(`${value}.size > ${String(field.max)}`)
+    }
+
+    const keyQuoteOverhead = numericKey ? 2 : 0
+    const entryFixed = 2 + keyQuoteOverhead + keyPlan.fixed + valPlan.fixed
+    const entryBound =
+      keyPlan.bound.length === 0 && valPlan.bound.length === 0
+        ? [`${sizeVar} += ${value}.size * ${String(entryFixed)}`]
+        : [
+            `${sizeVar} += ${value}.size * ${String(entryFixed)}`,
+            `for (const [${keyVar}, ${valVar}] of ${value}) {`,
+            ...keyPlan.bound,
+            ...valPlan.bound,
+            '}',
+          ]
+    const keyWrite = numericKey
+      ? ['target[at++] = 0x22', ...keyPlan.write, 'target[at++] = 0x22']
+      : keyPlan.write
+    return {
+      fixed: 2,
+      bound: [`if (!(${value} instanceof Map)) return -1`, ...entryBound],
+      write: [
+        `if (${mapChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Map is invalid')`,
+        'target[at++] = 0x7b',
+        `let ms_${tag} = false`,
+        `for (const [${keyVar}, ${valVar}] of ${value}) {`,
+        `if (ms_${tag}) target[at++] = 0x2c; else ms_${tag} = true`,
+        `if (${keyVar} === '__proto__') throw new Failure('Key is invalid')`,
+        ...keyWrite,
+        'target[at++] = 0x3a',
+        ...valPlan.write,
+        '}',
+        'target[at++] = 0x7d',
+      ],
+    }
+  }
+}

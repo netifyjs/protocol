@@ -1,0 +1,168 @@
+import { ByteBuf, EncoderError } from '@netifyjs/netify'
+
+import type { XmlEntry } from '../entry/index.ts'
+
+/**
+ * Direct byte-buffer encoding and reusable scratch storage for XML frames
+ * @class
+ */
+export class XmlDirect {
+  /**
+   * Largest reusable scratch buffer kept on the protocol
+   */
+  private static readonly maxScratch: number = 64 * 1024
+
+  /**
+   * Most bytes a packet takes before its delimiter
+   */
+  private readonly maxFrameLength: number
+
+  /**
+   * Entry found by the last direct measure, or null
+   */
+  private measuredEntry: XmlEntry | null
+
+  /**
+   * Reusable scratch buffer for direct encode calls
+   */
+  private scratch: Uint8Array
+
+  /**
+   * Packet whose last direct write declined, or null
+   */
+  private bypassFor: unknown
+
+  /**
+   * @param maxFrameLength maximum bytes allowed before the frame delimiter
+   */
+  public constructor(maxFrameLength: number) {
+    this.maxFrameLength = maxFrameLength
+    this.measuredEntry = null
+    this.scratch = new Uint8Array(512)
+    this.bypassFor = null
+  }
+
+  /**
+   * Encodes a packet with its delimiter straight into bytes, or null
+   * @param packet what's being sent
+   * @param entry registered packet metadata, or null
+   */
+  public encode(packet: unknown, entry: XmlEntry | null): Uint8Array | null {
+    const bypassed = this.bypassFor === packet
+    this.bypassFor = null
+    if (bypassed) return null
+
+    const fast = entry?.fastBytes ?? null
+    if (fast === null) return null
+
+    const room = fast.bound(packet as object)
+    if (room < 0 || room > 3 * this.maxFrameLength + 64) return null
+
+    const scratch = this.ensureScratch(room)
+    const written = fast.write(packet as object, scratch, 0)
+    if (written < 0) return null
+
+    if (written - 1 > this.maxFrameLength) {
+      throw new EncoderError('Packet is too large')
+    }
+
+    const copy = new Uint8Array(written)
+    ByteBuf.copyBytes(scratch, 0, copy, 0, written)
+    return copy
+  }
+
+  /**
+   * Encodes a packet without its delimiter straight into bytes, or null
+   * @param packet what's being sent
+   * @param entry registered packet metadata, or null
+   */
+  public encodeBody(
+    packet: unknown,
+    entry: XmlEntry | null,
+  ): Uint8Array | null {
+    const fast = entry?.fastBytes ?? null
+    if (fast === null) return null
+
+    const room = fast.bound(packet as object)
+    if (room < 0 || room > 3 * this.maxFrameLength + 64) return null
+
+    const scratch = this.ensureScratch(room)
+    const written = fast.write(packet as object, scratch, 0)
+    if (written <= 0) return null
+
+    const size = written - 1
+    if (size > this.maxFrameLength) {
+      throw new EncoderError('Packet is too large')
+    }
+
+    const copy = new Uint8Array(size)
+    ByteBuf.copyBytes(scratch, 0, copy, 0, size)
+    return copy
+  }
+
+  /**
+   * Upper bound on bytes a direct write needs, or -1
+   * @param packet what's being sent
+   * @param entry registered packet metadata, or null
+   */
+  public measure(packet: unknown, entry: XmlEntry | null): number {
+    const bypassed = this.bypassFor === packet
+    this.bypassFor = null
+    if (!bypassed) {
+      const fast = entry?.fastBytes ?? null
+      if (fast !== null) {
+        const room = fast.bound(packet as object)
+        if (room >= 0 && room <= 3 * this.maxFrameLength + 64) {
+          this.measuredEntry = entry
+          return room
+        }
+      }
+    }
+
+    this.measuredEntry = null
+    return -1
+  }
+
+  /**
+   * Writes a measured packet straight into a target array, -1 on decline, or null
+   * @param packet what's being sent
+   * @param target where it goes
+   * @param offset where it starts in the target
+   */
+  public write(
+    packet: unknown,
+    target: Uint8Array,
+    offset: number,
+  ): number | null {
+    const entry = this.measuredEntry
+    this.measuredEntry = null
+    const fast = entry?.fastBytes ?? null
+    if (fast === null) return null
+
+    const written = fast.write(packet as object, target, offset)
+    if (written < 0) {
+      this.bypassFor = packet
+      return -1
+    }
+
+    if (written - 1 > this.maxFrameLength) {
+      throw new EncoderError('Packet is too large')
+    }
+
+    return written
+  }
+
+  /**
+   * Scratch buffer large enough for a direct encode, capped for retention
+   * @param size bytes needed
+   */
+  private ensureScratch(size: number): Uint8Array {
+    if (size <= this.scratch.length) return this.scratch
+    if (size > XmlDirect.maxScratch) return new Uint8Array(size)
+
+    this.scratch = new Uint8Array(
+      Math.min(XmlDirect.maxScratch, Math.max(size, this.scratch.length * 2)),
+    )
+    return this.scratch
+  }
+}

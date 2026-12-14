@@ -7,6 +7,7 @@ import {
   BinaryProtocol,
   Field,
   Guards,
+  Invalid,
   JsonProtocol,
   Packet,
   PacketDispatcher,
@@ -15,6 +16,7 @@ import {
   Session,
   Welcome,
   on,
+  when,
   type MiddlewareContext,
   type Protocol,
   type SessionLink,
@@ -695,7 +697,9 @@ test('hardens RPC against plain UDP, send failures, error leakage, reserved repl
   const forged = compClient.encode(
     RpcRequest.of({ id: 99, body: nestedCompressedBody }),
   )
-  if (forged !== null) compServerChannel.writeInbound(forged)
+  expect<() => void>((): void => {
+    if (forged !== null) compServerChannel.writeInbound(forged)
+  }).toThrow('Nested compression is not allowed')
   const forgedReply = compServerChannel.readOutbound()
   expect<boolean>(forgedReply !== null).toBe(true)
   if (forgedReply !== null) {
@@ -1081,4 +1085,149 @@ test('silently drops inbound RPC requests on plain UDP sessions', async (): Prom
   expect<() => void>((): void => {
     channel.checkException()
   }).not.toThrow()
+})
+
+test('applies per-packet invalid overrides and emits Invalid events on malformed RPC bodies', (): void => {
+  /**
+   * Packet overriding protocol close policy to emit invalid events with a cap
+   * @class
+   */
+  class SoftRequest extends Packet.of(
+    {
+      /**
+       * Short text bounded to trigger validation failure
+       */
+      text: Field.string({
+        /**
+         * Minimum length
+         */
+        min: 2,
+        /**
+         * Maximum length
+         */
+        max: 4,
+      }),
+    },
+    {
+      /**
+       * Emit invalid events up to two strikes
+       */
+      invalid: {
+        /**
+         * Emit Invalid event instead of immediate close
+         */
+        action: 'emit',
+        /**
+         * Hang up on the second invalid hit
+         */
+        maxPerSession: 2,
+      },
+    },
+  ) {}
+
+  /**
+   * Captures emitted Invalid events for RPC requests
+   * @class
+   */
+  class InvalidCollector {
+    /**
+     * Captured Invalid events in order
+     */
+    public readonly events: Invalid[]
+
+    /**
+     * Starts empty
+     */
+    public constructor() {
+      this.events = []
+    }
+
+    /**
+     * Records an Invalid event
+     * @param _session offending session
+     * @param event invalid packet event
+     */
+    @when<Invalid>(Invalid)
+    public onInvalid(_session: Session, event: Invalid): void {
+      this.events.push(event)
+    }
+  }
+
+  const serverProtocol = BinaryProtocol.of({
+    /**
+     * Two byte length
+     */
+    length: 2,
+    /**
+     * One byte opcode
+     */
+    opcode: 1,
+    /**
+     * Close by default unless a packet overrides it
+     */
+    invalid: {
+      /**
+       * Immediate close default
+       */
+      action: 'close',
+    },
+  })
+    .add<SoftRequest>(1, SoftRequest)
+    .add<Double>(2, Double)
+    .rpc()
+
+  const collector = new InvalidCollector()
+  const channel = EmbeddedChannel.of(
+    serverProtocol.codec(),
+    PacketDispatcher.of<unknown>()
+      .add<Calculator>(new Calculator())
+      .add<InvalidCollector>(collector),
+  )
+
+  const badSoftBody = new Uint8Array([0, 4, 1, 0, 1, 97])
+  const firstRpc = serverProtocol.encode(
+    RpcRequest.of({ id: 1, body: badSoftBody }),
+  )
+  if (firstRpc !== null) channel.writeInbound(firstRpc)
+
+  expect<boolean>(channel.isActive).toBe(true)
+  expect<number>(collector.events.length).toBe(1)
+  expect<number | undefined>(collector.events[0]?.count).toBe(1)
+  expect<Uint8Array | undefined>(collector.events[0]?.raw).toEqual(badSoftBody)
+
+  const firstReplyBytes = channel.readOutbound()
+  expect<boolean>(firstReplyBytes !== null).toBe(true)
+  if (firstReplyBytes !== null) {
+    const reply = serverProtocol.decode(
+      ByteBuf.wrap(firstReplyBytes),
+    ) as RpcReply
+    expect<boolean>(reply.ok).toBe(false)
+  }
+
+  const secondRpc = serverProtocol.encode(
+    RpcRequest.of({ id: 2, body: badSoftBody }),
+  )
+  expect<() => void>((): void => {
+    if (secondRpc !== null) channel.writeInbound(secondRpc)
+  }).toThrow('Too many invalid packets')
+  expect<boolean>(channel.isActive).toBe(false)
+  expect<number>(collector.events.length).toBe(2)
+  expect<number | undefined>(collector.events[1]?.count).toBe(2)
+
+  const strictCollector = new InvalidCollector()
+  const strictChannel = EmbeddedChannel.of(
+    serverProtocol.codec(),
+    PacketDispatcher.of<unknown>()
+      .add<Calculator>(new Calculator())
+      .add<InvalidCollector>(strictCollector),
+  )
+  const badStrictBody = new Uint8Array([0, 2, 2, 0])
+  const strictRpc = serverProtocol.encode(
+    RpcRequest.of({ id: 3, body: badStrictBody }),
+  )
+  expect<() => void>((): void => {
+    if (strictRpc !== null) strictChannel.writeInbound(strictRpc)
+  }).toThrow()
+  expect<boolean>(strictChannel.isActive).toBe(false)
+  expect<number>(strictCollector.events.length).toBe(0)
 })

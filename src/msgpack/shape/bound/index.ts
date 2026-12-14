@@ -1,0 +1,401 @@
+import { Compiled } from '../../../compiled/index.ts'
+import type { FieldType } from '../../../field/base/index.ts'
+import { BigIntField } from '../../../field/bigint/index.ts'
+import { BooleanField } from '../../../field/boolean/index.ts'
+import { BytesField } from '../../../field/bytes/index.ts'
+import { ChoiceField } from '../../../field/choice/index.ts'
+import { DateField } from '../../../field/date/index.ts'
+import { FallbackField } from '../../../field/fallback/index.ts'
+import { FlagsField } from '../../../field/flags/index.ts'
+import { ListField } from '../../../field/list/index.ts'
+import { LiteralField } from '../../../field/literal/index.ts'
+import { MapField } from '../../../field/map/index.ts'
+import { NestedField } from '../../../field/nested/index.ts'
+import { NumberField } from '../../../field/number/index.ts'
+import { OptionalField } from '../../../field/optional/index.ts'
+import { QuantizedField } from '../../../field/quantized/index.ts'
+import { SetField } from '../../../field/set/index.ts'
+import { TextField } from '../../../field/text/index.ts'
+import { TupleField } from '../../../field/tuple/index.ts'
+import { UuidField } from '../../../field/uuid/index.ts'
+import type { SchemaType } from '../../../schema/index.ts'
+import { MessagePackWriter } from '../../writer/index.ts'
+import { ShapeBytes } from '../bytes/index.ts'
+import { ShapePlan } from '../plan/index.ts'
+
+/**
+ * Most bytes a packet's MessagePack body takes, or -1
+ */
+type Bound = (packet: object) => number
+
+/**
+ * Fixed bytes plus dynamic statements for bounding one field
+ */
+type BoundStep = {
+  /**
+   * Guaranteed fixed upper bound in bytes
+   */
+  readonly fixed: number
+
+  /**
+   * Dynamic size accumulation statements
+   */
+  readonly steps: string[]
+}
+
+/**
+ * Compiles upper-bound MessagePack byte sizers for schemas
+ * @class
+ */
+export class BoundCompiler {
+  /**
+   * Compiles the upper-bound body sizer, or null
+   * @param head pre-encoded prefix bytes
+   * @param keyBytes pre-encoded key bytes per field
+   * @param type the packet class
+   */
+  public static compile<P>(
+    head: Uint8Array,
+    keyBytes: readonly Uint8Array[],
+    type: SchemaType<P>,
+  ): Bound | null {
+    let fixed = head.length
+    for (let index = 1; index < keyBytes.length; index++) {
+      fixed += keyBytes[index]?.length ?? 0
+    }
+
+    const plan = new ShapePlan()
+    const steps: string[] = []
+    const entries = type.schema.entries
+
+    for (let index = 0; index < entries.length; index++) {
+      const entry = entries[index]
+      if (entry === undefined) continue
+
+      const valueName = `v${String(index)}`
+      const step = BoundCompiler.emitValue(
+        entry.field,
+        valueName,
+        String(index),
+        'size',
+        plan,
+      )
+      if (step === null) return null
+
+      fixed += step.fixed
+      if (step.steps.length > 0) {
+        steps.push(`const ${valueName} = packet[${Compiled.key(entry.name)}]`)
+        steps.push(...step.steps)
+      }
+    }
+
+    const preamble =
+      plan.helpers.length > 0
+        ? [`let size = ${String(fixed)}`, 'let depth = 0', ...plan.helpers]
+        : [`let size = ${String(fixed)}`]
+    return Compiled.build<Bound>(
+      plan.parameters,
+      plan.values,
+      [
+        'return function bound(packet) {',
+        ...preamble,
+        ...steps,
+        'return size',
+        '}',
+      ].join('\n'),
+    )
+  }
+
+  /**
+   * Statements bounding one MessagePack field value, or null
+   * @param field what it holds
+   * @param value local variable holding the value
+   * @param tag suffix for helper variables
+   * @param sizeVar accumulator variable name
+   * @param plan compilation state
+   */
+  private static emitValue(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    sizeVar: string,
+    plan: ShapePlan,
+  ): BoundStep | null {
+    if (field instanceof NumberField) {
+      const bytes =
+        !field.whole || field.kind === 'varint' || field.kind === 'varuint'
+          ? 9
+          : 5
+      return { fixed: bytes, steps: [] }
+    }
+
+    if (field instanceof BigIntField) return { fixed: 9, steps: [] }
+    if (field instanceof QuantizedField) return { fixed: 9, steps: [] }
+    if (field instanceof BooleanField) return { fixed: 1, steps: [] }
+    if (field instanceof UuidField) return { fixed: 18, steps: [] }
+    if (FlagsField.is(field)) return { fixed: field.width + 1, steps: [] }
+    if (field instanceof DateField) return { fixed: 9, steps: [] }
+    if (field instanceof LiteralField) {
+      const encoded = new MessagePackWriter().write(field.value)
+      return { fixed: encoded.length, steps: [] }
+    }
+
+    if (ChoiceField.is(field)) {
+      let maxLength = 0
+      for (const name of field.names) {
+        const length = Buffer.byteLength(name)
+        if (length > maxLength) maxLength = length
+      }
+
+      return { fixed: 5 + maxLength, steps: [] }
+    }
+
+    if (FallbackField.is(field)) {
+      return BoundCompiler.emitValue(
+        field.inner,
+        value,
+        `${tag}_d`,
+        sizeVar,
+        plan,
+      )
+    }
+
+    if (field instanceof TextField) {
+      return {
+        fixed: 5,
+        steps: [
+          `if (typeof ${value} !== 'string') return -1`,
+          `${sizeVar} += 3 * ${value}.length`,
+        ],
+      }
+    }
+
+    if (field instanceof BytesField) {
+      return {
+        fixed: 5,
+        steps: [
+          `if (!(${value} instanceof Uint8Array)) return -1`,
+          `${sizeVar} += ${value}.length`,
+        ],
+      }
+    }
+
+    if (field instanceof OptionalField) {
+      const inner = BoundCompiler.emitValue(
+        field.inner,
+        value,
+        `${tag}_o`,
+        sizeVar,
+        plan,
+      )
+      if (inner === null) return null
+
+      return {
+        fixed: 0,
+        steps: [
+          `if (${value} === null) { ${sizeVar} += 1 } else {`,
+          `${sizeVar} += ${String(inner.fixed)}`,
+          ...inner.steps,
+          '}',
+        ],
+      }
+    }
+
+    if (field instanceof ListField) {
+      const itemVar = `li_${tag}`
+      const inner = BoundCompiler.emitValue(
+        field.item,
+        itemVar,
+        `${tag}_l`,
+        sizeVar,
+        plan,
+      )
+      if (inner === null) return null
+
+      const loop =
+        inner.steps.length === 0
+          ? [`${sizeVar} += ${value}.length * ${String(inner.fixed)}`]
+          : [
+              `${sizeVar} += ${value}.length * ${String(inner.fixed)}`,
+              `for (let bi_${tag} = 0; bi_${tag} < ${value}.length; bi_${tag}++) {`,
+              `const ${itemVar} = ${value}[bi_${tag}]`,
+              ...inner.steps,
+              '}',
+            ]
+      return {
+        fixed: 5,
+        steps: [`if (!Array.isArray(${value})) return -1`, ...loop],
+      }
+    }
+
+    if (field instanceof SetField) {
+      const itemVar = `si_${tag}`
+      const inner = BoundCompiler.emitValue(
+        field.item,
+        itemVar,
+        `${tag}_s`,
+        sizeVar,
+        plan,
+      )
+      if (inner === null) return null
+
+      const loop =
+        inner.steps.length === 0
+          ? [`${sizeVar} += ${value}.size * ${String(inner.fixed)}`]
+          : [
+              `${sizeVar} += ${value}.size * ${String(inner.fixed)}`,
+              `for (const ${itemVar} of ${value}) {`,
+              ...inner.steps,
+              '}',
+            ]
+      return {
+        fixed: 5,
+        steps: [`if (!(${value} instanceof Set)) return -1`, ...loop],
+      }
+    }
+
+    if (TupleField.is(field)) {
+      let fixed = 5
+      const steps: string[] = [
+        `if (!Array.isArray(${value}) || ${value}.length !== ${String(field.items.length)}) return -1`,
+      ]
+      for (let index = 0; index < field.items.length; index++) {
+        const item = field.items[index]
+        if (item === undefined) continue
+
+        const itemVar = `ti_${tag}_${String(index)}`
+        const inner = BoundCompiler.emitValue(
+          item,
+          itemVar,
+          `${tag}_t${String(index)}`,
+          sizeVar,
+          plan,
+        )
+        if (inner === null) return null
+
+        fixed += inner.fixed
+        if (inner.steps.length > 0) {
+          steps.push(
+            `const ${itemVar} = ${value}[${String(index)}]`,
+            ...inner.steps,
+          )
+        }
+      }
+
+      return { fixed, steps }
+    }
+
+    if (field instanceof MapField) {
+      const keyVar = `mk_${tag}`
+      const itemVar = `mv_${tag}`
+      const keyStep = BoundCompiler.emitValue(
+        field.key,
+        keyVar,
+        `${tag}_mk`,
+        sizeVar,
+        plan,
+      )
+      if (keyStep === null) return null
+
+      const valStep = BoundCompiler.emitValue(
+        field.value,
+        itemVar,
+        `${tag}_mv`,
+        sizeVar,
+        plan,
+      )
+      if (valStep === null) return null
+
+      return {
+        fixed: 5,
+        steps: [
+          `if (!(${value} instanceof Map)) return -1`,
+          `for (const [${keyVar}, ${itemVar}] of ${value}) {`,
+          `${sizeVar} += 5 + (typeof ${keyVar} === 'string' ? 3 * ${keyVar}.length : 24) + ${String(valStep.fixed)}`,
+          ...valStep.steps,
+          '}',
+        ],
+      }
+    }
+
+    if (field instanceof NestedField) {
+      return BoundCompiler.emitNested(field, value, tag, sizeVar, plan)
+    }
+
+    return null
+  }
+
+  /**
+   * Statements bounding a nested schema value via a reusable helper, or null
+   * @param field nested schema field
+   * @param value local variable holding the nested value
+   * @param tag suffix for helper variables
+   * @param sizeVar accumulator variable name
+   * @param plan compilation state
+   */
+  private static emitNested(
+    field: NestedField<unknown>,
+    value: string,
+    tag: string,
+    sizeVar: string,
+    plan: ShapePlan,
+  ): BoundStep | null {
+    let helper = plan.helperOf(field.type)
+    if (helper === undefined) {
+      const nestedSchema = field.type.schema
+      if (nestedSchema.entries.length > 0xffff) return null
+
+      const helperId = plan.allocateHelperId()
+      helper = `bn_${String(helperId)}`
+      plan.registerHelper(field.type, helper)
+
+      let nestedFixed = nestedSchema.entries.length <= 15 ? 1 : 3
+      const nestedSteps: string[] = [
+        "if (typeof packet !== 'object' || packet === null) return -1",
+        `if (depth >= ${String(ShapeBytes.deepest)}) return -1`,
+        'depth += 1',
+      ]
+      for (let index = 0; index < nestedSchema.entries.length; index++) {
+        const entry = nestedSchema.entries[index]
+        if (entry === undefined) continue
+
+        const encodedKey = ShapeBytes.encodeKey(entry.name)
+        if (encodedKey === null) return null
+
+        nestedFixed += encodedKey.length
+        const subVar = `nv_${String(helperId)}_${String(index)}`
+        const step = BoundCompiler.emitValue(
+          entry.field,
+          subVar,
+          `n${String(helperId)}_${String(index)}`,
+          'local',
+          plan,
+        )
+        if (step === null) return null
+
+        nestedFixed += step.fixed
+        if (step.steps.length > 0) {
+          nestedSteps.push(
+            `const ${subVar} = packet[${Compiled.key(entry.name)}]`,
+            ...step.steps,
+          )
+        }
+      }
+
+      nestedSteps.splice(3, 0, `let local = ${String(nestedFixed)}`)
+      nestedSteps.push('depth -= 1', 'return local')
+      plan.pushHelper(
+        [`function ${helper}(packet) {`, ...nestedSteps, '}'].join('\n'),
+      )
+    }
+
+    return {
+      fixed: 0,
+      steps: [
+        `const nb_${tag} = ${helper}(${value})`,
+        `if (nb_${tag} < 0) return -1`,
+        `${sizeVar} += nb_${tag}`,
+      ],
+    }
+  }
+}

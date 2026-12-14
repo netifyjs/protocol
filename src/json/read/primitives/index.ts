@@ -1,0 +1,432 @@
+import type { FieldType } from '../../../field/base/index.ts'
+import { BigIntField } from '../../../field/bigint/index.ts'
+import { BooleanField } from '../../../field/boolean/index.ts'
+import { BytesField } from '../../../field/bytes/index.ts'
+import { ChoiceField } from '../../../field/choice/index.ts'
+import { DateField } from '../../../field/date/index.ts'
+import { FlagsField } from '../../../field/flags/index.ts'
+import { NumberField } from '../../../field/number/index.ts'
+import { QuantizedField } from '../../../field/quantized/index.ts'
+import { TextField } from '../../../field/text/index.ts'
+import { UuidField } from '../../../field/uuid/index.ts'
+import { JsonWire } from '../../wire/index.ts'
+import type { JsonReadContext } from '../context/index.ts'
+
+/**
+ * Emits canonical JSON byte read statements for scalar and leaf fields
+ * @class
+ */
+export class JsonReadPrimitives {
+  /**
+   * Static helper only
+   */
+  private constructor() {
+    return
+  }
+
+  /**
+   * Read statements for one scalar or leaf JSON field, or null
+   * @param field what it holds
+   * @param value target variable name
+   * @param tag suffix for helper variables
+   * @param closing enclosing closing byte
+   * @param context compilation state
+   */
+  public static emit(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    closing: number,
+    context: JsonReadContext,
+  ): string | null {
+    if (field instanceof NumberField) {
+      return field.whole
+        ? JsonReadPrimitives.emitInteger(field, value, tag, closing)
+        : JsonReadPrimitives.emitFloat(field, value, tag, closing)
+    }
+
+    if (field instanceof QuantizedField) {
+      const quantParam = `qf_${tag}`
+      context.parameters.push(quantParam)
+      context.values.push(field)
+      return [
+        JsonReadPrimitives.emitAnyFloat(value, tag, closing),
+        `${value} = ${quantParam}.quantize(${value})`,
+      ].join('\n')
+    }
+
+    if (field instanceof BooleanField) {
+      return [
+        `if (at + 4 <= end && bytes[at] === 116 && bytes[at + 1] === 114 && bytes[at + 2] === 117 && bytes[at + 3] === 101) { ${value} = true; at += 4 }`,
+        `else if (at + 5 <= end && bytes[at] === 102 && bytes[at + 1] === 97 && bytes[at + 2] === 108 && bytes[at + 3] === 115 && bytes[at + 4] === 101) { ${value} = false; at += 5 }`,
+        'else return null',
+      ].join('\n')
+    }
+
+    if (field instanceof TextField) {
+      const lines = [
+        'if (at >= end || bytes[at] !== 0x22) return null',
+        'at += 1',
+        JsonReadPrimitives.emitText(field, value, tag),
+      ]
+      if (field.hasContentCheck) {
+        const textParam = `tf_${tag}`
+        context.parameters.push(textParam)
+        context.values.push(field)
+        lines.push(
+          `if (${textParam}.checkContent(${value}) !== null) return null`,
+        )
+      }
+
+      return lines.join('\n')
+    }
+
+    if (field instanceof UuidField) {
+      const uuidParam = `uf_${tag}`
+      context.parameters.push(uuidParam)
+      context.values.push(UuidField)
+      return [
+        'if (at + 38 > end || bytes[at] !== 0x22 || bytes[at + 37] !== 0x22) return null',
+        `${value} = runtimeBytes.latin1Slice(bytes, at + 1, at + 37)`,
+        `if (!${uuidParam}.isValid(${value})) return null`,
+        `${value} = ${uuidParam}.normalise(${value})`,
+        'at += 38',
+      ].join('\n')
+    }
+
+    if (FlagsField.is(field)) {
+      return JsonReadPrimitives.emitFlags(field, value, tag, context)
+    }
+
+    if (field instanceof DateField) {
+      const dateParam = `df_${tag}`
+      context.parameters.push(dateParam)
+      context.values.push(DateField)
+      return [
+        'if (at >= end || bytes[at] !== 0x22) return null',
+        'at += 1',
+        `const ds_${tag} = at`,
+        'while (at < end) {',
+        `const db_${tag} = bytes[at]`,
+        `if (db_${tag} === 0x22) break`,
+        `if (db_${tag} < 0x20 || db_${tag} > 0x7f || db_${tag} === 0x5c) return null`,
+        'at += 1',
+        '}',
+        'if (at >= end) return null',
+        `const dl_${tag} = at - ds_${tag}`,
+        `if (dl_${tag} < 20 || dl_${tag} > 27) return null`,
+        `${value} = ${dateParam}.parseIso(runtimeBytes.latin1Slice(bytes, ds_${tag}, at))`,
+        'at += 1',
+        `if (${value} === null) return null`,
+        `const dm_${tag} = ${value}.getTime()`,
+        `if (dm_${tag} < ${String(field.minMs)} || dm_${tag} > ${String(field.maxMs)}) return null`,
+      ].join('\n')
+    }
+
+    if (ChoiceField.is(field)) {
+      const choiceParam = `ch_${tag}`
+      context.parameters.push(choiceParam)
+      context.values.push(field)
+      return [
+        'if (at >= end || bytes[at] !== 0x22) return null',
+        'at += 1',
+        `const cs_${tag} = at`,
+        `let chh_${tag} = 0`,
+        'while (at < end) {',
+        `const cb_${tag} = bytes[at]`,
+        `if (cb_${tag} === 0x22) break`,
+        `if (cb_${tag} === 0x5c || cb_${tag} < 0x20) return null`,
+        `chh_${tag} |= cb_${tag}`,
+        'at += 1',
+        '}',
+        'if (at >= end) return null',
+        `${value} = (chh_${tag} & 0x80) === 0 ? runtimeBytes.latin1Slice(bytes, cs_${tag}, at) : runtimeBytes.utf8Slice(bytes, cs_${tag}, at)`,
+        'at += 1',
+        `if (${choiceParam}.indexOf(${value}) < 0) return null`,
+      ].join('\n')
+    }
+
+    if (field instanceof BigIntField) {
+      const minParam = `bmin_${tag}`
+      const maxParam = `bmax_${tag}`
+      context.parameters.push(minParam, maxParam)
+      context.values.push(field.min, field.max)
+      return [
+        'if (at >= end || bytes[at] !== 0x22) return null',
+        'at += 1',
+        `const bs_${tag} = at`,
+        'if (at < end && bytes[at] === 0x2d) at += 1',
+        'if (at >= end) return null',
+        'if (bytes[at] === 48) { at += 1 }',
+        'else if (bytes[at] >= 49 && bytes[at] <= 57) { at += 1; while (at < end && bytes[at] >= 48 && bytes[at] <= 57) at += 1 }',
+        'else return null',
+        'if (at >= end || bytes[at] !== 0x22) return null',
+        `if (at - bs_${tag} > 21) return null`,
+        `${value} = BigInt(runtimeBytes.latin1Slice(bytes, bs_${tag}, at))`,
+        'at += 1',
+        `if (${value} < ${minParam} || ${value} > ${maxParam}) return null`,
+      ].join('\n')
+    }
+
+    if (field instanceof BytesField) {
+      const longest =
+        field.max === null
+          ? Number.MAX_SAFE_INTEGER
+          : 4 * Math.ceil(field.max / 3)
+      const minCheck =
+        field.min === 0
+          ? ''
+          : `if (${value}.length < ${String(field.min)}) return null`
+      const maxCheck =
+        field.max === null
+          ? ''
+          : `if (${value}.length > ${String(field.max)}) return null`
+      return [
+        'if (at >= end || bytes[at] !== 0x22) return null',
+        'at += 1',
+        `const ys_${tag} = at`,
+        'while (at < end) {',
+        `const yb_${tag} = bytes[at]`,
+        `if (yb_${tag} === 0x22) break`,
+        `if (yb_${tag} === 0x5c || yb_${tag} < 0x20 || yb_${tag} > 0x7f) return null`,
+        'at += 1',
+        '}',
+        'if (at >= end) return null',
+        `if (at - ys_${tag} > ${String(longest)}) return null`,
+        `try { ${value} = runtimeBytes.fromBase64(runtimeBytes.latin1Slice(bytes, ys_${tag}, at)) } catch { return null }`,
+        'at += 1',
+        minCheck,
+        maxCheck,
+      ]
+        .filter((line: string): boolean => line.length > 0)
+        .join('\n')
+    }
+
+    return null
+  }
+
+  /**
+   * Statements reading an unescaped JSON string off bytes into an existing variable
+   * @param field the text field
+   * @param value local variable to receive it
+   * @param tag suffix for helper variables
+   */
+  public static emitText(field: TextField, value: string, tag: string): string {
+    const checks: string[] = []
+    if (field.min > 0) checks.push(`${value}.length < ${String(field.min)}`)
+    if (field.max !== null) {
+      checks.push(`${value}.length > ${String(field.max)}`)
+    }
+
+    return [
+      `const s${tag} = at`,
+      `let h${tag} = 0`,
+      'while (at < end) {',
+      `const b${tag} = bytes[at]`,
+      `if (b${tag} === 0x22) break`,
+      `if (b${tag} === 0x5c || b${tag} < 0x20) return null`,
+      `h${tag} |= b${tag}`,
+      'at += 1',
+      '}',
+      'if (at >= end) return null',
+      `${value} = (h${tag} & 0x80) === 0 ? runtimeBytes.latin1Slice(bytes, s${tag}, at) : runtimeBytes.utf8Slice(bytes, s${tag}, at)`,
+      'at += 1',
+      ...(checks.length === 0
+        ? []
+        : [`if (${checks.join(' || ')}) return null`]),
+    ].join('\n')
+  }
+
+  /**
+   * Statements reading a canonical flags object off bytes
+   * @param field the flags field
+   * @param value local variable to receive it
+   * @param tag suffix for helper variables
+   * @param context compilation state
+   */
+  private static emitFlags(
+    field: FlagsField<string>,
+    value: string,
+    tag: string,
+    context: JsonReadContext,
+  ): string | null {
+    const flagsParam = `fl_${tag}`
+    context.parameters.push(flagsParam)
+    context.values.push(field)
+    const steps: string[] = [
+      `if (depth >= ${String(JsonWire.deepest)}) return null`,
+      'if (at >= end || bytes[at] !== 0x7b) return null',
+      'at += 1',
+      `let fm_${tag} = 0`,
+    ]
+    for (let index = 0; index < field.names.length; index++) {
+      const name = field.names[index]
+      if (name === undefined) return null
+
+      const keyBytes = JsonWire.encodeUtf8(
+        `${index === 0 ? '' : ','}${JSON.stringify(name)}:`,
+      )
+      const bit = String((1 << index) >>> 0)
+      steps.push(
+        JsonWire.emitByteMatch(keyBytes),
+        `if (at + 4 <= end && bytes[at] === 116 && bytes[at + 1] === 114 && bytes[at + 2] === 117 && bytes[at + 3] === 101) { fm_${tag} = (fm_${tag} | ${bit}) >>> 0; at += 4 }`,
+        'else if (at + 5 <= end && bytes[at] === 102 && bytes[at + 1] === 97 && bytes[at + 2] === 108 && bytes[at + 3] === 115 && bytes[at + 4] === 101) { at += 5 }',
+        'else return null',
+      )
+    }
+
+    steps.push(
+      'if (at >= end || bytes[at] !== 0x7d) return null',
+      'at += 1',
+      `${value} = ${flagsParam}.unpack(fm_${tag})`,
+    )
+    return steps.join('\n')
+  }
+
+  /**
+   * Statements reading an ASCII integer off JSON bytes into an existing variable
+   * @param field the number field
+   * @param value local variable to receive it
+   * @param tag suffix for helper variables
+   * @param closing enclosing closing byte
+   */
+  private static emitInteger(
+    field: NumberField,
+    value: string,
+    tag: string,
+    closing: number,
+  ): string {
+    const min = String(field.min)
+    const max = String(field.max)
+    const maxDigits = Math.min(
+      16,
+      Math.max(
+        String(Math.abs(field.max)).length,
+        String(Math.abs(field.min)).length,
+      ),
+    )
+    const stop = `n${tag} === 0x2c || n${tag} === ${String(closing)}`
+    const zeroStop = `bytes[at] !== 0x2c && bytes[at] !== ${String(closing)}`
+    const lines: string[] = ['if (at >= end) return null']
+    if (field.min < 0) {
+      lines.push(
+        `let s${tag} = false`,
+        `if (bytes[at] === 0x2d) { s${tag} = true; at += 1; if (at >= end) return null }`,
+      )
+    }
+
+    lines.push(
+      `const d${tag} = bytes[at] - 48`,
+      `if (d${tag} < 0 || d${tag} > 9) return null`,
+      `${value} = d${tag}`,
+      'at += 1',
+      `if (d${tag} === 0) {`,
+      field.min < 0
+        ? `if (s${tag} || at >= end || (${zeroStop})) return null`
+        : `if (at >= end || (${zeroStop})) return null`,
+      '} else {',
+      `let c${tag} = 1`,
+      'while (at < end) {',
+      `const n${tag} = bytes[at]`,
+      `if (${stop}) break`,
+      `const g${tag} = n${tag} - 48`,
+      `if (g${tag} < 0 || g${tag} > 9) return null`,
+      `if (++c${tag} > ${String(maxDigits)}) return null`,
+      ...(maxDigits === 16
+        ? [
+            `if (c${tag} === 16 && (${value} > 900719925474099 || (${value} === 900719925474099 && g${tag} > 1))) return null`,
+          ]
+        : []),
+      `${value} = ${value} * 10 + g${tag}`,
+      'at += 1',
+      '}',
+      '}',
+    )
+    if (field.min < 0) lines.push(`if (s${tag}) ${value} = -${value}`)
+
+    lines.push(`if (${value} < ${min} || ${value} > ${max}) return null`)
+    return lines.join('\n')
+  }
+
+  /**
+   * Statements reading a bounded JSON floating-point number off bytes
+   * @param field the number field
+   * @param value local variable to receive it
+   * @param tag suffix for helper variables
+   * @param closing enclosing closing byte
+   */
+  private static emitFloat(
+    field: NumberField,
+    value: string,
+    tag: string,
+    closing: number,
+  ): string {
+    const min = String(field.min)
+    const max = String(field.max)
+    return JsonReadPrimitives.emitFloatNumber(
+      value,
+      tag,
+      closing,
+      `if (!Number.isFinite(${value}) || ${value} < ${min} || ${value} > ${max}) return null`,
+    )
+  }
+
+  /**
+   * Statements reading any finite JSON floating-point number off bytes
+   * @param value local variable to receive it
+   * @param tag suffix for helper variables
+   * @param closing enclosing closing byte
+   */
+  private static emitAnyFloat(
+    value: string,
+    tag: string,
+    closing: number,
+  ): string {
+    return JsonReadPrimitives.emitFloatNumber(
+      value,
+      tag,
+      closing,
+      `if (!Number.isFinite(${value})) return null`,
+    )
+  }
+
+  /**
+   * Statements scanning a JSON floating-point literal with a trailing validity check
+   * @param value local variable to receive it
+   * @param tag suffix for helper variables
+   * @param closing enclosing closing byte
+   * @param check final validity guard
+   */
+  private static emitFloatNumber(
+    value: string,
+    tag: string,
+    closing: number,
+    check: string,
+  ): string {
+    return [
+      'if (at >= end) return null',
+      `const fs_${tag} = at`,
+      'if (bytes[at] === 0x2d) { at += 1; if (at >= end) return null }',
+      'if (bytes[at] === 48) {',
+      'at += 1',
+      '} else if (bytes[at] >= 49 && bytes[at] <= 57) {',
+      'at += 1',
+      'while (at < end && bytes[at] >= 48 && bytes[at] <= 57) at += 1',
+      '} else return null',
+      'if (at < end && bytes[at] === 0x2e) {',
+      'at += 1',
+      'if (at >= end || bytes[at] < 48 || bytes[at] > 57) return null',
+      'while (at < end && bytes[at] >= 48 && bytes[at] <= 57) at += 1',
+      '}',
+      'if (at < end && (bytes[at] === 0x65 || bytes[at] === 0x45)) {',
+      'at += 1',
+      'if (at < end && (bytes[at] === 0x2b || bytes[at] === 0x2d)) at += 1',
+      'if (at >= end || bytes[at] < 48 || bytes[at] > 57) return null',
+      'while (at < end && bytes[at] >= 48 && bytes[at] <= 57) at += 1',
+      '}',
+      `if (at - fs_${tag} > 32 || at >= end || (bytes[at] !== 0x2c && bytes[at] !== ${String(closing)})) return null`,
+      `${value} = Number(runtimeBytes.latin1Slice(bytes, fs_${tag}, at))`,
+      check,
+    ].join('\n')
+  }
+}

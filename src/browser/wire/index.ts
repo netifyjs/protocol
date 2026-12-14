@@ -1,30 +1,9 @@
-import {
-  BrowserBinaryProtocol,
-  type BrowserBinaryOptions,
-} from '../binary/protocol/index.ts'
-import {
-  BrowserJsonProtocol,
-  type BrowserJsonOptions,
-} from '../json/protocol/index.ts'
-import {
-  BrowserMessagePackProtocol,
-  type BrowserMessagePackOptions,
-} from '../msgpack/protocol/index.ts'
-
-export { BrowserBinaryProtocol } from '../binary/protocol/index.ts'
-export type { BrowserBinaryOptions } from '../binary/protocol/index.ts'
-export { BrowserJsonProtocol } from '../json/protocol/index.ts'
-export type { BrowserJsonOptions } from '../json/protocol/index.ts'
-export { BrowserMessagePackProtocol } from '../msgpack/protocol/index.ts'
-export type { BrowserMessagePackOptions } from '../msgpack/protocol/index.ts'
-export type {
-  BrowserDelimiter,
-  BrowserFormat,
-  BrowserHandshakeOptions,
-  BrowserRole,
-  BrowserRpcOptions,
-  BrowserWire,
-} from '../terms/index.ts'
+import type { BrowserBinaryOptions } from '../binary/protocol/options/index.ts'
+import { BrowserBinaryProtocol } from '../binary/protocol/wire/index.ts'
+import type { BrowserJsonOptions } from '../json/protocol/options/index.ts'
+import { BrowserJsonProtocol } from '../json/protocol/wire/index.ts'
+import type { BrowserMessagePackOptions } from '../msgpack/protocol/options/index.ts'
+import { BrowserMessagePackProtocol } from '../msgpack/protocol/wire/index.ts'
 
 /**
  * Static builders for browser wire protocols

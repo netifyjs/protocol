@@ -75,7 +75,12 @@ export class Compiled {
       Compiled.allowed = true
       return built
     } catch (error) {
-      if (error instanceof EvalError) {
+      if (
+        error instanceof EvalError ||
+        error instanceof TypeError ||
+        typeof (globalThis as { readonly trustedTypes?: unknown })
+          .trustedTypes !== 'undefined'
+      ) {
         Compiled.allowed = false
         return null
       }

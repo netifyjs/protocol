@@ -664,5 +664,36 @@ describe('PacketDispatcher', (): void => {
     badChannel.activate()
     badChannel.pipeline.fireChannelRead(new Ping())
     expect<string[]>(catcher.errors).toEqual(['Next is already called'])
+
+    const nestedTrace: string[] = []
+    const nestedChannel = quietChannel()
+    const nestedDispatcher = PacketDispatcher.of<unknown>()
+      .add<First>(new First())
+      .use(
+        (
+          context: MiddlewareContext<unknown>,
+          next: () => void | Promise<void>,
+        ): void | Promise<void> => {
+          const depth = nestedTrace.length
+          nestedTrace.push(`in:${String(depth)}:${context.route}`)
+          if (depth === 0) nestedChannel.pipeline.fireChannelRead(new Ping())
+
+          const result = next()
+          nestedTrace.push(`out:${String(depth)}`)
+          return result
+        },
+      )
+    nestedChannel.pipeline.addLast<PacketDispatcher>(
+      'dispatcher',
+      nestedDispatcher,
+    )
+    nestedChannel.activate()
+    nestedChannel.pipeline.fireChannelRead(new Ping())
+    expect<string[]>(nestedTrace).toEqual([
+      'in:0:First.ping',
+      'in:1:First.ping',
+      'out:1',
+      'out:0',
+    ])
   })
 })
