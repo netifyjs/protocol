@@ -60,6 +60,10 @@ jobs:
         with:
           bun-version-file: protocol/.tool-versions
 
+      - name: Build Netify
+        working-directory: netify
+        run: bun install --frozen-lockfile && bun run build
+
       - name: Link Netify
         working-directory: netify
         run: bun link
