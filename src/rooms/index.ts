@@ -1,6 +1,9 @@
 import {
   EncoderError,
+  Runtime,
   SlowConsumerGuard,
+  type RuntimeBytes,
+  type RuntimeTimeout,
   type ShardLink,
   type SlowConsumerOptions,
 } from '@netifyjs/netify'
@@ -100,21 +103,9 @@ export class PacketRooms<U = unknown> {
   private static readonly encoder: TextEncoder = new TextEncoder()
 
   /**
-   * Decodes UTF-8 byte ranges straight into strings without allocating subarrays
+   * Cached runtime byte helpers
    */
-  private static readonly utf8Slice: (
-    this: Uint8Array,
-    start: number,
-    end: number,
-  ) => string = (
-    Buffer.prototype as unknown as {
-      readonly utf8Slice: (
-        this: Uint8Array,
-        start: number,
-        end: number,
-      ) => string
-    }
-  ).utf8Slice
+  private static readonly runtimeBytes: RuntimeBytes = Runtime.current.bytes
 
   /**
    * Shared scratch buffer for small cross-shard frames copied synchronously by ShardLink
@@ -244,7 +235,7 @@ export class PacketRooms<U = unknown> {
   /**
    * Retry timer for unsynced shards, or null
    */
-  private timer: Timer | null
+  private timer: RuntimeTimeout | null
 
   /**
    * Whether this room manager has been closed
@@ -1016,7 +1007,7 @@ export class PacketRooms<U = unknown> {
       if (same) return this.lastRemoteRoom
     }
 
-    return PacketRooms.utf8Slice.call(payload, 4, 4 + nameLength)
+    return PacketRooms.runtimeBytes.utf8Slice(payload, 4, 4 + nameLength)
   }
 
   /**

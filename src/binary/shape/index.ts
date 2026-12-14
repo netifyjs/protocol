@@ -2,7 +2,9 @@ import {
   ByteBuf,
   DecoderError,
   EncoderError,
+  Runtime,
   type Endian,
+  type RuntimeBytes,
 } from '@netifyjs/netify'
 
 import { Compiled } from '../../compiled/index.ts'
@@ -86,36 +88,6 @@ export type DirectWrite = (
   target: Uint8Array,
   offset: number,
 ) => number
-
-/**
- * Decodes UTF-8 straight out of a byte array
- */
-type Utf8Slice = (this: Uint8Array, start: number, end: number) => string
-
-/**
- * Writes UTF-8 straight into a byte array
- */
-type Utf8Write = (
-  this: Uint8Array,
-  text: string,
-  offset: number,
-  length: number,
-) => number
-
-/**
- * Where Bun keeps its native UTF-8 helpers
- */
-type Utf8Source = {
-  /**
-   * Decodes a byte range
-   */
-  readonly utf8Slice: Utf8Slice
-
-  /**
-   * Writes text at an offset
-   */
-  readonly utf8Write: Utf8Write
-}
 
 /**
  * Shared state while compiling a direct byte reader
@@ -252,18 +224,9 @@ export class BinaryShape<P> {
   private static encodeDepth = 0
 
   /**
-   * Bun's native UTF-8 decoder on plain byte arrays
+   * Cached runtime byte helpers
    */
-  private static readonly utf8Slice: Utf8Slice = (
-    Buffer.prototype as unknown as Utf8Source
-  ).utf8Slice
-
-  /**
-   * Bun's native UTF-8 writer on plain byte arrays
-   */
-  private static readonly utf8Write: Utf8Write = (
-    Buffer.prototype as unknown as Utf8Source
-  ).utf8Write
+  private static readonly runtimeBytes: RuntimeBytes = Runtime.current.bytes
 
   /**
    * Most bytes each kind of number takes
@@ -544,7 +507,7 @@ export class BinaryShape<P> {
       'Failure',
       'Shape',
       'Uuid',
-      'utf8Slice',
+      'runtimeBytes',
       'sb',
       'sv',
     ]
@@ -554,7 +517,7 @@ export class BinaryShape<P> {
       DecoderError,
       BinaryShape,
       UuidField,
-      BinaryShape.utf8Slice,
+      BinaryShape.runtimeBytes,
       BinaryShape.scratchBytes,
       BinaryShape.scratchView,
     ]
@@ -653,7 +616,7 @@ export class BinaryShape<P> {
       'Failure',
       'Buf',
       'Uuid',
-      'utf8Write',
+      'runtimeBytes',
       'sb',
       'sv',
     ]
@@ -662,7 +625,7 @@ export class BinaryShape<P> {
       EncoderError,
       ByteBuf,
       UuidField,
-      BinaryShape.utf8Write,
+      BinaryShape.runtimeBytes,
       BinaryShape.scratchBytes,
       BinaryShape.scratchView,
     ]
@@ -1409,7 +1372,7 @@ export class BinaryShape<P> {
       }
 
       lines.push(
-        `const ${value} = utf8Slice.call(bytes, at, at + ${lengthVar})`,
+        `const ${value} = runtimeBytes.utf8Slice(bytes, at, at + ${lengthVar})`,
         `at += ${lengthVar}`,
       )
       const checks: string[] = []
@@ -2017,9 +1980,9 @@ export class BinaryShape<P> {
         `if (c_${tag} > 0x7f) { ac_${tag} = false; break }`,
         `target[s0_${tag} + i_${tag}] = c_${tag}`,
         '}',
-        `${lenVar} = ac_${tag} ? st_${tag} : utf8Write.call(target, ${value}, s0_${tag}, 3 * st_${tag})`,
+        `${lenVar} = ac_${tag} ? st_${tag} : runtimeBytes.utf8Write(target, ${value}, s0_${tag}, 3 * st_${tag})`,
         '} else {',
-        `${lenVar} = utf8Write.call(target, ${value}, at + ${String(prefix)}, 3 * st_${tag})`,
+        `${lenVar} = runtimeBytes.utf8Write(target, ${value}, at + ${String(prefix)}, 3 * st_${tag})`,
         '}',
         '}',
         `if (${lenVar} > ${String(largest)}) throw new Failure('Length is too large')`,

@@ -1,4 +1,10 @@
-import { EncoderError, type ShardLink } from '@netifyjs/netify'
+import {
+  EncoderError,
+  Runtime,
+  type RuntimeBytes,
+  type RuntimeTimeout,
+  type ShardLink,
+} from '@netifyjs/netify'
 
 import { PacketCodec } from '../codec/index.ts'
 import type { GroupMembership, Session } from '../dispatch/session/index.ts'
@@ -99,21 +105,9 @@ export class SessionRegistry<U = unknown> {
   private static readonly encoder: TextEncoder = new TextEncoder()
 
   /**
-   * Decodes UTF-8 byte ranges straight into strings without allocating subarrays
+   * Cached runtime byte helpers
    */
-  private static readonly utf8Slice: (
-    this: Uint8Array,
-    start: number,
-    end: number,
-  ) => string = (
-    Buffer.prototype as unknown as {
-      readonly utf8Slice: (
-        this: Uint8Array,
-        start: number,
-        end: number,
-      ) => string
-    }
-  ).utf8Slice
+  private static readonly runtimeBytes: RuntimeBytes = Runtime.current.bytes
 
   /**
    * Shared scratch buffer for small cross-shard frames copied synchronously by ShardLink
@@ -254,7 +248,7 @@ export class SessionRegistry<U = unknown> {
   /**
    * Retry timer for unsynced shards, or null
    */
-  private timer: Timer | null
+  private timer: RuntimeTimeout | null
 
   /**
    * Whether this registry has been closed
@@ -1201,7 +1195,7 @@ export class SessionRegistry<U = unknown> {
       if (same) return this.lastRemoteId
     }
 
-    return SessionRegistry.utf8Slice.call(payload, 4, 4 + idLength)
+    return SessionRegistry.runtimeBytes.utf8Slice(payload, 4, 4 + idLength)
   }
 
   /**

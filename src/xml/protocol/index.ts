@@ -1,5 +1,11 @@
-import { ByteBuf, DecoderError, EncoderError } from '@netifyjs/netify'
-import { XML } from 'bun'
+import {
+  ByteBuf,
+  DecoderError,
+  EncoderError,
+  Runtime,
+  type RuntimeXmlDocument,
+  type RuntimeXmlValue,
+} from '@netifyjs/netify'
 
 import { Compiled } from '../../compiled/index.ts'
 import {
@@ -34,26 +40,6 @@ import type { SchemaType } from '../../schema/index.ts'
 import { TextProtocol, type TextFraming } from '../../text/protocol/index.ts'
 import { TreeShape, type TreeStyle } from '../../tree/index.ts'
 import { XmlShape } from '../shape/index.ts'
-
-/**
- * Bun's native UTF-8 decoder on a byte range
- */
-type Utf8Slice = (this: Uint8Array, start: number, end: number) => string
-
-/**
- * Where Bun keeps its native UTF-8 decoder
- */
-type Utf8Source = {
-  /**
-   * Decodes a byte range
-   */
-  readonly utf8Slice: Utf8Slice
-
-  /**
-   * Decodes an ASCII or Latin-1 byte range directly
-   */
-  readonly latin1Slice: Utf8Slice
-}
 
 /**
  * Reads a packet straight off canonical XML bytes, or null
@@ -97,7 +83,7 @@ type FastBytes = {
 /**
  * Turns a parsed root element straight into a packet
  */
-type Parser = (root: XML.Value) => object
+type Parser = (root: RuntimeXmlValue) => object
 
 /**
  * Inline check and XML snippet for one field
@@ -270,13 +256,6 @@ export class XmlProtocol extends TextProtocol {
     bigints: false,
     bytes: false,
   }
-
-  /**
-   * Decodes 7-bit ASCII straight from any Uint8Array
-   */
-  private static readonly latin1Slice: Utf8Slice = (
-    Buffer.prototype as unknown as Utf8Source
-  ).latin1Slice
 
   /**
    * Encodes static XML tag bytes once at registration
@@ -643,7 +622,7 @@ export class XmlProtocol extends TextProtocol {
 
     if (close >= end || close === from) return null
 
-    const name = XmlProtocol.utf8Slice.call(bytes, from, close)
+    const name = XmlProtocol.runtimeBytes.utf8Slice(bytes, from, close)
     return this.writeNames.get(name) ?? this.names.get(name)?.type ?? null
   }
 
@@ -690,7 +669,7 @@ export class XmlProtocol extends TextProtocol {
 
       if (close >= end || close === start + 1) return null
 
-      const name = XmlProtocol.utf8Slice.call(bytes, start + 1, close)
+      const name = XmlProtocol.runtimeBytes.utf8Slice(bytes, start + 1, close)
       entry = this.names.get(name) ?? null
       if (entry !== null) {
         this.lastOpenBytes = entry.openBytes
@@ -717,9 +696,9 @@ export class XmlProtocol extends TextProtocol {
 
     XmlProtocol.checkDepth(text)
 
-    let document: XML.Document
+    let document: RuntimeXmlDocument
     try {
-      document = XML.parse(text)
+      document = Runtime.current.parseXml(text)
     } catch (cause) {
       throw new DecoderError('XML is invalid', { cause })
     }
@@ -761,7 +740,7 @@ export class XmlProtocol extends TextProtocol {
    * @param raw offending frame bytes
    */
   protected override packetInvalid(raw: Uint8Array): InvalidOptions | null {
-    const text = XmlProtocol.utf8Slice.call(raw, 0, raw.length)
+    const text = XmlProtocol.runtimeBytes.utf8Slice(raw, 0, raw.length)
     const match = /^\s*<([A-Za-z_][\w.-]*)(?:[\s/>]|$)/.exec(text)
     const name = match?.[1]
     if (name === undefined) return null
@@ -911,8 +890,20 @@ export class XmlProtocol extends TextProtocol {
   ): Formatter | null {
     const schema = type.schema
     const entries = schema.entries
-    const parameters: string[] = ['schema', 'Failure', 'Xml', 'plain']
-    const values: unknown[] = [schema, EncoderError, XmlShape, XmlShape.plain]
+    const parameters: string[] = [
+      'schema',
+      'Failure',
+      'Xml',
+      'plain',
+      'runtimeBytes',
+    ]
+    const values: unknown[] = [
+      schema,
+      EncoderError,
+      XmlShape,
+      XmlShape.plain,
+      TextProtocol.runtimeBytes,
+    ]
     const checks: string[] =
       schema.rules.length > 0
         ? [
@@ -974,12 +965,8 @@ export class XmlProtocol extends TextProtocol {
 
     const entries = schema.entries
     const maker = Packet.maker<P>(type)
-    const parameters: string[] = ['type', 'utf8Slice', 'latin1Slice']
-    const values: unknown[] = [
-      type,
-      XmlProtocol.utf8Slice,
-      XmlProtocol.latin1Slice,
-    ]
+    const parameters: string[] = ['type', 'runtimeBytes']
+    const values: unknown[] = [type, TextProtocol.runtimeBytes]
     if (maker !== null) {
       parameters.push('make')
       values.push(maker)
@@ -1128,7 +1115,7 @@ export class XmlProtocol extends TextProtocol {
       context.values.push(UuidField)
       return [
         'if (at + 36 >= end || bytes[at + 36] !== 0x3c) return null',
-        `${value} = latin1Slice.call(bytes, at, at + 36)`,
+        `${value} = runtimeBytes.latin1Slice(bytes, at, at + 36)`,
         `if (!${uuidParam}.isValid(${value})) return null`,
         `${value} = ${uuidParam}.normalise(${value})`,
         'at += 36',
@@ -1180,7 +1167,7 @@ export class XmlProtocol extends TextProtocol {
         'if (at >= end) return null',
         `const dl_${tag} = at - ds_${tag}`,
         `if (dl_${tag} < 20 || dl_${tag} > 27) return null`,
-        `${value} = ${dateParam}.parseIso(latin1Slice.call(bytes, ds_${tag}, at))`,
+        `${value} = ${dateParam}.parseIso(runtimeBytes.latin1Slice(bytes, ds_${tag}, at))`,
         `if (${value} === null) return null`,
         `const dm_${tag} = ${value}.getTime()`,
         `if (dm_${tag} < ${String(field.minMs)} || dm_${tag} > ${String(field.maxMs)}) return null`,
@@ -1202,7 +1189,7 @@ export class XmlProtocol extends TextProtocol {
         'at += 1',
         '}',
         'if (at >= end) return null',
-        `${value} = (chh_${tag} & 0x80) === 0 ? latin1Slice.call(bytes, cs_${tag}, at) : utf8Slice.call(bytes, cs_${tag}, at)`,
+        `${value} = (chh_${tag} & 0x80) === 0 ? runtimeBytes.latin1Slice(bytes, cs_${tag}, at) : runtimeBytes.utf8Slice(bytes, cs_${tag}, at)`,
         `if (${choiceParam}.indexOf(${value}) < 0) return null`,
       ].join('\n')
     }
@@ -1304,7 +1291,7 @@ export class XmlProtocol extends TextProtocol {
         'else return null',
         'if (at >= end || bytes[at] !== 0x3c) return null',
         `if (at - bs_${tag} > 21) return null`,
-        `${value} = BigInt(latin1Slice.call(bytes, bs_${tag}, at))`,
+        `${value} = BigInt(runtimeBytes.latin1Slice(bytes, bs_${tag}, at))`,
         `if (${value} < ${minParam} || ${value} > ${maxParam}) return null`,
       ].join('\n')
     }
@@ -1332,7 +1319,7 @@ export class XmlProtocol extends TextProtocol {
         '}',
         'if (at >= end) return null',
         `if (at - ys_${tag} > ${String(longest)}) return null`,
-        `try { ${value} = Uint8Array.fromBase64(latin1Slice.call(bytes, ys_${tag}, at)) } catch { return null }`,
+        `try { ${value} = runtimeBytes.fromBase64(runtimeBytes.latin1Slice(bytes, ys_${tag}, at)) } catch { return null }`,
         minCheck,
         maxCheck,
       ]
@@ -1546,8 +1533,8 @@ export class XmlProtocol extends TextProtocol {
       boundParameters: [],
       boundValues: [],
       boundHelpers: [],
-      writeParameters: ['Failure', 'plain', 'utf8Write'],
-      writeValues: [EncoderError, XmlShape.plain, TextProtocol.utf8Write],
+      writeParameters: ['Failure', 'plain', 'runtimeBytes'],
+      writeValues: [EncoderError, XmlShape.plain, TextProtocol.runtimeBytes],
       writeHelpers: [],
       helperNames: new Map<
         unknown,
@@ -1805,11 +1792,11 @@ export class XmlProtocol extends TextProtocol {
           '}',
           `if (!ac_${tag}) {`,
           `if (!plain.test(${value})) return ${failReturn}`,
-          `at += utf8Write.call(target, ${value}, at, 3 * sl_${tag})`,
+          `at += runtimeBytes.utf8Write(target, ${value}, at, 3 * sl_${tag})`,
           '}',
           '} else {',
           `if (!plain.test(${value})) return ${failReturn}`,
-          `at += utf8Write.call(target, ${value}, at, 3 * sl_${tag})`,
+          `at += runtimeBytes.utf8Write(target, ${value}, at, 3 * sl_${tag})`,
           '}',
           '}',
         ],
@@ -1890,7 +1877,7 @@ export class XmlProtocol extends TextProtocol {
         bound: [],
         write: [
           `if (typeof ${value} !== 'string' || ${fieldName}.indexOf(${value}) < 0) throw new Failure('Choice is unknown')`,
-          `at += utf8Write.call(target, ${value}, at, 3 * ${value}.length)`,
+          `at += runtimeBytes.utf8Write(target, ${value}, at, 3 * ${value}.length)`,
         ],
       }
     }
@@ -2030,8 +2017,8 @@ export class XmlProtocol extends TextProtocol {
         ],
         write: [
           `if (${checks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Bytes are invalid')`,
-          `const b64_${tag} = ${value}.toBase64()`,
-          `if (b64_${tag}.length > 0) at += utf8Write.call(target, b64_${tag}, at, b64_${tag}.length)`,
+          `const b64_${tag} = runtimeBytes.toBase64(${value})`,
+          `if (b64_${tag}.length > 0) at += runtimeBytes.utf8Write(target, b64_${tag}, at, b64_${tag}.length)`,
         ],
       }
     }
@@ -2445,7 +2432,7 @@ export class XmlProtocol extends TextProtocol {
       'while (at < end && bytes[at] >= 48 && bytes[at] <= 57) at += 1',
       '}',
       `if (at - fs_${tag} > 32 || at >= end || bytes[at] !== 0x3c) return null`,
-      `${value} = Number(latin1Slice.call(bytes, fs_${tag}, at))`,
+      `${value} = Number(runtimeBytes.latin1Slice(bytes, fs_${tag}, at))`,
       `if (!Number.isFinite(${value}) || ${value} < ${min} || ${value} > ${max}) return null`,
     ].join('\n')
   }
@@ -2478,7 +2465,7 @@ export class XmlProtocol extends TextProtocol {
       'while (at < end && bytes[at] >= 48 && bytes[at] <= 57) at += 1',
       '}',
       `if (at - fs_${tag} > 32 || at >= end || bytes[at] !== 0x3c) return null`,
-      `${value} = Number(latin1Slice.call(bytes, fs_${tag}, at))`,
+      `${value} = Number(runtimeBytes.latin1Slice(bytes, fs_${tag}, at))`,
       `if (!Number.isFinite(${value})) return null`,
     ].join('\n')
   }
@@ -2511,7 +2498,7 @@ export class XmlProtocol extends TextProtocol {
       'at += 1',
       '}',
       'if (at >= end) return null',
-      `${value} = (h${tag} & 0x80) === 0 ? latin1Slice.call(bytes, s${tag}, at) : utf8Slice.call(bytes, s${tag}, at)`,
+      `${value} = (h${tag} & 0x80) === 0 ? runtimeBytes.latin1Slice(bytes, s${tag}, at) : runtimeBytes.utf8Slice(bytes, s${tag}, at)`,
       ...(checks.length === 0
         ? []
         : [`if (${checks.join(' || ')}) return null`]),
@@ -2701,7 +2688,7 @@ export class XmlProtocol extends TextProtocol {
 
       return {
         check: `if (${checks.join(' || ')}) throw new Failure(${owner}.refusal(${value}) ?? 'Bytes are invalid')`,
-        emit: `${value}.toBase64()`,
+        emit: `runtimeBytes.toBase64(${value})`,
       }
     }
 

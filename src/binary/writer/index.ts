@@ -1,26 +1,12 @@
-import { ByteBuf, EncoderError, type Endian } from '@netifyjs/netify'
+import {
+  ByteBuf,
+  EncoderError,
+  Runtime,
+  type Endian,
+  type RuntimeBytes,
+} from '@netifyjs/netify'
 
 import type { PrefixSize } from '../../field/text/index.ts'
-
-/**
- * Writes UTF-8 straight into a byte array
- */
-type Utf8Write = (
-  this: Uint8Array,
-  text: string,
-  offset: number,
-  length: number,
-) => number
-
-/**
- * Where Bun keeps its native UTF-8 writer
- */
-type Utf8Source = {
-  /**
-   * Writes text at an offset
-   */
-  readonly utf8Write: Utf8Write
-}
 
 /**
  * Writes the fields of one packet into its own reused buffer or into room made for it
@@ -37,11 +23,9 @@ export class PacketWriter {
   }
 
   /**
-   * Bun's native UTF-8 writer on plain byte arrays
+   * Cached runtime byte helpers
    */
-  private static readonly utf8Write: Utf8Write = (
-    Buffer.prototype as unknown as Utf8Source
-  ).utf8Write
+  private static readonly runtimeBytes: RuntimeBytes = Runtime.current.bytes
 
   /**
    * Most bytes one packet can take
@@ -391,7 +375,12 @@ export class PacketWriter {
 
     const byteLength = Buffer.byteLength(value)
     const wideAt = this.room(prefix + byteLength)
-    PacketWriter.utf8Write.call(this.buffer, value, wideAt + prefix, byteLength)
+    PacketWriter.runtimeBytes.utf8Write(
+      this.buffer,
+      value,
+      wideAt + prefix,
+      byteLength,
+    )
     this.position = wideAt
     this.size(prefix, byteLength)
     this.position = wideAt + prefix + byteLength

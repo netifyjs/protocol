@@ -27,6 +27,7 @@ import { UnionField } from '../field/union/index.ts'
 import { UuidField } from '../field/uuid/index.ts'
 import type { Role } from '../protocol/index.ts'
 import { Schema, type SchemaType } from '../schema/index.ts'
+import { TreeShape } from '../tree/index.ts'
 
 /**
  * Wire format spoken by a built-in protocol
@@ -1406,7 +1407,7 @@ export class SchemaDescriber {
     }
 
     if (typeof value === 'bigint') return value.toString()
-    if (value instanceof Uint8Array) return value.toBase64()
+    if (value instanceof Uint8Array) return TreeShape.toBase64(value)
     if (value instanceof Date) return value.toISOString()
     if (value instanceof Set) {
       return Array.from(

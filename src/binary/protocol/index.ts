@@ -4,6 +4,7 @@ import {
   ByteBuf,
   DecoderError,
   EncoderError,
+  Runtime,
   type DecoderOptions,
   type Endian,
 } from '@netifyjs/netify'
@@ -830,15 +831,7 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
 
     if (rawLength >= config.threshold) {
       const raw = writer.slice(prefixSize)
-      const compressed =
-        config.level === undefined
-          ? Bun.zstdCompressSync(raw)
-          : Bun.zstdCompressSync(raw, {
-              /**
-               * Zstd compression level
-               */
-              level: config.level,
-            })
+      const compressed = Runtime.current.zstdCompressSync(raw, config.level)
 
       if (
         compressed.length < rawLength &&

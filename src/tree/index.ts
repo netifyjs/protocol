@@ -1804,7 +1804,7 @@ export class TreeShape<P> {
    * Encodes bytes as standard base64 text
    * @param bytes raw bytes to encode
    */
-  private static toBase64(bytes: Uint8Array): string {
+  public static toBase64(bytes: Uint8Array): string {
     if (TreeShape.nativeToBase64 !== null) {
       return TreeShape.nativeToBase64.call(bytes)
     }

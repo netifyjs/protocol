@@ -1,9 +1,11 @@
 import {
   DecoderError,
   EncoderError,
+  Runtime,
   type ByteBuf,
   type DecoderOptions,
   type Endian,
+  type RuntimeBytes,
 } from '@netifyjs/netify'
 
 import { BinaryCodec } from '../../binary/codec/index.ts'
@@ -27,21 +29,6 @@ import { MessagePackFrameCodec } from '../frames/index.ts'
 import { MessagePackReader } from '../reader/index.ts'
 import { MessagePackShape } from '../shape/index.ts'
 import { MessagePackWriter } from '../writer/index.ts'
-
-/**
- * Bun's native UTF-8 decoder on a byte range
- */
-type Utf8Slice = (this: Uint8Array, start: number, end: number) => string
-
-/**
- * Where Bun keeps its native UTF-8 decoder
- */
-type Utf8Source = {
-  /**
-   * Decodes a byte range
-   */
-  readonly utf8Slice: Utf8Slice
-}
 
 /**
  * How a MessagePack protocol frames and tags its packets
@@ -139,11 +126,9 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
   private static readonly maxScratch: number = 64 * 1024
 
   /**
-   * Decodes UTF-8 straight from any Uint8Array
+   * Cached runtime byte helpers
    */
-  private static readonly utf8Slice: Utf8Slice = (
-    Buffer.prototype as unknown as Utf8Source
-  ).utf8Slice
+  private static readonly runtimeBytes: RuntimeBytes = Runtime.current.bytes
 
   /**
    * 64 bit numbers as bigints and bytes as bytes
@@ -813,7 +798,11 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
     const nameEnd = at + 1 + nameLength
     if (nameEnd > end) return null
 
-    const name = MessagePackProtocol.utf8Slice.call(bytes, at + 1, nameEnd)
+    const name = MessagePackProtocol.runtimeBytes.utf8Slice(
+      bytes,
+      at + 1,
+      nameEnd,
+    )
     const entry = this.names.get(name) ?? null
     const fast = entry?.fast ?? null
     if (entry === null || fast?.entries !== count) return null
@@ -875,7 +864,8 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
     const finish = start + length
     if (finish > end) return -1
 
-    return MessagePackProtocol.utf8Slice.call(bytes, start, finish) === key
+    return MessagePackProtocol.runtimeBytes.utf8Slice(bytes, start, finish) ===
+      key
       ? finish
       : -1
   }
@@ -918,7 +908,7 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
     const finish = start + length
     if (finish > end) return null
 
-    return MessagePackProtocol.utf8Slice.call(bytes, start, finish)
+    return MessagePackProtocol.runtimeBytes.utf8Slice(bytes, start, finish)
   }
 
   /**

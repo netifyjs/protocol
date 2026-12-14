@@ -1,6 +1,4 @@
-import type { RedisClient } from 'bun'
-
-import type { Logger } from '@netifyjs/netify'
+import { Runtime, type Logger, type RuntimeRedisClient } from '@netifyjs/netify'
 
 import type { LimitStore } from '../limit/index.ts'
 import { MemoryLimitStore } from '../memory/index.ts'
@@ -13,7 +11,7 @@ export type RedisLimitFailure = 'fallback' | 'deny' | 'allow' | 'throw'
 /**
  * Minimal Redis client surface used by RedisLimitStore
  */
-export type RedisLimitClient = Pick<RedisClient, 'send'>
+export type RedisLimitClient = RuntimeRedisClient
 
 /**
  * Settings for RedisLimitStore
@@ -93,9 +91,9 @@ return 1`
   /**
    * SHA1 digest of the Lua script for EVALSHA calls
    */
-  private static readonly takeSha: string = new Bun.CryptoHasher('sha1')
-    .update(RedisLimitStore.takeScript)
-    .digest('hex')
+  private static readonly takeSha: string = Runtime.current.sha1Hex(
+    RedisLimitStore.takeScript,
+  )
 
   /**
    * Connection the commands run on

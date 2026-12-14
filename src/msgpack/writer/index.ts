@@ -1,24 +1,4 @@
-import { EncoderError } from '@netifyjs/netify'
-
-/**
- * Bun's native UTF-8 encoder into a byte range
- */
-type Utf8Write = (
-  this: Uint8Array,
-  text: string,
-  offset: number,
-  length: number,
-) => number
-
-/**
- * Where Bun keeps its native UTF-8 encoder
- */
-type Utf8Source = {
-  /**
-   * Encodes text at an offset
-   */
-  readonly utf8Write: Utf8Write
-}
+import { EncoderError, Runtime, type RuntimeBytes } from '@netifyjs/netify'
 
 /**
  * Writes plain values as MessagePack into one reused buffer
@@ -26,11 +6,9 @@ type Utf8Source = {
  */
 export class MessagePackWriter {
   /**
-   * Encodes UTF-8 straight into any Uint8Array
+   * Cached runtime byte helpers
    */
-  private static readonly utf8Write: Utf8Write = (
-    Buffer.prototype as unknown as Utf8Source
-  ).utf8Write
+  private static readonly runtimeBytes: RuntimeBytes = Runtime.current.bytes
 
   /**
    * Most lists and maps one value nests
@@ -273,7 +251,12 @@ export class MessagePackWriter {
 
     const at = this.at
     this.header(size, header, 0xa0, 0xd9)
-    MessagePackWriter.utf8Write.call(this.bytes, value, at + header, size)
+    MessagePackWriter.runtimeBytes.utf8Write(
+      this.bytes,
+      value,
+      at + header,
+      size,
+    )
     this.at = at + header + size
   }
 

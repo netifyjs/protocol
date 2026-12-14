@@ -89,26 +89,6 @@ type ByteReader = (
 ) => object | null
 
 /**
- * Reads UTF-8 bytes from a range of a byte array
- */
-type Utf8Slice = (this: Uint8Array, start?: number, end?: number) => string
-
-/**
- * Where Bun keeps its UTF-8 decoder
- */
-type Utf8Source = {
-  /**
-   * Decodes a byte slice as UTF-8
-   */
-  readonly utf8Slice: Utf8Slice
-
-  /**
-   * Decodes an ASCII or Latin-1 byte slice directly
-   */
-  readonly latin1Slice: Utf8Slice
-}
-
-/**
  * Shared state while compiling a JSON byte reader
  */
 type JsonReadContext = {
@@ -285,13 +265,6 @@ export class JsonProtocol extends TextProtocol {
    * Deepest nesting allowed in incoming JSON
    */
   private static readonly deepest: number = 256
-
-  /**
-   * Bun's native Latin-1 slice reader for 7-bit ASCII text
-   */
-  private static readonly latin1Slice: Utf8Slice = (
-    Buffer.prototype as Utf8Source
-  ).latin1Slice
 
   /**
    * Property naming each packet's type
@@ -687,7 +660,7 @@ export class JsonProtocol extends TextProtocol {
     if (escaped) {
       try {
         const parsed: unknown = JSON.parse(
-          JsonProtocol.utf8Slice.call(bytes, from - 1, close + 1),
+          JsonProtocol.runtimeBytes.utf8Slice(bytes, from - 1, close + 1),
         )
         if (typeof parsed !== 'string') return null
 
@@ -696,7 +669,7 @@ export class JsonProtocol extends TextProtocol {
         return null
       }
     } else {
-      name = JsonProtocol.utf8Slice.call(bytes, from, close)
+      name = JsonProtocol.runtimeBytes.utf8Slice(bytes, from, close)
     }
 
     return this.writeNames.get(name) ?? this.names.get(name)?.type ?? null
@@ -746,7 +719,7 @@ export class JsonProtocol extends TextProtocol {
 
       if (close >= end) return null
 
-      const name = JsonProtocol.utf8Slice.call(bytes, at, close)
+      const name = JsonProtocol.runtimeBytes.utf8Slice(bytes, at, close)
       entry = this.names.get(name) ?? null
       if (entry !== null) {
         this.lastTagBytes = entry.tagBytes
@@ -807,7 +780,9 @@ export class JsonProtocol extends TextProtocol {
    */
   protected override packetInvalid(raw: Uint8Array): InvalidOptions | null {
     try {
-      const text = JsonProtocol.utf8Slice.call(raw, 0, raw.length).trim()
+      const text = JsonProtocol.runtimeBytes
+        .utf8Slice(raw, 0, raw.length)
+        .trim()
       JsonField.scan(text, JsonProtocol.deepest, 'Packet is too deep')
 
       const parsed: unknown = JSON.parse(text)
@@ -888,8 +863,18 @@ export class JsonProtocol extends TextProtocol {
   ): Formatter | null {
     const schema = type.schema
     const entries = schema.entries
-    const parameters: string[] = ['schema', 'Failure', 'plainText']
-    const values: unknown[] = [schema, EncoderError, JsonProtocol.plainText]
+    const parameters: string[] = [
+      'schema',
+      'Failure',
+      'plainText',
+      'runtimeBytes',
+    ]
+    const values: unknown[] = [
+      schema,
+      EncoderError,
+      JsonProtocol.plainText,
+      TextProtocol.runtimeBytes,
+    ]
     const checks: string[] =
       schema.rules.length > 0
         ? [
@@ -945,12 +930,8 @@ export class JsonProtocol extends TextProtocol {
     const schema = type.schema
     const entries = schema.entries
     const maker = Packet.maker<P>(type)
-    const parameters: string[] = ['type', 'utf8Slice', 'latin1Slice']
-    const values: unknown[] = [
-      type,
-      JsonProtocol.utf8Slice,
-      JsonProtocol.latin1Slice,
-    ]
+    const parameters: string[] = ['type', 'runtimeBytes']
+    const values: unknown[] = [type, TextProtocol.runtimeBytes]
     if (maker !== null) {
       parameters.push('make')
       values.push(maker)
@@ -1153,7 +1134,7 @@ export class JsonProtocol extends TextProtocol {
       context.values.push(UuidField)
       return [
         'if (at + 38 > end || bytes[at] !== 0x22 || bytes[at + 37] !== 0x22) return null',
-        `${value} = latin1Slice.call(bytes, at + 1, at + 37)`,
+        `${value} = runtimeBytes.latin1Slice(bytes, at + 1, at + 37)`,
         `if (!${uuidParam}.isValid(${value})) return null`,
         `${value} = ${uuidParam}.normalise(${value})`,
         'at += 38',
@@ -1211,7 +1192,7 @@ export class JsonProtocol extends TextProtocol {
         'if (at >= end) return null',
         `const dl_${tag} = at - ds_${tag}`,
         `if (dl_${tag} < 20 || dl_${tag} > 27) return null`,
-        `${value} = ${dateParam}.parseIso(latin1Slice.call(bytes, ds_${tag}, at))`,
+        `${value} = ${dateParam}.parseIso(runtimeBytes.latin1Slice(bytes, ds_${tag}, at))`,
         'at += 1',
         `if (${value} === null) return null`,
         `const dm_${tag} = ${value}.getTime()`,
@@ -1236,7 +1217,7 @@ export class JsonProtocol extends TextProtocol {
         'at += 1',
         '}',
         'if (at >= end) return null',
-        `${value} = (chh_${tag} & 0x80) === 0 ? latin1Slice.call(bytes, cs_${tag}, at) : utf8Slice.call(bytes, cs_${tag}, at)`,
+        `${value} = (chh_${tag} & 0x80) === 0 ? runtimeBytes.latin1Slice(bytes, cs_${tag}, at) : runtimeBytes.utf8Slice(bytes, cs_${tag}, at)`,
         'at += 1',
         `if (${choiceParam}.indexOf(${value}) < 0) return null`,
       ].join('\n')
@@ -1371,7 +1352,7 @@ export class JsonProtocol extends TextProtocol {
         'else return null',
         'if (at >= end || bytes[at] !== 0x22) return null',
         `if (at - bs_${tag} > 21) return null`,
-        `${value} = BigInt(latin1Slice.call(bytes, bs_${tag}, at))`,
+        `${value} = BigInt(runtimeBytes.latin1Slice(bytes, bs_${tag}, at))`,
         'at += 1',
         `if (${value} < ${minParam} || ${value} > ${maxParam}) return null`,
       ].join('\n')
@@ -1402,7 +1383,7 @@ export class JsonProtocol extends TextProtocol {
         '}',
         'if (at >= end) return null',
         `if (at - ys_${tag} > ${String(longest)}) return null`,
-        `try { ${value} = Uint8Array.fromBase64(latin1Slice.call(bytes, ys_${tag}, at)) } catch { return null }`,
+        `try { ${value} = runtimeBytes.fromBase64(runtimeBytes.latin1Slice(bytes, ys_${tag}, at)) } catch { return null }`,
         'at += 1',
         minCheck,
         maxCheck,
@@ -1757,11 +1738,11 @@ export class JsonProtocol extends TextProtocol {
       boundParameters: [],
       boundValues: [],
       boundHelpers: [],
-      writeParameters: ['Failure', 'plainText', 'utf8Write'],
+      writeParameters: ['Failure', 'plainText', 'runtimeBytes'],
       writeValues: [
         EncoderError,
         JsonProtocol.plainText,
-        TextProtocol.utf8Write,
+        TextProtocol.runtimeBytes,
       ],
       writeHelpers: [],
       helperNames: new Map<
@@ -2081,11 +2062,11 @@ export class JsonProtocol extends TextProtocol {
           '}',
           `if (!ac_${tag}) {`,
           `if (!plainText.test(${value})) return ${failReturn}`,
-          `at += utf8Write.call(target, ${value}, at, 3 * sl_${tag})`,
+          `at += runtimeBytes.utf8Write(target, ${value}, at, 3 * sl_${tag})`,
           '}',
           '} else {',
           `if (!plainText.test(${value})) return ${failReturn}`,
-          `at += utf8Write.call(target, ${value}, at, 3 * sl_${tag})`,
+          `at += runtimeBytes.utf8Write(target, ${value}, at, 3 * sl_${tag})`,
           '}',
           '}',
           'target[at++] = 0x22',
@@ -2174,7 +2155,7 @@ export class JsonProtocol extends TextProtocol {
         write: [
           `if (typeof ${value} !== 'string' || ${fieldName}.indexOf(${value}) < 0) throw new Failure('Choice is unknown')`,
           'target[at++] = 0x22',
-          `at += utf8Write.call(target, ${value}, at, 3 * ${value}.length)`,
+          `at += runtimeBytes.utf8Write(target, ${value}, at, 3 * ${value}.length)`,
           'target[at++] = 0x22',
         ],
       }
@@ -2338,8 +2319,8 @@ export class JsonProtocol extends TextProtocol {
         write: [
           `if (${checks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Bytes are invalid')`,
           'target[at++] = 0x22',
-          `const b64_${tag} = ${value}.toBase64()`,
-          `if (b64_${tag}.length > 0) at += utf8Write.call(target, b64_${tag}, at, b64_${tag}.length)`,
+          `const b64_${tag} = runtimeBytes.toBase64(${value})`,
+          `if (b64_${tag}.length > 0) at += runtimeBytes.utf8Write(target, b64_${tag}, at, b64_${tag}.length)`,
           'target[at++] = 0x22',
         ],
       }
@@ -2786,7 +2767,7 @@ export class JsonProtocol extends TextProtocol {
       'while (at < end && bytes[at] >= 48 && bytes[at] <= 57) at += 1',
       '}',
       `if (at - fs_${tag} > 32 || at >= end || (bytes[at] !== 0x2c && bytes[at] !== ${String(closing)})) return null`,
-      `${value} = Number(latin1Slice.call(bytes, fs_${tag}, at))`,
+      `${value} = Number(runtimeBytes.latin1Slice(bytes, fs_${tag}, at))`,
       `if (!Number.isFinite(${value}) || ${value} < ${min} || ${value} > ${max}) return null`,
     ].join('\n')
   }
@@ -2824,7 +2805,7 @@ export class JsonProtocol extends TextProtocol {
       'while (at < end && bytes[at] >= 48 && bytes[at] <= 57) at += 1',
       '}',
       `if (at - fs_${tag} > 32 || at >= end || (bytes[at] !== 0x2c && bytes[at] !== ${String(closing)})) return null`,
-      `${value} = Number(latin1Slice.call(bytes, fs_${tag}, at))`,
+      `${value} = Number(runtimeBytes.latin1Slice(bytes, fs_${tag}, at))`,
       `if (!Number.isFinite(${value})) return null`,
     ].join('\n')
   }
@@ -2857,7 +2838,7 @@ export class JsonProtocol extends TextProtocol {
       'at += 1',
       '}',
       'if (at >= end) return null',
-      `${value} = (h${tag} & 0x80) === 0 ? latin1Slice.call(bytes, s${tag}, at) : utf8Slice.call(bytes, s${tag}, at)`,
+      `${value} = (h${tag} & 0x80) === 0 ? runtimeBytes.latin1Slice(bytes, s${tag}, at) : runtimeBytes.utf8Slice(bytes, s${tag}, at)`,
       'at += 1',
       ...(checks.length === 0
         ? []
@@ -2983,7 +2964,7 @@ export class JsonProtocol extends TextProtocol {
 
       return {
         check: `if (${checks.join(' || ')}) throw new Failure(${owner}.refusal(${value}) ?? 'Bytes are invalid')`,
-        emit: `('"' + ${value}.toBase64() + '"')`,
+        emit: `('"' + runtimeBytes.toBase64(${value}) + '"')`,
       }
     }
 

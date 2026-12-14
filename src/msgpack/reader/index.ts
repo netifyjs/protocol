@@ -1,19 +1,4 @@
-import { DecoderError } from '@netifyjs/netify'
-
-/**
- * Bun's native UTF-8 decoder on a byte range
- */
-type Utf8Slice = (this: Uint8Array, start: number, end: number) => string
-
-/**
- * Where Bun keeps its native UTF-8 decoder
- */
-type Utf8Source = {
-  /**
-   * Decodes a byte range
-   */
-  readonly utf8Slice: Utf8Slice
-}
+import { DecoderError, Runtime, type RuntimeBytes } from '@netifyjs/netify'
 
 /**
  * Reads one MessagePack value into plain values, refusing extensions
@@ -21,11 +6,9 @@ type Utf8Source = {
  */
 export class MessagePackReader {
   /**
-   * Decodes UTF-8 straight from any Uint8Array
+   * Cached runtime byte helpers
    */
-  private static readonly utf8Slice: Utf8Slice = (
-    Buffer.prototype as unknown as Utf8Source
-  ).utf8Slice
+  private static readonly runtimeBytes: RuntimeBytes = Runtime.current.bytes
 
   /**
    * Nothing to read
@@ -259,7 +242,7 @@ export class MessagePackReader {
     if (end > this.limit) throw new DecoderError('Packet is invalid')
 
     this.at = end
-    return MessagePackReader.utf8Slice.call(bytes, at, end)
+    return MessagePackReader.runtimeBytes.utf8Slice(bytes, at, end)
   }
 
   /**

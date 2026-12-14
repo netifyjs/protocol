@@ -2,7 +2,9 @@ import {
   ByteBuf,
   DecoderError,
   EncoderError,
+  Runtime,
   type DecoderOptions,
+  type RuntimeBytes,
 } from '@netifyjs/netify'
 
 import type { InvalidOptions } from '../../invalid/index.ts'
@@ -41,36 +43,6 @@ export type TextFraming = {
 }
 
 /**
- * Writes text as UTF-8 into bytes and says how many it took
- */
-type Utf8Write = (
-  this: Uint8Array,
-  text: string,
-  offset: number,
-  length: number,
-) => number
-
-/**
- * Reads UTF-8 bytes from a range of a byte array
- */
-type Utf8Slice = (this: Uint8Array, start?: number, end?: number) => string
-
-/**
- * Where Bun keeps its UTF-8 helpers
- */
-type Utf8Source = {
-  /**
-   * Writes text as UTF-8 at an offset
-   */
-  readonly utf8Write: Utf8Write
-
-  /**
-   * Decodes a byte slice as UTF-8
-   */
-  readonly utf8Slice: Utf8Slice
-}
-
-/**
  * Text packets cut by a delimiter on streams and sent whole on WebSockets
  * @class
  */
@@ -81,18 +53,9 @@ export abstract class TextProtocol extends Protocol {
   public static readonly defaultMaxFrameLength: number = 64 * 1024
 
   /**
-   * Bun's native UTF-8 writer, called on plain byte arrays
+   * Cached runtime byte helpers
    */
-  protected static readonly utf8Write: Utf8Write = (
-    Buffer.prototype as Utf8Source
-  ).utf8Write
-
-  /**
-   * Bun's native UTF-8 slice reader
-   */
-  protected static readonly utf8Slice: Utf8Slice = (
-    Buffer.prototype as Utf8Source
-  ).utf8Slice
+  protected static readonly runtimeBytes: RuntimeBytes = Runtime.current.bytes
 
   /**
    * Shared scratch buffer for decoding short WebSocket text frames
@@ -177,7 +140,7 @@ export abstract class TextProtocol extends Protocol {
       const size =
         text.length === 0
           ? 0
-          : TextProtocol.utf8Write.call(scratch, text, 0, maxBytes)
+          : TextProtocol.runtimeBytes.utf8Write(scratch, text, 0, maxBytes)
       if (size > this.maxFrameLength) {
         throw new EncoderError('Packet is too large')
       }
@@ -194,7 +157,7 @@ export abstract class TextProtocol extends Protocol {
     }
 
     const bytes = new Uint8Array(size + 1)
-    if (size > 0) TextProtocol.utf8Write.call(bytes, text, 0, size)
+    if (size > 0) TextProtocol.runtimeBytes.utf8Write(bytes, text, 0, size)
     bytes[size] = this.delimiter
     return bytes
   }
@@ -213,7 +176,7 @@ export abstract class TextProtocol extends Protocol {
       const size =
         text.length === 0
           ? 0
-          : TextProtocol.utf8Write.call(scratch, text, 0, maxBytes)
+          : TextProtocol.runtimeBytes.utf8Write(scratch, text, 0, maxBytes)
       if (size > this.maxFrameLength) {
         throw new EncoderError('Packet is too large')
       }
@@ -229,7 +192,7 @@ export abstract class TextProtocol extends Protocol {
     }
 
     const bytes = new Uint8Array(size)
-    if (size > 0) TextProtocol.utf8Write.call(bytes, text, 0, size)
+    if (size > 0) TextProtocol.runtimeBytes.utf8Write(bytes, text, 0, size)
     return bytes
   }
 
@@ -240,7 +203,7 @@ export abstract class TextProtocol extends Protocol {
    * @param end index just past the text
    */
   public decodeText(bytes: Uint8Array, start: number, end: number): string {
-    return TextProtocol.utf8Slice.call(bytes, start, end)
+    return TextProtocol.runtimeBytes.utf8Slice(bytes, start, end)
   }
 
   /**
@@ -257,7 +220,7 @@ export abstract class TextProtocol extends Protocol {
         const written =
           text.length === 0
             ? 0
-            : TextProtocol.utf8Write.call(scratch, text, 0, maxBytes)
+            : TextProtocol.runtimeBytes.utf8Write(scratch, text, 0, maxBytes)
         const parsed = this.parseBytes(scratch, 0, written)
         if (parsed !== null) return parsed
       }
@@ -279,7 +242,7 @@ export abstract class TextProtocol extends Protocol {
       if (fast !== null) return fast
     }
 
-    return this.message(TextProtocol.utf8Slice.call(bytes, start, end))
+    return this.message(TextProtocol.runtimeBytes.utf8Slice(bytes, start, end))
   }
 
   /**
@@ -312,7 +275,7 @@ export abstract class TextProtocol extends Protocol {
     const text = this.formatted(packet)
     if (text === null) return -1
 
-    const written = TextProtocol.utf8Write.call(
+    const written = TextProtocol.runtimeBytes.utf8Write(
       target,
       text,
       offset,

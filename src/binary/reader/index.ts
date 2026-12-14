@@ -1,21 +1,12 @@
-import { ByteBuf, DecoderError, type Endian } from '@netifyjs/netify'
+import {
+  ByteBuf,
+  DecoderError,
+  Runtime,
+  type Endian,
+  type RuntimeBytes,
+} from '@netifyjs/netify'
 
 import type { PrefixSize } from '../../field/text/index.ts'
-
-/**
- * Decodes UTF-8 straight out of a byte array
- */
-type Utf8Slice = (this: Uint8Array, start: number, end: number) => string
-
-/**
- * Where Bun keeps its native UTF-8 decoder
- */
-type Utf8Source = {
-  /**
-   * Decodes a byte range
-   */
-  readonly utf8Slice: Utf8Slice
-}
 
 /**
  * Reads the fields of one packet straight off its bytes, never past its end
@@ -28,11 +19,9 @@ export class PacketReader {
   private static readonly empty: ByteBuf = ByteBuf.allocate(0)
 
   /**
-   * Decodes UTF-8 straight from any Uint8Array
+   * Cached runtime byte helpers
    */
-  private static readonly utf8Slice: Utf8Slice = (
-    Buffer.prototype as unknown as Utf8Source
-  ).utf8Slice
+  private static readonly runtimeBytes: RuntimeBytes = Runtime.current.bytes
 
   /**
    * Largest copy that's quicker to allocate and fill than to slice
@@ -366,7 +355,7 @@ export class PacketReader {
     const size = this.size(prefix)
     const at = this.take(size)
 
-    return PacketReader.utf8Slice.call(this.source, at, at + size)
+    return PacketReader.runtimeBytes.utf8Slice(this.source, at, at + size)
   }
 
   /**

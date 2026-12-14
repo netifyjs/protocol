@@ -1,4 +1,9 @@
-import { ByteBuf, EncoderError } from '@netifyjs/netify'
+import {
+  ByteBuf,
+  EncoderError,
+  Runtime,
+  type RuntimeBytes,
+} from '@netifyjs/netify'
 
 import { Compiled } from '../../compiled/index.ts'
 import type { FieldType } from '../../field/base/index.ts'
@@ -23,36 +28,6 @@ import { UuidField } from '../../field/uuid/index.ts'
 import { Packet } from '../../packet/index.ts'
 import type { SchemaType } from '../../schema/index.ts'
 import { MessagePackWriter } from '../writer/index.ts'
-
-/**
- * Bun's native UTF-8 encoder into a byte range
- */
-type Utf8Write = (
-  this: Uint8Array,
-  text: string,
-  offset: number,
-  length: number,
-) => number
-
-/**
- * Bun's native UTF-8 decoder on a byte range
- */
-type Utf8Slice = (this: Uint8Array, start: number, end: number) => string
-
-/**
- * Where Bun keeps its native UTF-8 helpers
- */
-type Utf8Source = {
-  /**
-   * Encodes text at an offset
-   */
-  readonly utf8Write: Utf8Write
-
-  /**
-   * Decodes a byte range
-   */
-  readonly utf8Slice: Utf8Slice
-}
 
 /**
  * Most bytes a packet's MessagePack body takes, or -1
@@ -175,18 +150,9 @@ type DecodeContext = {
  */
 export class MessagePackShape<P = object> {
   /**
-   * Encodes UTF-8 straight into any Uint8Array
+   * Cached runtime byte helpers
    */
-  private static readonly utf8Write: Utf8Write = (
-    Buffer.prototype as unknown as Utf8Source
-  ).utf8Write
-
-  /**
-   * Decodes UTF-8 straight from any Uint8Array
-   */
-  private static readonly utf8Slice: Utf8Slice = (
-    Buffer.prototype as unknown as Utf8Source
-  ).utf8Slice
+  private static readonly runtimeBytes: RuntimeBytes = Runtime.current.bytes
 
   /**
    * Encodes short static key strings once at registration
@@ -355,7 +321,7 @@ export class MessagePackShape<P = object> {
     const most = 3 * length
     const reserved =
       length < 0x20 ? 1 : length < 0x100 ? 2 : length < 0x10000 ? 3 : 5
-    const size = MessagePackShape.utf8Write.call(
+    const size = MessagePackShape.runtimeBytes.utf8Write(
       target,
       value,
       at + reserved,
@@ -1445,10 +1411,10 @@ export class MessagePackShape<P = object> {
     const entries = schema.entries
     const maker = Packet.maker<P>(type)
     const context: DecodeContext = {
-      parameters: ['type', 'utf8Slice', 'Shape', 'Uuid', 'sb', 'sv'],
+      parameters: ['type', 'runtimeBytes', 'Shape', 'Uuid', 'sb', 'sv'],
       values: [
         type,
-        MessagePackShape.utf8Slice,
+        MessagePackShape.runtimeBytes,
         MessagePackShape,
         UuidField,
         MessagePackShape.scratchBytes,
@@ -2277,7 +2243,7 @@ export class MessagePackShape<P = object> {
       `else if (sh_${tag} === 0xdb) { if (at + 4 > end) return null; sl_${tag} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
       'else return null',
       `if (at + sl_${tag} > end) return null`,
-      `${value} = utf8Slice.call(bytes, at, at + sl_${tag})`,
+      `${value} = runtimeBytes.utf8Slice(bytes, at, at + sl_${tag})`,
       `at += sl_${tag}`,
     ].join('\n')
   }

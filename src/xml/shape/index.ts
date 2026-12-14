@@ -1,5 +1,9 @@
-import { DecoderError, EncoderError } from '@netifyjs/netify'
-import type { XML } from 'bun'
+import {
+  DecoderError,
+  EncoderError,
+  type RuntimeXmlElement,
+  type RuntimeXmlValue,
+} from '@netifyjs/netify'
 
 import type { FieldType } from '../../field/base/index.ts'
 import { DiscriminatedField } from '../../field/discriminated/index.ts'
@@ -19,7 +23,7 @@ import { TreeTag } from '../../tree/tag/index.ts'
 /**
  * Turns an element's compact value into a plain value
  */
-type Convert = (value: XML.Value) => unknown
+type Convert = (value: RuntimeXmlValue) => unknown
 
 /**
  * A packet's schema turned into steps between XML elements and plain values
@@ -30,8 +34,9 @@ export class XmlShape {
    * An element's text, refusing child elements and attributes
    * @param value the field's element
    */
-  public static readonly text = (value: XML.Value): string => {
+  public static readonly text = (value: RuntimeXmlValue): string => {
     if (typeof value === 'string') return value
+    if (XmlShape.isList(value)) throw new DecoderError('Field is invalid')
 
     for (const key in value) {
       if (key.startsWith('@')) throw new DecoderError('Attribute is unknown')
@@ -44,7 +49,7 @@ export class XmlShape {
    * Throws the right error for stray attributes, text or fields
    * @param element the parsed element
    */
-  public static rejectExtra(element: XML.Element): never {
+  public static rejectExtra(element: RuntimeXmlElement): never {
     for (const key in element) {
       if (key.startsWith('@')) throw new DecoderError('Attribute is unknown')
       if (key === '#text') throw new DecoderError('Text is unexpected')
@@ -57,7 +62,7 @@ export class XmlShape {
    * Throws the right error for a missing required field
    * @param element the parsed element
    */
-  public static rejectMissing(element: XML.Element): never {
+  public static rejectMissing(element: RuntimeXmlElement): never {
     for (const key in element) {
       if (key.startsWith('@')) throw new DecoderError('Attribute is unknown')
       if (key === '#text') throw new DecoderError('Text is unexpected')
@@ -93,7 +98,7 @@ export class XmlShape {
   /**
    * An element with nothing inside
    */
-  private static readonly empty: XML.Element = {}
+  private static readonly empty: RuntimeXmlElement = {}
 
   /**
    * Deepest nested packet allowed
@@ -208,7 +213,7 @@ export class XmlShape {
    * @param skip child element name handled by the caller, or null
    */
   public read(
-    value: XML.Value,
+    value: RuntimeXmlValue,
     skip: string | null = null,
   ): Record<string, unknown> {
     const children = XmlShape.children(value)
@@ -234,12 +239,14 @@ export class XmlShape {
    * An element's child elements by name, refusing stray text and attributes
    * @param value any element
    */
-  private static children(value: XML.Value): XML.Element {
+  private static children(value: RuntimeXmlValue): RuntimeXmlElement {
     if (typeof value === 'string') {
       if (value.trim().length > 0) throw new DecoderError('Text is unexpected')
 
       return XmlShape.empty
     }
+
+    if (XmlShape.isList(value)) throw new DecoderError('Field is invalid')
 
     for (const key in value) {
       if (key.startsWith('@')) throw new DecoderError('Attribute is unknown')
@@ -260,7 +267,7 @@ export class XmlShape {
   ): Convert {
     if (field instanceof NestedField) {
       const shape = XmlShape.of(field.type, known)
-      return (value: XML.Value): unknown => {
+      return (value: RuntimeXmlValue): unknown => {
         if (XmlShape.depth >= XmlShape.deepest) {
           throw new DecoderError('Packet is too deep')
         }
@@ -276,13 +283,13 @@ export class XmlShape {
 
     if (field instanceof ListField) {
       const item = XmlShape.converter(field.item, known)
-      return (value: XML.Value): unknown[] =>
+      return (value: RuntimeXmlValue): unknown[] =>
         XmlShape.items(value, 'List is invalid').map(item)
     }
 
     if (field instanceof SetField) {
       const item = XmlShape.converter(field.item, known)
-      return (value: XML.Value): unknown[] =>
+      return (value: RuntimeXmlValue): unknown[] =>
         XmlShape.items(value, 'Set is invalid').map(item)
     }
 
@@ -293,7 +300,7 @@ export class XmlShape {
         allowed.add(name)
       }
 
-      return (value: XML.Value): Record<string, string> => {
+      return (value: RuntimeXmlValue): Record<string, string> => {
         const children = XmlShape.children(value)
         const out: Record<string, string> = {}
 
@@ -321,7 +328,7 @@ export class XmlShape {
       }
 
       const tag = field.tag
-      return (value: XML.Value): Record<string, unknown> => {
+      return (value: RuntimeXmlValue): Record<string, unknown> => {
         const children = XmlShape.children(value)
         const rawTag = Object.hasOwn(children, tag) ? children[tag] : undefined
         if (rawTag === undefined) {
@@ -362,13 +369,13 @@ export class XmlShape {
       const items = field.items.map((item: FieldType<unknown>): Convert =>
         XmlShape.converter(item, known),
       )
-      return (value: XML.Value): unknown[] => {
+      return (value: RuntimeXmlValue): unknown[] => {
         const children = XmlShape.items(value, 'Tuple is invalid')
         if (children.length !== items.length) {
           throw new DecoderError('Tuple is invalid')
         }
 
-        return children.map((child: XML.Value, index: number): unknown =>
+        return children.map((child: RuntimeXmlValue, index: number): unknown =>
           items[index]?.(child),
         )
       }
@@ -379,7 +386,7 @@ export class XmlShape {
       const members = field.members.map((member: FieldType<unknown>): Convert =>
         XmlShape.converter(member, known),
       )
-      return (value: XML.Value): TreeTag => {
+      return (value: RuntimeXmlValue): TreeTag => {
         const children = XmlShape.children(value)
         const [name, extra] = Object.keys(children)
         const index = name === undefined ? -1 : XmlShape.tagIndex(name)
@@ -412,9 +419,9 @@ export class XmlShape {
   ): Convert {
     const value = XmlShape.converter(field.value, known)
 
-    return (element: XML.Value): unknown[][] =>
+    return (element: RuntimeXmlValue): unknown[][] =>
       XmlShape.items(element, 'Map is invalid').map(
-        (entry: XML.Value): unknown[] => {
+        (entry: RuntimeXmlValue): unknown[] => {
           const pair = XmlShape.items(entry, 'Map is invalid')
           const [key, item] = pair
           if (pair.length !== 2 || key === undefined || item === undefined) {
@@ -431,7 +438,10 @@ export class XmlShape {
    * @param value any element
    * @param reason what to say about anything else
    */
-  private static items(value: XML.Value, reason: string): XML.Value[] {
+  private static items(
+    value: RuntimeXmlValue,
+    reason: string,
+  ): readonly RuntimeXmlValue[] {
     const children = XmlShape.children(value)
     for (const key in children) {
       if (key !== 'item') throw new DecoderError(reason)
@@ -440,7 +450,17 @@ export class XmlShape {
     const items = children['item']
     if (items === undefined) return []
 
-    return Array.isArray(items) ? items : [items]
+    return XmlShape.isList(items) ? items : [items]
+  }
+
+  /**
+   * Whether a parsed XML value is a repeated list
+   * @param value parsed XML value
+   */
+  private static isList(
+    value: RuntimeXmlValue,
+  ): value is readonly RuntimeXmlValue[] {
+    return Array.isArray(value)
   }
 
   /**
