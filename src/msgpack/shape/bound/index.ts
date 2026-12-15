@@ -5,6 +5,10 @@ import { BooleanField } from '../../../field/boolean/index.ts'
 import { BytesField } from '../../../field/bytes/index.ts'
 import { ChoiceField } from '../../../field/choice/index.ts'
 import { DateField } from '../../../field/date/index.ts'
+import {
+  DiscriminatedField,
+  type DiscriminatedVariants,
+} from '../../../field/discriminated/index.ts'
 import { FallbackField } from '../../../field/fallback/index.ts'
 import { FlagsField } from '../../../field/flags/index.ts'
 import { ListField } from '../../../field/list/index.ts'
@@ -49,7 +53,7 @@ type BoundStep = {
  */
 export class BoundCompiler {
   /**
-   * Compiles the upper-bound body sizer, or null
+   * Compiles the upper-bound body sizer, returns a fixed byte bound, or null
    * @param head pre-encoded prefix bytes
    * @param keyBytes pre-encoded key bytes per field
    * @param type the packet class
@@ -58,7 +62,7 @@ export class BoundCompiler {
     head: Uint8Array,
     keyBytes: readonly Uint8Array[],
     type: SchemaType<P>,
-  ): Bound | null {
+  ): Bound | number | null {
     let fixed = head.length
     for (let index = 1; index < keyBytes.length; index++) {
       fixed += keyBytes[index]?.length ?? 0
@@ -88,6 +92,8 @@ export class BoundCompiler {
         steps.push(...step.steps)
       }
     }
+
+    if (steps.length === 0) return fixed
 
     const preamble =
       plan.helpers.length > 0
@@ -322,6 +328,10 @@ export class BoundCompiler {
       return BoundCompiler.emitNested(field, value, tag, sizeVar, plan)
     }
 
+    if (DiscriminatedField.is(field)) {
+      return BoundCompiler.emitDiscriminated(field, value, tag, sizeVar, plan)
+    }
+
     return null
   }
 
@@ -395,6 +405,108 @@ export class BoundCompiler {
         `const nb_${tag} = ${helper}(${value})`,
         `if (nb_${tag} < 0) return -1`,
         `${sizeVar} += nb_${tag}`,
+      ],
+    }
+  }
+
+  /**
+   * Statements bounding a discriminated union value via a reusable helper, or null
+   * @param field discriminated union field
+   * @param value local variable holding the variant instance
+   * @param tag suffix for helper variables
+   * @param sizeVar accumulator variable name
+   * @param plan compilation state
+   */
+  private static emitDiscriminated(
+    field: DiscriminatedField<DiscriminatedVariants>,
+    value: string,
+    tag: string,
+    sizeVar: string,
+    plan: ShapePlan,
+  ): BoundStep | null {
+    let helper = plan.helperOf(field)
+    if (helper === undefined) {
+      const tagBytes = ShapeBytes.encodeKey(field.tag)
+      if (tagBytes === null) return null
+
+      const helperId = plan.allocateHelperId()
+      helper = `bd_${String(helperId)}`
+      plan.registerHelper(field, helper)
+
+      const helperSteps: string[] = [
+        "if (typeof packet !== 'object' || packet === null) return -1",
+        `if (depth >= ${String(ShapeBytes.deepest)}) return -1`,
+        'depth += 1',
+        'let local = 0',
+        'switch (packet.constructor) {',
+      ]
+      for (
+        let variantIndex = 0;
+        variantIndex < field.entries.length;
+        variantIndex++
+      ) {
+        const variant = field.entries[variantIndex]
+        if (variant === undefined) return null
+
+        const nameBytes = ShapeBytes.encodeKey(variant.name)
+        const variantEntries = variant.type.schema.entries
+        const total = 1 + variantEntries.length
+        if (nameBytes === null || total > 0xffff) return null
+
+        const typeParam = `bdt_${String(helperId)}_${String(variantIndex)}`
+        plan.bind(typeParam, variant.type)
+
+        let variantFixed =
+          (total <= 15 ? 1 : 3) + tagBytes.length + nameBytes.length
+        const variantSteps: string[] = []
+        for (let index = 0; index < variantEntries.length; index++) {
+          const entry = variantEntries[index]
+          if (entry === undefined) continue
+
+          const encodedKey = ShapeBytes.encodeKey(entry.name)
+          if (encodedKey === null) return null
+
+          variantFixed += encodedKey.length
+          const subVar = `dv_${String(helperId)}_${String(variantIndex)}_${String(index)}`
+          const step = BoundCompiler.emitValue(
+            entry.field,
+            subVar,
+            `d${String(helperId)}_${String(variantIndex)}_${String(index)}`,
+            'local',
+            plan,
+          )
+          if (step === null) return null
+
+          variantFixed += step.fixed
+          if (step.steps.length > 0) {
+            variantSteps.push(
+              `const ${subVar} = packet[${Compiled.key(entry.name)}]`,
+              ...step.steps,
+            )
+          }
+        }
+
+        helperSteps.push(
+          `case ${typeParam}: {`,
+          `local = ${String(variantFixed)}`,
+          ...variantSteps,
+          'break',
+          '}',
+        )
+      }
+
+      helperSteps.push('default: return -1', '}', 'depth -= 1', 'return local')
+      plan.pushHelper(
+        [`function ${helper}(packet) {`, ...helperSteps, '}'].join('\n'),
+      )
+    }
+
+    return {
+      fixed: 0,
+      steps: [
+        `const db_${tag} = ${helper}(${value})`,
+        `if (db_${tag} < 0) return -1`,
+        `${sizeVar} += db_${tag}`,
       ],
     }
   }

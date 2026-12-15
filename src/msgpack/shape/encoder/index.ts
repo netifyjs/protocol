@@ -2,6 +2,10 @@ import { EncoderError } from '@netifyjs/netify'
 
 import { Compiled } from '../../../compiled/index.ts'
 import type { FieldType } from '../../../field/base/index.ts'
+import {
+  DiscriminatedField,
+  type DiscriminatedVariants,
+} from '../../../field/discriminated/index.ts'
 import { FallbackField } from '../../../field/fallback/index.ts'
 import { ListField } from '../../../field/list/index.ts'
 import { MapField } from '../../../field/map/index.ts'
@@ -39,7 +43,18 @@ export class EncodeCompiler {
     const schema = type.schema
     const entries = schema.entries
     const plan = new ShapePlan(
-      ['schema', 'Failure', 'Shape', 'Uuid', 'sb', 'sv'],
+      [
+        'schema',
+        'Failure',
+        'Shape',
+        'Uuid',
+        'sb',
+        'sv',
+        'su32',
+        'sf64',
+        'si64',
+        'su64',
+      ],
       [
         schema,
         EncoderError,
@@ -47,6 +62,10 @@ export class EncodeCompiler {
         UuidField,
         ShapeBytes.scratchBytes,
         ShapeBytes.scratchView,
+        ShapeBytes.scratchU32,
+        ShapeBytes.scratchF64,
+        ShapeBytes.scratchI64,
+        ShapeBytes.scratchU64,
       ],
     )
     const steps: string[] = [
@@ -299,6 +318,10 @@ export class EncodeCompiler {
       return EncodeCompiler.emitNested(field, value, plan)
     }
 
+    if (DiscriminatedField.is(field)) {
+      return EncodeCompiler.emitDiscriminated(field, value, plan)
+    }
+
     return null
   }
 
@@ -374,6 +397,105 @@ export class EncodeCompiler {
       nestedSteps.push('depth -= 1')
       plan.pushHelper(
         [`function ${helper}(packet) {`, ...nestedSteps, '}'].join('\n'),
+      )
+    }
+
+    return `${helper}(${value})`
+  }
+
+  /**
+   * Statements writing a discriminated union value via a reusable helper, or null
+   * @param field discriminated union field
+   * @param value local variable holding the variant instance
+   * @param plan compilation state
+   */
+  private static emitDiscriminated(
+    field: DiscriminatedField<DiscriminatedVariants>,
+    value: string,
+    plan: ShapePlan,
+  ): string | null {
+    let helper = plan.helperOf(field)
+    if (helper === undefined) {
+      const tagBytes = ShapeBytes.encodeKey(field.tag)
+      if (tagBytes === null) return null
+
+      const helperId = plan.allocateHelperId()
+      helper = `wd_${String(helperId)}`
+      plan.registerHelper(field, helper)
+
+      const helperSteps: string[] = [
+        "if (typeof packet !== 'object' || packet === null) throw new Failure('Variant is unknown')",
+        `if (depth >= ${String(ShapeBytes.deepest)}) throw new Failure('Value is too deep')`,
+        'depth += 1',
+        'switch (packet.constructor) {',
+      ]
+      for (
+        let variantIndex = 0;
+        variantIndex < field.entries.length;
+        variantIndex++
+      ) {
+        const variant = field.entries[variantIndex]
+        if (variant === undefined) return null
+
+        const nameBytes = ShapeBytes.encodeKey(variant.name)
+        const variantSchema = variant.type.schema
+        const variantEntries = variantSchema.entries
+        const total = 1 + variantEntries.length
+        if (nameBytes === null || total > 0xffff) return null
+
+        const typeParam = `wdt_${String(helperId)}_${String(variantIndex)}`
+        plan.bind(typeParam, variant.type)
+
+        const mapHeader =
+          total <= 15
+            ? Uint8Array.of(0x80 | total)
+            : Uint8Array.of(0xde, total >>> 8, total & 0xff)
+        const variantHead = ShapeBytes.join([mapHeader, tagBytes, nameBytes])
+        const variantSteps: string[] = []
+        if (variantSchema.rules.length > 0) {
+          const schemaParam = `wds_${String(helperId)}_${String(variantIndex)}`
+          plan.bind(schemaParam, variantSchema)
+          variantSteps.push(
+            `const dr = ${schemaParam}.breach(packet)`,
+            'if (dr !== null) throw new Failure(dr)',
+          )
+        }
+
+        variantSteps.push(...ShapeWriters.emitCopy(variantHead, plan))
+        for (let index = 0; index < variantEntries.length; index++) {
+          const entry = variantEntries[index]
+          if (entry === undefined) continue
+
+          const encodedKey = ShapeBytes.encodeKey(entry.name)
+          if (encodedKey === null) return null
+
+          const subKey = Compiled.key(entry.name)
+          const subVar = `dv_${String(helperId)}_${String(variantIndex)}_${String(index)}`
+          const step = EncodeCompiler.emitValue(
+            entry.field,
+            subVar,
+            `d${String(helperId)}_${String(variantIndex)}_${String(index)}`,
+            plan,
+          )
+          if (step === null) return null
+
+          variantSteps.push(
+            `const ${subVar} = packet[${subKey}]`,
+            ...ShapeWriters.emitCopy(encodedKey, plan),
+            step,
+          )
+        }
+
+        helperSteps.push(`case ${typeParam}: {`, ...variantSteps, 'break', '}')
+      }
+
+      helperSteps.push(
+        "default: throw new Failure('Variant is unknown')",
+        '}',
+        'depth -= 1',
+      )
+      plan.pushHelper(
+        [`function ${helper}(packet) {`, ...helperSteps, '}'].join('\n'),
       )
     }
 

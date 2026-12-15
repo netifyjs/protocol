@@ -33,6 +33,11 @@ export class MessagePackHeader {
   private lastNamed: MessagePackEntry | null
 
   /**
+   * Readable fast-path entries by 32-bit FNV-1a ASCII name hash, null on collision
+   */
+  private readonly byHash: Map<number, MessagePackEntry | null>
+
+  /**
    * @param key key naming each packet's type
    * @param keyBytes pre-encoded fixstr bytes for key, or null
    */
@@ -41,6 +46,26 @@ export class MessagePackHeader {
     this.keyBytes = keyBytes
     this.lastNameBytes = null
     this.lastNamed = null
+    this.byHash = new Map<number, MessagePackEntry | null>()
+  }
+
+  /**
+   * Indexes a readable packet entry by its raw ASCII wire name hash
+   * @param entry registered packet entry
+   */
+  public register(entry: MessagePackEntry): void {
+    const nameBytes = entry.nameBytes
+    if (nameBytes === null || entry.prefixBytes === null) return
+
+    const hash = MessagePackHeader.hashAscii(nameBytes, 1, nameBytes.length)
+    if (hash < 0) return
+
+    if (this.byHash.has(hash)) {
+      this.byHash.set(hash, null)
+      return
+    }
+
+    this.byHash.set(hash, entry)
   }
 
   /**
@@ -198,15 +223,46 @@ export class MessagePackHeader {
     if ((nameHead & 0xe0) !== 0xa0) return null
 
     const nameLength = nameHead & 0x1f
-    const nameEnd = at + 1 + nameLength
+    const nameStart = at + 1
+    const nameEnd = nameStart + nameLength
     if (nameEnd > end) return null
 
-    const name = MessagePackHeader.runtimeBytes.utf8Slice(
-      bytes,
-      at + 1,
-      nameEnd,
-    )
-    const entry = names.get(name) ?? null
+    let entry: MessagePackEntry | null = null
+    let hash = 0x811c9dc5
+    let ascii = true
+    for (let index = nameStart; index < nameEnd; index++) {
+      const byte = bytes[index] ?? 0
+      if (byte >= 0x80) {
+        ascii = false
+        break
+      }
+
+      hash = Math.imul(hash ^ byte, 0x01000193)
+    }
+
+    if (ascii) {
+      const candidate = this.byHash.get(hash >>> 0)
+      const prefix = candidate?.prefixBytes ?? null
+      if (
+        candidate !== undefined &&
+        candidate !== null &&
+        prefix !== null &&
+        start + prefix.length === nameEnd &&
+        MessagePackHeader.matches(bytes, start, prefix)
+      ) {
+        entry = candidate
+      }
+    }
+
+    if (entry === null) {
+      const name = MessagePackHeader.runtimeBytes.utf8Slice(
+        bytes,
+        nameStart,
+        nameEnd,
+      )
+      entry = names.get(name) ?? null
+    }
+
     const fast = entry?.fast ?? null
     if (entry === null || fast?.entries !== count) return null
 
@@ -216,6 +272,28 @@ export class MessagePackHeader {
     }
 
     return fast.read(bytes, nameEnd, end)
+  }
+
+  /**
+   * Unsigned 32-bit FNV-1a hash of an ASCII byte range, or -1 for non-ASCII
+   * @param bytes backing array
+   * @param start first byte
+   * @param finish index just past the last byte
+   */
+  private static hashAscii(
+    bytes: Uint8Array,
+    start: number,
+    finish: number,
+  ): number {
+    let hash = 0x811c9dc5
+    for (let index = start; index < finish; index++) {
+      const byte = bytes[index] ?? 0
+      if (byte >= 0x80) return -1
+
+      hash = Math.imul(hash ^ byte, 0x01000193)
+    }
+
+    return hash >>> 0
   }
 
   /**

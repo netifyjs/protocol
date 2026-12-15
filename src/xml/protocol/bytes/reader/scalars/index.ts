@@ -1,3 +1,6 @@
+import { Runtime } from '@netifyjs/netify'
+
+import { Compiled } from '../../../../../compiled/index.ts'
 import type { FieldType } from '../../../../../field/base/index.ts'
 import { BigIntField } from '../../../../../field/bigint/index.ts'
 import { BooleanField } from '../../../../../field/boolean/index.ts'
@@ -44,11 +47,16 @@ export class XmlReadScalars {
     }
 
     if (field instanceof QuantizedField) {
-      const quantParam = `qf_${tag}`
-      state.bind(quantParam, field)
+      const min = String(field.min)
+      const max = String(field.max)
+      const steps = String(field.steps)
+      const step = String(field.precision)
       return [
         XmlReadScalars.emitReadAnyFloat(value, tag),
-        `${value} = ${quantParam}.quantize(${value})`,
+        `let qr_${tag} = Math.round((${value} - (${min})) / ${step})`,
+        `qr_${tag} = qr_${tag} < 0 ? 0 : qr_${tag} > ${steps} ? ${steps} : qr_${tag}`,
+        `const qv_${tag} = ${min} + qr_${tag} * ${step}`,
+        `${value} = qv_${tag} < ${min} ? ${min} : qv_${tag} > ${max} ? ${max} : qv_${tag}`,
       ].join('\n')
     }
 
@@ -80,20 +88,20 @@ export class XmlReadScalars {
       state.bind(uuidParam, UuidField)
       return [
         'if (at + 36 >= end || bytes[at + 36] !== 0x3c) return null',
-        `${value} = runtimeBytes.latin1Slice(bytes, at, at + 36)`,
-        `if (!${uuidParam}.isValid(${value})) return null`,
-        `${value} = ${uuidParam}.normalise(${value})`,
+        `const uc_${tag} = ${uuidParam}.checkTextBytes(bytes, at)`,
+        `if (uc_${tag} < 0) return null`,
+        `const us_${tag} = runtimeBytes.latin1Slice(bytes, at, at + 36)`,
+        `${value} = uc_${tag} === 0 ? us_${tag} : us_${tag}.toLowerCase()`,
         'at += 36',
       ].join('\n')
     }
 
     if (FlagsField.is(field)) {
-      const flagsParam = `fl_${tag}`
-      state.bind(flagsParam, field)
       const steps: string[] = [
         `if (depth >= ${String(XmlScanner.deepest)}) return null`,
         `let fm_${tag} = 0`,
       ]
+      const props: string[] = []
       for (let index = 0; index < field.names.length; index++) {
         const name = field.names[index]
         if (name === undefined) return null
@@ -101,6 +109,7 @@ export class XmlReadScalars {
         const openBytes = XmlScanner.textEncoder.encode(`<${name}>`)
         const closeBytes = XmlScanner.textEncoder.encode(`</${name}>`)
         const bit = String((1 << index) >>> 0)
+        props.push(`${Compiled.key(name)}: ((fm_${tag} & ${bit}) !== 0)`)
         steps.push(
           XmlReadScalars.emitByteMatch(openBytes),
           `if (at < end && bytes[at] === 49) { fm_${tag} = (fm_${tag} | ${bit}) >>> 0; at += 1 }`,
@@ -112,7 +121,7 @@ export class XmlReadScalars {
         )
       }
 
-      steps.push(`${value} = ${flagsParam}.unpack(fm_${tag})`)
+      steps.push(`${value} = { ${props.join(', ')} }`)
       return steps.join('\n')
     }
 
@@ -151,7 +160,10 @@ export class XmlReadScalars {
         'at += 1',
         '}',
         'if (at >= end) return null',
-        `${value} = (chh_${tag} & 0x80) === 0 ? runtimeBytes.latin1Slice(bytes, cs_${tag}, at) : runtimeBytes.utf8Slice(bytes, cs_${tag}, at)`,
+        `const cl_${tag} = at - cs_${tag}`,
+        Runtime.isBun
+          ? `${value} = cl_${tag} === 0 ? '' : (chh_${tag} & 0x80) === 0 ? runtimeBytes.latin1Slice(bytes, cs_${tag}, at) : runtimeBytes.utf8Slice(bytes, cs_${tag}, at)`
+          : `${value} = cl_${tag} === 0 ? '' : (chh_${tag} & 0x80) === 0 ? (cl_${tag} <= 24 ? Scanner.readAscii(bytes, cs_${tag}, cl_${tag}) : runtimeBytes.latin1Slice(bytes, cs_${tag}, at)) : runtimeBytes.utf8Slice(bytes, cs_${tag}, at)`,
         `if (${choiceParam}.indexOf(${value}) < 0) return null`,
       ].join('\n')
     }
@@ -313,12 +325,11 @@ export class XmlReadScalars {
     value: string,
     tag: string,
   ): string {
-    const min = String(field.min)
-    const max = String(field.max)
-    return [
-      ...XmlReadScalars.emitScanFloat(value, tag),
-      `if (!Number.isFinite(${value}) || ${value} < ${min} || ${value} > ${max}) return null`,
-    ].join('\n')
+    const guard =
+      !field.narrowed && field.kind === 'float64'
+        ? `if (!Number.isFinite(${value})) return null`
+        : `if (!Number.isFinite(${value}) || ${value} < ${String(field.min)} || ${value} > ${String(field.max)}) return null`
+    return [...XmlReadScalars.emitScanFloat(value, tag), guard].join('\n')
   }
 
   /**
@@ -342,26 +353,48 @@ export class XmlReadScalars {
     return [
       'if (at >= end) return null',
       `const fs_${tag} = at`,
-      'if (bytes[at] === 0x2d) { at += 1; if (at >= end) return null }',
+      `let fn_${tag} = false`,
+      `if (bytes[at] === 0x2d) { fn_${tag} = true; at += 1; if (at >= end) return null }`,
+      `let fm_${tag} = 0`,
+      `let fd_${tag} = 0`,
+      `let ff_${tag} = 0`,
+      `let fe_${tag} = false`,
       'if (bytes[at] === 48) {',
       'at += 1',
       '} else if (bytes[at] >= 49 && bytes[at] <= 57) {',
+      `fm_${tag} = bytes[at] - 48`,
+      `fd_${tag} = 1`,
       'at += 1',
-      'while (at < end && bytes[at] >= 48 && bytes[at] <= 57) at += 1',
+      'while (at < end && bytes[at] >= 48 && bytes[at] <= 57) {',
+      `if (fd_${tag} <= 15) fm_${tag} = fm_${tag} * 10 + (bytes[at] - 48)`,
+      `fd_${tag} += 1`,
+      'at += 1',
+      '}',
       '} else return null',
       'if (at < end && bytes[at] === 0x2e) {',
       'at += 1',
       'if (at >= end || bytes[at] < 48 || bytes[at] > 57) return null',
-      'while (at < end && bytes[at] >= 48 && bytes[at] <= 57) at += 1',
+      'while (at < end && bytes[at] >= 48 && bytes[at] <= 57) {',
+      `if (fd_${tag} <= 15) fm_${tag} = fm_${tag} * 10 + (bytes[at] - 48)`,
+      `fd_${tag} += 1`,
+      `ff_${tag} += 1`,
+      'at += 1',
+      '}',
       '}',
       'if (at < end && (bytes[at] === 0x65 || bytes[at] === 0x45)) {',
+      `fe_${tag} = true`,
       'at += 1',
       'if (at < end && (bytes[at] === 0x2b || bytes[at] === 0x2d)) at += 1',
       'if (at >= end || bytes[at] < 48 || bytes[at] > 57) return null',
       'while (at < end && bytes[at] >= 48 && bytes[at] <= 57) at += 1',
       '}',
       `if (at - fs_${tag} > 32 || at >= end || bytes[at] !== 0x3c) return null`,
+      `if (!fe_${tag} && fd_${tag} <= 15 && ff_${tag} <= 15) {`,
+      `const sv_${tag} = fn_${tag} ? (fm_${tag} === 0 ? -0 : -fm_${tag}) : fm_${tag}`,
+      `${value} = ff_${tag} === 0 ? sv_${tag} : sv_${tag} / pow10[ff_${tag}]`,
+      '} else {',
       `${value} = Number(runtimeBytes.latin1Slice(bytes, fs_${tag}, at))`,
+      '}',
     ]
   }
 
@@ -393,7 +426,10 @@ export class XmlReadScalars {
       'at += 1',
       '}',
       'if (at >= end) return null',
-      `${value} = (h${tag} & 0x80) === 0 ? runtimeBytes.latin1Slice(bytes, s${tag}, at) : runtimeBytes.utf8Slice(bytes, s${tag}, at)`,
+      `const l${tag} = at - s${tag}`,
+      Runtime.isBun
+        ? `${value} = l${tag} === 0 ? '' : (h${tag} & 0x80) === 0 ? runtimeBytes.latin1Slice(bytes, s${tag}, at) : runtimeBytes.utf8Slice(bytes, s${tag}, at)`
+        : `${value} = l${tag} === 0 ? '' : (h${tag} & 0x80) === 0 ? (l${tag} <= 24 ? Scanner.readAscii(bytes, s${tag}, l${tag}) : runtimeBytes.latin1Slice(bytes, s${tag}, at)) : runtimeBytes.utf8Slice(bytes, s${tag}, at)`,
       ...(checks.length === 0
         ? []
         : [`if (${checks.join(' || ')}) return null`]),

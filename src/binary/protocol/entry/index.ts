@@ -37,4 +37,9 @@ export type BinaryEntry = {
    * Direct framed byte writer for primitive schemas, or null
    */
   readonly fastWrite: DirectWrite | null
+
+  /**
+   * Precomputed framed byte room for fixed-size packets, or -1
+   */
+  readonly fixedRoom: number
 }

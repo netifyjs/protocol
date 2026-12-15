@@ -206,9 +206,7 @@ export class XmlWriteCollections {
     }
 
     if (field instanceof MapField) {
-      if (field.key.rules.length > 0 || field.value instanceof OptionalField) {
-        return null
-      }
+      if (field.value instanceof OptionalField) return null
 
       const keyVar = `mk_${tag}`
       const valVar = `mv_${tag}`

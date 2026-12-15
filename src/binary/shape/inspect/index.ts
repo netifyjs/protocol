@@ -102,9 +102,13 @@ export class BinaryFieldInspector {
   /**
    * Whether a field's bound always equals its exact encoded byte length
    * @param field field descriptor
+   * @param seen packets already visited
    */
-  public static exact(field: FieldType<unknown>): boolean {
-    return (
+  public static exact(
+    field: FieldType<unknown>,
+    seen: Set<unknown> = new Set<unknown>(),
+  ): boolean {
+    if (
       (field instanceof NumberField &&
         field.kind !== 'varint' &&
         field.kind !== 'varuint') ||
@@ -117,7 +121,159 @@ export class BinaryFieldInspector {
       ChoiceField.is(field) ||
       field instanceof LiteralField ||
       field instanceof BytesField
-    )
+    ) {
+      return true
+    }
+
+    if (FallbackField.is(field) || field instanceof OptionalField) {
+      return BinaryFieldInspector.exact(field.inner, seen)
+    }
+
+    if (field instanceof ListField || field instanceof SetField) {
+      return BinaryFieldInspector.exact(field.item, seen)
+    }
+
+    if (TupleField.is(field)) {
+      return field.items.every((item: FieldType<unknown>): boolean =>
+        BinaryFieldInspector.exact(item, seen),
+      )
+    }
+
+    if (field instanceof MapField) {
+      return (
+        BinaryFieldInspector.exact(field.key, seen) &&
+        BinaryFieldInspector.exact(field.value, seen)
+      )
+    }
+
+    if (field instanceof NestedField) {
+      if (seen.has(field.type)) return false
+
+      seen.add(field.type)
+      const ok = field.type.schema.entries.every(
+        (entry: SchemaEntry): boolean =>
+          BinaryFieldInspector.exact(entry.field, seen),
+      )
+      seen.delete(field.type)
+      return ok
+    }
+
+    if (DiscriminatedField.is(field)) {
+      for (const entry of field.entries) {
+        if (seen.has(entry.type)) return false
+
+        seen.add(entry.type)
+        const ok = entry.type.schema.entries.every(
+          (child: SchemaEntry): boolean =>
+            BinaryFieldInspector.exact(child.field, seen),
+        )
+        seen.delete(entry.type)
+        if (!ok) return false
+      }
+
+      return true
+    }
+
+    return false
+  }
+
+  /**
+   * Deepest nested packet depth reachable from a schema, or null if cyclic
+   * @param type packet class
+   * @param active schemas on the current walk
+   */
+  public static staticDepth(
+    type: SchemaType<unknown>,
+    active: Set<unknown> = new Set<unknown>(),
+  ): number | null {
+    if (active.has(type)) return null
+
+    active.add(type)
+    let deepest = 0
+    for (const entry of type.schema.entries) {
+      const depth = BinaryFieldInspector.fieldDepth(entry.field, active)
+      if (depth === null) {
+        active.delete(type)
+        return null
+      }
+
+      if (depth > deepest) deepest = depth
+    }
+
+    active.delete(type)
+    return deepest
+  }
+
+  /**
+   * Deepest nested packet depth reachable through one field, or null if cyclic
+   * @param field field descriptor
+   * @param active schemas on the current walk
+   */
+  private static fieldDepth(
+    field: FieldType<unknown>,
+    active: Set<unknown>,
+  ): number | null {
+    if (field instanceof NestedField) {
+      const depth = BinaryFieldInspector.staticDepth(field.type, active)
+      return depth === null ? null : 1 + depth
+    }
+
+    if (DiscriminatedField.is(field)) {
+      let deepest = 0
+      for (const entry of field.entries) {
+        const depth = BinaryFieldInspector.staticDepth(entry.type, active)
+        if (depth === null) return null
+        if (1 + depth > deepest) deepest = 1 + depth
+      }
+
+      return deepest
+    }
+
+    if (field instanceof ListField || field instanceof SetField) {
+      return BinaryFieldInspector.fieldDepth(field.item, active)
+    }
+
+    if (
+      field instanceof OptionalField ||
+      FallbackField.is(field) ||
+      TransformField.is(field)
+    ) {
+      return BinaryFieldInspector.fieldDepth(field.inner, active)
+    }
+
+    if (TupleField.is(field)) {
+      let deepest = 0
+      for (const item of field.items) {
+        const depth = BinaryFieldInspector.fieldDepth(item, active)
+        if (depth === null) return null
+        if (depth > deepest) deepest = depth
+      }
+
+      return deepest
+    }
+
+    if (field instanceof MapField) {
+      const keyDepth = BinaryFieldInspector.fieldDepth(field.key, active)
+      if (keyDepth === null) return null
+
+      const valueDepth = BinaryFieldInspector.fieldDepth(field.value, active)
+      if (valueDepth === null) return null
+
+      return keyDepth > valueDepth ? keyDepth : valueDepth
+    }
+
+    if (field instanceof UnionField) {
+      let deepest = 0
+      for (const member of field.members) {
+        const depth = BinaryFieldInspector.fieldDepth(member, active)
+        if (depth === null) return null
+        if (depth > deepest) deepest = depth
+      }
+
+      return deepest
+    }
+
+    return 0
   }
 
   /**

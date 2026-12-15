@@ -66,7 +66,12 @@ export class BinaryShape<P> implements BinaryUnit<P> {
   /**
    * Bytes the fields of a fixed width take together
    */
-  private fixed: number
+  public fixed: number
+
+  /**
+   * Whether the packet has a static non-recursive wire size
+   */
+  public fixedOnly: boolean
 
   /**
    * Names of the fields whose size depends on their value
@@ -104,9 +109,19 @@ export class BinaryShape<P> implements BinaryUnit<P> {
   public exact: boolean
 
   /**
+   * Whether any top-level transform field caches wire values across bound and write
+   */
+  public hasCaches: boolean
+
+  /**
    * Per-transform caches populated during bound and cleared after writing
    */
   private readonly caches: WireCache[]
+
+  /**
+   * Transform wire caches keyed by schema entry index
+   */
+  private readonly entryCaches: Map<number, WireCache>
 
   /**
    * @param type packet class it builds
@@ -118,6 +133,7 @@ export class BinaryShape<P> implements BinaryUnit<P> {
     this.writes = []
     this.trustedWrites = []
     this.fixed = 0
+    this.fixedOnly = false
     this.varied = []
     this.variedFields = []
     this.sizes = []
@@ -125,7 +141,9 @@ export class BinaryShape<P> implements BinaryUnit<P> {
     this.encoder = BinaryShape.unready
     this.measurer = BinaryShape.unready
     this.exact = true
+    this.hasCaches = false
     this.caches = []
+    this.entryCaches = new Map<number, WireCache>()
   }
 
   /**
@@ -161,8 +179,12 @@ export class BinaryShape<P> implements BinaryUnit<P> {
       nested: SchemaType<unknown>,
     ): BinaryUnit<unknown> => BinaryShape.of<unknown>(nested, known)
 
-    for (const entry of type.schema.entries) shape.compile(entry, resolve)
-    shape.seal()
+    for (let index = 0; index < type.schema.entries.length; index++) {
+      const entry = type.schema.entries[index]
+      if (entry !== undefined) shape.compile(index, entry, resolve)
+    }
+
+    shape.seal(resolve)
     return shape
   }
 
@@ -288,30 +310,45 @@ export class BinaryShape<P> implements BinaryUnit<P> {
       opcode,
       maxFrameLength,
       maxDecompressedBytes,
+      this.entryCaches,
     )
   }
 
   /**
    * Adds one field's steps
+   * @param index field position in schema order
    * @param entry field and its name
    * @param resolve nested shape compiler
    */
-  private compile(entry: SchemaEntry, resolve: ShapeResolver): void {
+  private compile(
+    index: number,
+    entry: SchemaEntry,
+    resolve: ShapeResolver,
+  ): void {
     const cache: WireCache | null = TransformField.is(entry.field)
       ? { has: false, input: undefined, wire: undefined }
       : null
-    if (cache !== null) this.caches.push(cache)
+    const size = BinaryFieldSizers.compile(entry.field, resolve, cache)
+    const activeCache =
+      cache !== null && typeof size !== 'number' ? cache : null
+    if (activeCache !== null) {
+      this.caches.push(activeCache)
+      this.entryCaches.set(index, activeCache)
+      this.hasCaches = true
+    }
 
     const plain = BinaryFieldEncoders.plain(entry.field, resolve)
     this.names.push(entry.name)
     this.reads.push(BinaryFieldReaders.compile(entry.field, resolve))
     this.writes.push(
-      BinaryFieldWriters.compile(entry.field, resolve, cache, plain),
+      BinaryFieldWriters.compile(entry.field, resolve, activeCache, plain),
     )
     this.trustedWrites.push(plain)
 
-    const size = BinaryFieldSizers.compile(entry.field, resolve, cache)
-    if (!BinaryFieldInspector.exact(entry.field)) {
+    if (
+      this.exact &&
+      !BinaryFieldInspector.exact(entry.field, new Set<unknown>([this.type]))
+    ) {
       this.exact = false
     }
 
@@ -327,8 +364,10 @@ export class BinaryShape<P> implements BinaryUnit<P> {
 
   /**
    * Compiles the read, write and size steps into one function each
+   * @param resolve nested shape compiler
    */
-  private seal(): void {
+  private seal(resolve: ShapeResolver): void {
+    this.fixedOnly = this.varied.length === 0 && Number.isFinite(this.fixed)
     this.decoder = BinaryShapePlan.compileDecode<P>(
       this.type,
       this.names,
@@ -344,6 +383,7 @@ export class BinaryShape<P> implements BinaryUnit<P> {
       this.varied,
       this.variedFields,
       this.sizes,
+      resolve,
     )
   }
 }

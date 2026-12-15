@@ -38,7 +38,29 @@ export class VarintWriter {
    * @param value non-negative safe integer
    */
   public static putUint(buffer: Uint8Array, at: number, value: number): void {
+    if (value < 0x80) {
+      buffer[at] = value
+      return
+    }
+
+    if (value < 0x4000) {
+      buffer[at] = (value & 0x7f) | 0x80
+      buffer[at + 1] = value >>> 7
+      return
+    }
+
     let cursor = at
+    if (value < 0x100000000) {
+      let rest = value >>> 0
+      while (rest > 0x7f) {
+        buffer[cursor++] = (rest & 0x7f) | 0x80
+        rest >>>= 7
+      }
+
+      buffer[cursor] = rest
+      return
+    }
+
     let rest = value
     while (rest > 0x7f) {
       buffer[cursor++] = (rest % 0x80) | 0x80

@@ -18,6 +18,14 @@ export class XmlScanner {
   public static readonly deepest: number = 256
 
   /**
+   * Exact IEEE-754 powers of ten up to 1e15 for decimal float parsing
+   */
+  public static readonly pow10: readonly number[] = [
+    1, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13,
+    1e14, 1e15,
+  ]
+
+  /**
    * Plain numbers in JSON's grammar
    */
   public static readonly decimal: RegExp =
@@ -228,6 +236,110 @@ export class XmlScanner {
   }
 
   /**
+   * Decodes a verified ASCII byte slice using chunked fromCharCode calls
+   * @param bytes backing array
+   * @param start first byte
+   * @param length byte count
+   */
+  public static readAscii(
+    bytes: Uint8Array,
+    start: number,
+    length: number,
+  ): string {
+    switch (length) {
+      case 0:
+        return ''
+      case 1:
+        return String.fromCharCode(bytes[start] ?? 0)
+      case 2:
+        return String.fromCharCode(bytes[start] ?? 0, bytes[start + 1] ?? 0)
+      case 3:
+        return String.fromCharCode(
+          bytes[start] ?? 0,
+          bytes[start + 1] ?? 0,
+          bytes[start + 2] ?? 0,
+        )
+      case 4:
+        return String.fromCharCode(
+          bytes[start] ?? 0,
+          bytes[start + 1] ?? 0,
+          bytes[start + 2] ?? 0,
+          bytes[start + 3] ?? 0,
+        )
+      case 5:
+        return String.fromCharCode(
+          bytes[start] ?? 0,
+          bytes[start + 1] ?? 0,
+          bytes[start + 2] ?? 0,
+          bytes[start + 3] ?? 0,
+          bytes[start + 4] ?? 0,
+        )
+      case 6:
+        return String.fromCharCode(
+          bytes[start] ?? 0,
+          bytes[start + 1] ?? 0,
+          bytes[start + 2] ?? 0,
+          bytes[start + 3] ?? 0,
+          bytes[start + 4] ?? 0,
+          bytes[start + 5] ?? 0,
+        )
+      case 7:
+        return String.fromCharCode(
+          bytes[start] ?? 0,
+          bytes[start + 1] ?? 0,
+          bytes[start + 2] ?? 0,
+          bytes[start + 3] ?? 0,
+          bytes[start + 4] ?? 0,
+          bytes[start + 5] ?? 0,
+          bytes[start + 6] ?? 0,
+        )
+      case 8:
+        return String.fromCharCode(
+          bytes[start] ?? 0,
+          bytes[start + 1] ?? 0,
+          bytes[start + 2] ?? 0,
+          bytes[start + 3] ?? 0,
+          bytes[start + 4] ?? 0,
+          bytes[start + 5] ?? 0,
+          bytes[start + 6] ?? 0,
+          bytes[start + 7] ?? 0,
+        )
+      default: {
+        let result = ''
+        let cursor = start
+        const finish = start + length
+        while (cursor + 4 <= finish) {
+          result += String.fromCharCode(
+            bytes[cursor] ?? 0,
+            bytes[cursor + 1] ?? 0,
+            bytes[cursor + 2] ?? 0,
+            bytes[cursor + 3] ?? 0,
+          )
+          cursor += 4
+        }
+
+        const remaining = finish - cursor
+        if (remaining === 1) {
+          result += String.fromCharCode(bytes[cursor] ?? 0)
+        } else if (remaining === 2) {
+          result += String.fromCharCode(
+            bytes[cursor] ?? 0,
+            bytes[cursor + 1] ?? 0,
+          )
+        } else if (remaining === 3) {
+          result += String.fromCharCode(
+            bytes[cursor] ?? 0,
+            bytes[cursor + 1] ?? 0,
+            bytes[cursor + 2] ?? 0,
+          )
+        }
+
+        return result
+      }
+    }
+  }
+
+  /**
    * Condition that fails if a number does not fit a number field
    * @param field the number field
    * @param value local variable holding the number
@@ -236,7 +348,43 @@ export class XmlScanner {
     const min = String(field.min)
     const max = String(field.max)
     if (!field.whole) {
+      if (!field.narrowed && field.kind === 'float64') {
+        return `typeof ${value} !== 'number' || !Number.isFinite(${value})`
+      }
+
       return `typeof ${value} !== 'number' || !Number.isFinite(${value}) || ${value} < ${min} || ${value} > ${max}`
+    }
+
+    if (!field.narrowed) {
+      if (field.kind === 'uint8') {
+        return `typeof ${value} !== 'number' || (${value} & 0xff) !== ${value}`
+      }
+
+      if (field.kind === 'int8') {
+        return `typeof ${value} !== 'number' || ((${value} << 24) >> 24) !== ${value}`
+      }
+
+      if (field.kind === 'uint16') {
+        return `typeof ${value} !== 'number' || (${value} & 0xffff) !== ${value}`
+      }
+
+      if (field.kind === 'int16') {
+        return `typeof ${value} !== 'number' || ((${value} << 16) >> 16) !== ${value}`
+      }
+
+      if (field.kind === 'int32') {
+        return `typeof ${value} !== 'number' || (${value} | 0) !== ${value}`
+      }
+
+      if (field.kind === 'uint32') {
+        return `typeof ${value} !== 'number' || (${value} >>> 0) !== ${value}`
+      }
+
+      if (field.kind === 'varint') {
+        return `typeof ${value} !== 'number' || !Number.isSafeInteger(${value})`
+      }
+
+      return `typeof ${value} !== 'number' || !Number.isSafeInteger(${value}) || ${value} < 0`
     }
 
     if (field.kind === 'uint32') {

@@ -38,6 +38,11 @@ export class JsonProtocol extends TextProtocol {
   private static readonly maxScratch: number = 64 * 1024
 
   /**
+   * Largest small copy made with new Uint8Array and copyBytes
+   */
+  private static readonly smallCopy: number = 192
+
+  /**
    * Property naming each packet's type
    */
   private readonly key: string
@@ -380,6 +385,8 @@ export class JsonProtocol extends TextProtocol {
     }
 
     const size = stripDelimiter ? bodySize : written
+    if (size > JsonProtocol.smallCopy) return scratch.slice(0, size)
+
     const copy = new Uint8Array(size)
     ByteBuf.copyBytes(scratch, 0, copy, 0, size)
     return copy

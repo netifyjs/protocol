@@ -1,3 +1,4 @@
+import { Compiled } from '../../../../../compiled/index.ts'
 import type { FieldType } from '../../../../../field/base/index.ts'
 import { BigIntField } from '../../../../../field/bigint/index.ts'
 import { BooleanField } from '../../../../../field/boolean/index.ts'
@@ -84,12 +85,20 @@ export class XmlWriteScalars {
 
     if (field instanceof QuantizedField) {
       state.bindWrite(fieldName, field)
+      const min = String(field.min)
+      const max = String(field.max)
+      const steps = String(field.steps)
+      const step = String(field.precision)
       return {
         fixed: 25,
         bound: [],
         write: [
           `if (typeof ${value} !== 'number' || !Number.isFinite(${value})) throw new Failure(${fieldName}.refusal(${value}) ?? 'Number is invalid')`,
-          `const fs_${tag} = String(${fieldName}.quantize(${value}))`,
+          `let qr_${tag} = Math.round((${value} - (${min})) / ${step})`,
+          `qr_${tag} = qr_${tag} < 0 ? 0 : qr_${tag} > ${steps} ? ${steps} : qr_${tag}`,
+          `let qv_${tag} = ${min} + qr_${tag} * ${step}`,
+          `qv_${tag} = qv_${tag} < ${min} ? ${min} : qv_${tag} > ${max} ? ${max} : qv_${tag}`,
+          `const fs_${tag} = String(qv_${tag})`,
           `for (let fi_${tag} = 0; fi_${tag} < fs_${tag}.length; fi_${tag}++) target[at++] = fs_${tag}.charCodeAt(fi_${tag})`,
         ],
       }
@@ -162,9 +171,8 @@ export class XmlWriteScalars {
         fixed: 36,
         bound: [],
         write: [
-          `if (typeof ${value} !== 'string' || !${uuidParam}.isValid(${value})) throw new Failure('UUID is invalid')`,
-          `const un_${tag} = ${uuidParam}.normalise(${value})`,
-          `for (let ui_${tag} = 0; ui_${tag} < 36; ui_${tag}++) target[at++] = un_${tag}.charCodeAt(ui_${tag})`,
+          `if (typeof ${value} !== 'string' || !${uuidParam}.writeText(${value}, target, at)) throw new Failure('UUID is invalid')`,
+          'at += 36',
         ],
       }
     }
@@ -216,19 +224,59 @@ export class XmlWriteScalars {
 
     if (ChoiceField.is(field)) {
       let maxLength = 0
+      const encodedChoices: readonly Uint8Array[] = field.names.map(
+        (choice: string): Uint8Array => {
+          const encoded = XmlScanner.textEncoder.encode(choice)
+          if (encoded.length > maxLength) maxLength = encoded.length
+          return encoded
+        },
+      )
       for (const choice of field.names) {
         if (!XmlShape.plain.test(choice)) return null
-        const length = Buffer.byteLength(choice)
-        if (length > maxLength) maxLength = length
       }
 
-      state.bindWrite(fieldName, field)
+      if (field.names.length <= 12) {
+        const cases: string[] = [`switch (${value}) {`]
+        for (let index = 0; index < field.names.length; index++) {
+          const choice = field.names[index]
+          const encoded = encodedChoices[index]
+          if (choice === undefined || encoded === undefined) return null
+
+          cases.push(
+            `case ${Compiled.key(choice)}:`,
+            ...state.emitStaticLiteral(encoded),
+            'break',
+          )
+        }
+
+        cases.push("default: throw new Failure('Choice is unknown')", '}')
+        return {
+          fixed: maxLength,
+          bound: [],
+          write: cases,
+        }
+      }
+
+      const choiceBytes = new Map<string, Uint8Array>()
+      for (let index = 0; index < field.names.length; index++) {
+        const choice = field.names[index]
+        const encoded = encodedChoices[index]
+        if (choice === undefined || encoded === undefined) return null
+
+        choiceBytes.set(choice, encoded)
+      }
+
+      const mapParam = `cb_${tag}`
+      state.bindWrite(mapParam, choiceBytes)
       return {
         fixed: maxLength,
         bound: [],
         write: [
-          `if (typeof ${value} !== 'string' || ${fieldName}.indexOf(${value}) < 0) throw new Failure('Choice is unknown')`,
-          `at += runtimeBytes.utf8Write(target, ${value}, at, 3 * ${value}.length)`,
+          `const ce_${tag} = typeof ${value} === 'string' ? ${mapParam}.get(${value}) : undefined`,
+          `if (ce_${tag} === undefined) throw new Failure('Choice is unknown')`,
+          `const cl_${tag} = ce_${tag}.length`,
+          `if (cl_${tag} <= 24) { for (let ci_${tag} = 0; ci_${tag} < cl_${tag}; ci_${tag}++) target[at + ci_${tag}] = ce_${tag}[ci_${tag}] } else target.set(ce_${tag}, at)`,
+          `at += cl_${tag}`,
         ],
       }
     }

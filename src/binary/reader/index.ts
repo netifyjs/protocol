@@ -34,6 +34,52 @@ export class PacketReader {
   private static readonly deepest: number = 256
 
   /**
+   * Shared 8-byte scratch buffer for typed-array float and 64-bit reads
+   */
+  private static readonly scratchBytes: Uint8Array = new Uint8Array(8)
+
+  /**
+   * Uint32 view over the scratch buffer
+   */
+  private static readonly scratchU32: Uint32Array = new Uint32Array(
+    PacketReader.scratchBytes.buffer,
+  )
+
+  /**
+   * Float32 view over the scratch buffer
+   */
+  private static readonly scratchF32: Float32Array = new Float32Array(
+    PacketReader.scratchBytes.buffer,
+  )
+
+  /**
+   * Float64 view over the scratch buffer
+   */
+  private static readonly scratchF64: Float64Array = new Float64Array(
+    PacketReader.scratchBytes.buffer,
+  )
+
+  /**
+   * BigInt64 view over the scratch buffer
+   */
+  private static readonly scratchI64: BigInt64Array = new BigInt64Array(
+    PacketReader.scratchBytes.buffer,
+  )
+
+  /**
+   * BigUint64 view over the scratch buffer
+   */
+  private static readonly scratchU64: BigUint64Array = new BigUint64Array(
+    PacketReader.scratchBytes.buffer,
+  )
+
+  /**
+   * Whether the host CPU uses little-endian byte order
+   */
+  private static readonly hostLittle: boolean =
+    new Uint16Array(new Uint8Array([1, 0]).buffer)[0] === 1
+
+  /**
    * Byte order of every number
    */
   private readonly endian: Endian
@@ -228,28 +274,59 @@ export class PacketReader {
    * A signed 64 bit number
    */
   public int64(): bigint {
-    return this.input.getInt64(this.take(8) - this.base, this.endian)
+    const at = this.take(8)
+    if (!PacketReader.hostLittle) {
+      return this.input.getInt64(at - this.base, this.endian)
+    }
+
+    this.loadWordPair(at)
+    return PacketReader.scratchI64[0] ?? 0n
   }
 
   /**
    * An unsigned 64 bit number
    */
   public uint64(): bigint {
-    return this.input.getUint64(this.take(8) - this.base, this.endian)
+    const at = this.take(8)
+    if (!PacketReader.hostLittle) {
+      return this.input.getUint64(at - this.base, this.endian)
+    }
+
+    this.loadWordPair(at)
+    return PacketReader.scratchU64[0] ?? 0n
   }
 
   /**
    * A 32 bit float
    */
   public float32(): number {
-    return this.input.getFloat32(this.take(4) - this.base, this.endian)
+    const at = this.take(4)
+    if (!PacketReader.hostLittle) {
+      return this.input.getFloat32(at - this.base, this.endian)
+    }
+
+    const bytes = this.source
+    const first = bytes[at] ?? 0
+    const second = bytes[at + 1] ?? 0
+    const third = bytes[at + 2] ?? 0
+    const fourth = bytes[at + 3] ?? 0
+    PacketReader.scratchU32[0] = this.little
+      ? first | (second << 8) | (third << 16) | (fourth << 24)
+      : (first << 24) | (second << 16) | (third << 8) | fourth
+    return PacketReader.scratchF32[0] ?? 0
   }
 
   /**
    * A 64 bit float
    */
   public float64(): number {
-    return this.input.getFloat64(this.take(8) - this.base, this.endian)
+    const at = this.take(8)
+    if (!PacketReader.hostLittle) {
+      return this.input.getFloat64(at - this.base, this.endian)
+    }
+
+    this.loadWordPair(at)
+    return PacketReader.scratchF64[0] ?? 0
   }
 
   /**
@@ -259,17 +336,51 @@ export class PacketReader {
     const bytes = this.source
     const limit = this.limit
     let at = this.at
-    let value = 0
-    let scale = 1
+    if (at >= limit) throw new DecoderError('Packet is too short')
 
-    for (let count = 0; count < 8; count++) {
+    let value = bytes[at++] ?? 0
+    if (value < 0x80) {
+      this.at = at
+      return value
+    }
+
+    value &= 0x7f
+    if (at >= limit) throw new DecoderError('Packet is too short')
+
+    let byte = bytes[at++] ?? 0
+    if (byte === 0) throw new DecoderError('Varint is overlong')
+    if (byte < 0x80) {
+      this.at = at
+      return value | (byte << 7)
+    }
+
+    value |= (byte & 0x7f) << 7
+    if (at >= limit) throw new DecoderError('Packet is too short')
+
+    byte = bytes[at++] ?? 0
+    if (byte === 0) throw new DecoderError('Varint is overlong')
+    if (byte < 0x80) {
+      this.at = at
+      return value | (byte << 14)
+    }
+
+    value |= (byte & 0x7f) << 14
+    if (at >= limit) throw new DecoderError('Packet is too short')
+
+    byte = bytes[at++] ?? 0
+    if (byte === 0) throw new DecoderError('Varint is overlong')
+    if (byte < 0x80) {
+      this.at = at
+      return value | (byte << 21)
+    }
+
+    value |= (byte & 0x7f) << 21
+    let scale = 0x10000000
+    for (let count = 4; count < 8; count++) {
       if (at >= limit) throw new DecoderError('Packet is too short')
 
-      const byte = bytes[at++] ?? 0
-      if (count > 0 && byte === 0) {
-        throw new DecoderError('Varint is overlong')
-      }
-
+      byte = bytes[at++] ?? 0
+      if (byte === 0) throw new DecoderError('Varint is overlong')
       if (count === 7 && byte > 0x0f && byte < 0x80) {
         throw new DecoderError('Varint is too large')
       }
@@ -293,16 +404,54 @@ export class PacketReader {
     const bytes = this.source
     const limit = this.limit
     let at = this.at
-    let value = 0
-    let scale = 1
+    if (at >= limit) throw new DecoderError('Packet is too short')
 
-    for (let count = 0; count < 8; count++) {
+    let value = bytes[at++] ?? 0
+    if (value < 0x80) {
+      this.at = at
+      return (value >>> 1) ^ -(value & 1)
+    }
+
+    value &= 0x7f
+    if (at >= limit) throw new DecoderError('Packet is too short')
+
+    let byte = bytes[at++] ?? 0
+    if (byte === 0) throw new DecoderError('Varint is overlong')
+    if (byte < 0x80) {
+      value |= byte << 7
+      this.at = at
+      return (value >>> 1) ^ -(value & 1)
+    }
+
+    value |= (byte & 0x7f) << 7
+    if (at >= limit) throw new DecoderError('Packet is too short')
+
+    byte = bytes[at++] ?? 0
+    if (byte === 0) throw new DecoderError('Varint is overlong')
+    if (byte < 0x80) {
+      value |= byte << 14
+      this.at = at
+      return (value >>> 1) ^ -(value & 1)
+    }
+
+    value |= (byte & 0x7f) << 14
+    if (at >= limit) throw new DecoderError('Packet is too short')
+
+    byte = bytes[at++] ?? 0
+    if (byte === 0) throw new DecoderError('Varint is overlong')
+    if (byte < 0x80) {
+      value |= byte << 21
+      this.at = at
+      return (value >>> 1) ^ -(value & 1)
+    }
+
+    value |= (byte & 0x7f) << 21
+    let scale = 0x10000000
+    for (let count = 4; count < 8; count++) {
       if (at >= limit) throw new DecoderError('Packet is too short')
 
-      const byte = bytes[at++] ?? 0
-      if (count > 0 && byte === 0) {
-        throw new DecoderError('Varint is overlong')
-      }
+      byte = bytes[at++] ?? 0
+      if (byte === 0) throw new DecoderError('Varint is overlong')
 
       if (count === 7) {
         if (byte >= 0x80) throw new DecoderError('Varint is too long')
@@ -353,9 +502,40 @@ export class PacketReader {
    */
   public string(prefix: PrefixSize = 2): string {
     const size = this.size(prefix)
-    const at = this.take(size)
+    if (size === 0) return ''
 
-    return PacketReader.runtimeBytes.utf8Slice(this.source, at, at + size)
+    const at = this.take(size)
+    const finish = at + size
+    const bytes = this.source
+    if (size <= 24) {
+      let text = ''
+      let cursor = at
+      while (cursor + 4 <= finish) {
+        const first = bytes[cursor] ?? 0
+        const second = bytes[cursor + 1] ?? 0
+        const third = bytes[cursor + 2] ?? 0
+        const fourth = bytes[cursor + 3] ?? 0
+        if (((first | second | third | fourth) & 0x80) !== 0) {
+          return PacketReader.runtimeBytes.utf8Slice(bytes, at, finish)
+        }
+
+        text += String.fromCharCode(first, second, third, fourth)
+        cursor += 4
+      }
+
+      while (cursor < finish) {
+        const byte = bytes[cursor++] ?? 0
+        if (byte >= 0x80) {
+          return PacketReader.runtimeBytes.utf8Slice(bytes, at, finish)
+        }
+
+        text += String.fromCharCode(byte)
+      }
+
+      return text
+    }
+
+    return PacketReader.runtimeBytes.utf8Slice(bytes, at, finish)
   }
 
   /**
@@ -385,6 +565,30 @@ export class PacketReader {
    */
   public rest(): Uint8Array {
     return this.bytes(this.remaining)
+  }
+
+  /**
+   * Packs 8 wire bytes into the little-endian scratch word pair
+   * @param at starting byte offset
+   */
+  private loadWordPair(at: number): void {
+    const bytes = this.source
+    const b0 = bytes[at] ?? 0
+    const b1 = bytes[at + 1] ?? 0
+    const b2 = bytes[at + 2] ?? 0
+    const b3 = bytes[at + 3] ?? 0
+    const b4 = bytes[at + 4] ?? 0
+    const b5 = bytes[at + 5] ?? 0
+    const b6 = bytes[at + 6] ?? 0
+    const b7 = bytes[at + 7] ?? 0
+    if (this.little) {
+      PacketReader.scratchU32[0] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+      PacketReader.scratchU32[1] = b4 | (b5 << 8) | (b6 << 16) | (b7 << 24)
+      return
+    }
+
+    PacketReader.scratchU32[1] = (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+    PacketReader.scratchU32[0] = (b4 << 24) | (b5 << 16) | (b6 << 8) | b7
   }
 
   /**

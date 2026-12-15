@@ -1,5 +1,6 @@
 import { DecoderError, EncoderError } from '@netifyjs/netify/errors'
 
+import { Compiled } from '../../../../compiled/index.ts'
 import { Packet } from '../../../../packet/index.ts'
 import type { SchemaType } from '../../../../schema/index.ts'
 import { BinaryFieldInspector } from '../inspect/index.ts'
@@ -44,6 +45,17 @@ export class BrowserBinaryShape<P> implements BinaryUnit<P> {
   private readonly writes: Write[]
 
   /**
+   * Compiled unrolled packet decoder, or null
+   */
+  private decoder: ((reader: BrowserBinaryReader) => P) | null
+
+  /**
+   * Compiled unrolled packet encoder, or null
+   */
+  private encoder:
+    ((packet: object, writer: BrowserBinaryWriter) => void) | null
+
+  /**
    * @param type packet class to compile
    */
   private constructor(type: SchemaType<P>) {
@@ -52,6 +64,8 @@ export class BrowserBinaryShape<P> implements BinaryUnit<P> {
     this.names = []
     this.reads = []
     this.writes = []
+    this.decoder = null
+    this.encoder = null
   }
 
   /**
@@ -82,6 +96,7 @@ export class BrowserBinaryShape<P> implements BinaryUnit<P> {
       shape.writes.push(BinaryFieldWriters.compile(entry.field, resolve))
     }
 
+    shape.seal()
     return shape
   }
 
@@ -98,6 +113,8 @@ export class BrowserBinaryShape<P> implements BinaryUnit<P> {
    * @param reader active binary reader
    */
   public read(reader: BrowserBinaryReader): P {
+    if (this.decoder !== null) return this.decoder(reader)
+
     const reads = this.reads
     const length = reads.length
     let packet: P
@@ -138,6 +155,11 @@ export class BrowserBinaryShape<P> implements BinaryUnit<P> {
    * @param writer active binary writer
    */
   public write(packet: object, writer: BrowserBinaryWriter): void {
+    if (this.encoder !== null) {
+      this.encoder(packet, writer)
+      return
+    }
+
     if (this.type.schema.rules.length > 0) {
       const reason = this.type.schema.breach(packet)
       if (reason !== null) throw new EncoderError(reason)
@@ -154,5 +176,102 @@ export class BrowserBinaryShape<P> implements BinaryUnit<P> {
         step(record[name], writer)
       }
     }
+  }
+
+  /**
+   * Compiles unrolled decoder and encoder functions with a CSP fallback
+   */
+  private seal(): void {
+    this.decoder = this.compileRead()
+    this.encoder = this.compileWrite()
+  }
+
+  /**
+   * Compiles an unrolled packet reader calling the constructor directly, or null
+   */
+  private compileRead(): ((reader: BrowserBinaryReader) => P) | null {
+    const schema = this.type.schema
+    const parameters: string[] = ['type', 'schema', 'Failure']
+    const values: unknown[] = [this.type, schema, DecoderError]
+    if (this.make !== null) {
+      parameters.push('make')
+      values.push(this.make)
+    }
+
+    const steps: string[] = []
+    const fields: string[] = []
+    const args: string[] = []
+
+    for (let index = 0; index < this.names.length; index++) {
+      const name = this.names[index]
+      const read = this.reads[index]
+      if (name === undefined || read === undefined) continue
+
+      const readName = `r${String(index)}`
+      const valueName = `v${String(index)}`
+      parameters.push(readName)
+      values.push(read)
+      steps.push(`const ${valueName} = ${readName}(reader)`)
+      fields.push(`${Compiled.key(name)}: ${valueName}`)
+      args.push(valueName)
+    }
+
+    const build =
+      this.make === null
+        ? `type.from({ ${fields.join(', ')} })`
+        : `new make(${args.join(', ')})`
+    if (schema.rules.length > 0) {
+      steps.push(
+        `const packet = ${build}`,
+        'const reason = schema.breach(packet)',
+        'if (reason !== null) throw new Failure(reason)',
+        'return packet',
+      )
+    } else {
+      steps.push(`return ${build}`)
+    }
+
+    return Compiled.tryBuild<(reader: BrowserBinaryReader) => P>(
+      parameters,
+      values,
+      `return function readPacket(reader) {\n${steps.join('\n')}\n}`,
+    )
+  }
+
+  /**
+   * Compiles an unrolled packet writer over schema fields, or null
+   */
+  private compileWrite():
+    ((packet: object, writer: BrowserBinaryWriter) => void) | null {
+    const schema = this.type.schema
+    const parameters: string[] = ['schema', 'Failure']
+    const values: unknown[] = [schema, EncoderError]
+    const steps: string[] = []
+
+    if (schema.rules.length > 0) {
+      steps.push(
+        'const reason = schema.breach(packet)',
+        'if (reason !== null) throw new Failure(reason)',
+      )
+    }
+
+    for (let index = 0; index < this.names.length; index++) {
+      const name = this.names[index]
+      const write = this.writes[index]
+      if (name === undefined || write === undefined) continue
+
+      const writeName = `w${String(index)}`
+      parameters.push(writeName)
+      values.push(write)
+      steps.push(`${writeName}(packet[${Compiled.key(name)}], writer)`)
+    }
+
+    return Compiled.tryBuild<
+      (packet: object, writer: BrowserBinaryWriter) => void
+    >(
+      parameters,
+      values,
+      `return function writePacket(packet, writer) {\n${steps.join('\n')}\n}`,
+    )
   }
 }

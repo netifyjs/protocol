@@ -35,8 +35,84 @@ export class DirectSender<U = unknown> {
    */
   public sendPacket(packet: object, except: Session<U> | null): number {
     const list = this.members.messageSessions()
+    if (list.length === 0 || (list.length === 1 && list[0] === except)) {
+      return 0
+    }
+
     const codecs = this.members.messageCodecList()
     const slow = this.members.slow
+    const uniform = this.members.uniformDirectCodec()
+
+    if (uniform !== null) {
+      let framed: unknown = null
+      let hasFramed = false
+      let count = 0
+
+      if (slow === null) {
+        const raw = uniform.encodeRaw(packet)
+        if (raw === null) throw new EncoderError('Packet is unknown')
+
+        for (let index = 0; index < list.length; index++) {
+          const session = list[index]
+          if (session === undefined || session === except) continue
+
+          const channel = session.channel
+          if (session.directOutbound === codecs[index]) {
+            channel.queueOutbound(raw)
+            channel.flushDirect()
+          } else {
+            if (!hasFramed) {
+              framed = uniform.frameRaw(raw)
+              hasFramed = true
+            }
+
+            channel.writeAndFlush(framed)
+          }
+
+          count += 1
+        }
+
+        return count
+      }
+
+      let raw: Uint8Array | string | null = null
+      for (let index = 0; index < list.length; index++) {
+        const session = list[index]
+        if (session === undefined || session === except) continue
+
+        const channel = session.channel
+        if (
+          (!channel.isWritable || slow.isTracked(channel)) &&
+          !slow.check(channel, this.members.detachChannel)
+        ) {
+          continue
+        }
+
+        if (raw === null) {
+          const encoded = uniform.encodeRaw(packet)
+          if (encoded === null) throw new EncoderError('Packet is unknown')
+
+          raw = encoded
+        }
+
+        if (session.directOutbound === codecs[index]) {
+          channel.queueOutbound(raw)
+          channel.flushDirect()
+        } else {
+          if (!hasFramed) {
+            framed = uniform.frameRaw(raw)
+            hasFramed = true
+          }
+
+          channel.writeAndFlush(framed)
+        }
+
+        count += 1
+      }
+
+      return count
+    }
+
     let bytes: Uint8Array | null = null
     let lastCodecClass: unknown = null
     let lastRaw: Uint8Array | string | null = null

@@ -1,6 +1,12 @@
+import { Runtime } from '@netifyjs/netify'
+
 import { Compiled } from '../../../compiled/index.ts'
 import type { FieldType } from '../../../field/base/index.ts'
 import { ChoiceField } from '../../../field/choice/index.ts'
+import {
+  DiscriminatedField,
+  type DiscriminatedVariants,
+} from '../../../field/discriminated/index.ts'
 import { FallbackField } from '../../../field/fallback/index.ts'
 import { ListField } from '../../../field/list/index.ts'
 import { MapField } from '../../../field/map/index.ts'
@@ -39,7 +45,19 @@ export class DecodeCompiler {
     const entries = schema.entries
     const maker = Packet.maker<P>(type)
     const plan = new ShapePlan(
-      ['type', 'runtimeBytes', 'Shape', 'Uuid', 'sb', 'sv'],
+      [
+        'type',
+        'runtimeBytes',
+        'Shape',
+        'Uuid',
+        'sb',
+        'sv',
+        'su32',
+        'sf32',
+        'sf64',
+        'si64',
+        'su64',
+      ],
       [
         type,
         ShapeBytes.runtimeBytes,
@@ -47,6 +65,11 @@ export class DecodeCompiler {
         UuidField,
         ShapeBytes.scratchBytes,
         ShapeBytes.scratchView,
+        ShapeBytes.scratchU32,
+        ShapeBytes.scratchF32,
+        ShapeBytes.scratchF64,
+        ShapeBytes.scratchI64,
+        ShapeBytes.scratchU64,
       ],
     )
     if (maker !== null) plan.bind('make', maker)
@@ -178,7 +201,7 @@ export class DecodeCompiler {
         `let lc_${tag}`,
         `if ((lh_${tag} & 0xf0) === 0x90) lc_${tag} = lh_${tag} & 0x0f`,
         `else if (lh_${tag} === 0xdc) { if (at + 2 > end) return null; lc_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
-        `else if (lh_${tag} === 0xdd) { if (at + 4 > end) return null; lc_${tag} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+        `else if (lh_${tag} === 0xdd) { if (at + 4 > end) return null; lc_${tag} = ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0; at += 4 }`,
         'else return null',
       ]
       if (field.min > 0) {
@@ -220,7 +243,7 @@ export class DecodeCompiler {
         `let ec_${tag}`,
         `if ((ah_${tag} & 0xf0) === 0x90) ec_${tag} = ah_${tag} & 0x0f`,
         `else if (ah_${tag} === 0xdc) { if (at + 2 > end) return null; ec_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
-        `else if (ah_${tag} === 0xdd) { if (at + 4 > end) return null; ec_${tag} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+        `else if (ah_${tag} === 0xdd) { if (at + 4 > end) return null; ec_${tag} = ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0; at += 4 }`,
         'else return null',
       ]
       if (field.min > 0) {
@@ -289,6 +312,10 @@ export class DecodeCompiler {
       return DecodeCompiler.emitNested(field, value, plan)
     }
 
+    if (DiscriminatedField.is(field)) {
+      return DecodeCompiler.emitDiscriminated(field, value, plan)
+    }
+
     return null
   }
 
@@ -349,7 +376,7 @@ export class DecodeCompiler {
       `let mc_${tag}`,
       `if ((mh_${tag} & 0xf0) === 0x80) mc_${tag} = mh_${tag} & 0x0f`,
       `else if (mh_${tag} === 0xde) { if (at + 2 > end) return null; mc_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
-      `else if (mh_${tag} === 0xdf) { if (at + 4 > end) return null; mc_${tag} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+      `else if (mh_${tag} === 0xdf) { if (at + 4 > end) return null; mc_${tag} = ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0; at += 4 }`,
       'else return null',
     ]
     if (field.min > 0) {
@@ -459,6 +486,161 @@ export class DecodeCompiler {
 
       plan.pushHelper(
         [`function ${helper}() {`, ...nestedSteps, '}'].join('\n'),
+      )
+    }
+
+    return `${value} = ${helper}()\nif (${value} === null) return null`
+  }
+
+  /**
+   * Statements decoding a discriminated union via a reusable helper, or null
+   * @param field discriminated union field
+   * @param value target variable name
+   * @param plan compilation state
+   */
+  private static emitDiscriminated(
+    field: DiscriminatedField<DiscriminatedVariants>,
+    value: string,
+    plan: ShapePlan,
+  ): string | null {
+    let helper = plan.helperOf(field)
+    if (helper === undefined) {
+      const tagBytes = ShapeBytes.encodeKey(field.tag)
+      if (tagBytes === null) return null
+
+      const helperId = plan.allocateHelperId()
+      helper = `rd_${String(helperId)}`
+      plan.registerHelper(field, helper)
+
+      const helperSteps: string[] = [
+        `if (depth >= ${String(ShapeBytes.deepest)}) return null`,
+        'if (at >= end) return null',
+        'const dh = bytes[at++]',
+        'let dc',
+        'if (dh >= 0x81 && dh <= 0x8f) dc = dh & 0x0f',
+        'else if (dh === 0xde) { if (at + 2 > end) return null; dc = (bytes[at] << 8) | bytes[at + 1]; at += 2 }',
+        'else return null',
+        ShapeReaders.emitKeyMatch(tagBytes),
+        'if (at >= end) return null',
+        'const nh = bytes[at++]',
+        'if ((nh & 0xe0) !== 0xa0) return null',
+        'const nl = nh & 0x1f',
+        'if (at + nl > end) return null',
+      ]
+
+      const directMatch = field.entries.length <= 12
+      if (!directMatch) {
+        helperSteps.push(
+          Runtime.isBun
+            ? "const dn = nl === 0 ? '' : runtimeBytes.utf8Slice(bytes, at, at + nl)"
+            : "const dn = nl === 0 ? '' : nl <= 24 ? Shape.readShortString(bytes, at, nl) : runtimeBytes.utf8Slice(bytes, at, at + nl)",
+          'at += nl',
+          'switch (dn) {',
+        )
+      }
+
+      for (
+        let variantIndex = 0;
+        variantIndex < field.entries.length;
+        variantIndex++
+      ) {
+        const variant = field.entries[variantIndex]
+        if (variant === undefined) return null
+
+        const nameBytes = ShapeBytes.encodeKey(variant.name)
+        const variantSchema = variant.type.schema
+        const variantEntries = variantSchema.entries
+        const total = 1 + variantEntries.length
+        if (nameBytes === null || total > 0xffff) return null
+
+        const variantMaker = Packet.maker<unknown>(variant.type)
+        const typeParam = `rdt_${String(helperId)}_${String(variantIndex)}`
+        const makerParam = `rdm_${String(helperId)}_${String(variantIndex)}`
+        const schemaParam = `rds_${String(helperId)}_${String(variantIndex)}`
+        plan.bind(typeParam, variant.type)
+        if (variantMaker !== null) plan.bind(makerParam, variantMaker)
+        if (variantSchema.rules.length > 0)
+          plan.bind(schemaParam, variantSchema)
+
+        const variantSteps: string[] = []
+        if (directMatch) {
+          const rawNameLen = nameBytes.length - 1
+          const checks = [
+            `dc === ${String(total)}`,
+            `nl === ${String(rawNameLen)}`,
+          ]
+          for (let byteIndex = 0; byteIndex < rawNameLen; byteIndex++) {
+            checks.push(
+              `bytes[at + ${String(byteIndex)}] === ${String(nameBytes[byteIndex + 1] ?? 0)}`,
+            )
+          }
+
+          helperSteps.push(
+            `${variantIndex === 0 ? 'if' : 'else if'} (${checks.join(' && ')}) {`,
+            `at += ${String(rawNameLen)}`,
+            'depth += 1',
+          )
+        } else {
+          helperSteps.push(
+            `case ${Compiled.key(variant.name)}: {`,
+            `if (dc !== ${String(total)}) return null`,
+            'depth += 1',
+          )
+        }
+
+        const variantFields: string[] = []
+        const variantArgs: string[] = []
+        for (let index = 0; index < variantEntries.length; index++) {
+          const entry = variantEntries[index]
+          if (entry === undefined) continue
+
+          const encodedKey = ShapeBytes.encodeKey(entry.name)
+          if (encodedKey === null) return null
+
+          const fieldVar = `dv_${String(helperId)}_${String(variantIndex)}_${String(index)}`
+          const step = DecodeCompiler.emitValue(
+            entry.field,
+            fieldVar,
+            `d${String(helperId)}_${String(variantIndex)}_${String(index)}`,
+            plan,
+          )
+          if (step === null) return null
+
+          variantSteps.push(
+            ShapeReaders.emitKeyMatch(encodedKey),
+            `let ${fieldVar}`,
+            step,
+          )
+          variantFields.push(`${Compiled.key(entry.name)}: ${fieldVar}`)
+          variantArgs.push(fieldVar)
+        }
+
+        const build =
+          variantMaker === null
+            ? `${typeParam}.from({ ${variantFields.join(', ')} })`
+            : `new ${makerParam}(${variantArgs.join(', ')})`
+        if (variantSchema.rules.length > 0) {
+          variantSteps.push(
+            'depth -= 1',
+            `const built = ${build}`,
+            `if (${schemaParam}.breach(built) !== null) return null`,
+            'return built',
+          )
+        } else {
+          variantSteps.push('depth -= 1', `return ${build}`)
+        }
+
+        helperSteps.push(...variantSteps, '}')
+      }
+
+      if (!directMatch) {
+        helperSteps.push('default: return null', '}')
+      } else {
+        helperSteps.push('return null')
+      }
+
+      plan.pushHelper(
+        [`function ${helper}() {`, ...helperSteps, '}'].join('\n'),
       )
     }
 

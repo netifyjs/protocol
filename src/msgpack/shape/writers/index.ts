@@ -1,3 +1,4 @@
+import { Compiled } from '../../../compiled/index.ts'
 import type { FieldType } from '../../../field/base/index.ts'
 import { BigIntField } from '../../../field/bigint/index.ts'
 import { BooleanField } from '../../../field/boolean/index.ts'
@@ -11,6 +12,7 @@ import { QuantizedField } from '../../../field/quantized/index.ts'
 import { TextField } from '../../../field/text/index.ts'
 import { UuidField } from '../../../field/uuid/index.ts'
 import { MessagePackWriter } from '../../writer/index.ts'
+import { ShapeBytes } from '../bytes/index.ts'
 import type { ShapePlan } from '../plan/index.ts'
 
 /**
@@ -38,41 +40,35 @@ export class ShapeWriters {
 
     if (field instanceof NumberField && !field.whole) {
       bindField()
-      const min = String(field.min)
-      const max = String(field.max)
       return [
-        `if (typeof ${value} !== 'number' || !Number.isFinite(${value}) || ${value} < ${min} || ${value} > ${max}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Number is invalid')`,
+        `if (${ShapeWriters.emitNumberCheck(field, value)}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Number is invalid')`,
         'target[at++] = 0xcb',
-        `sv.setFloat64(0, ${value}, false)`,
-        'target[at] = sb[0]; target[at + 1] = sb[1]; target[at + 2] = sb[2]; target[at + 3] = sb[3]; target[at + 4] = sb[4]; target[at + 5] = sb[5]; target[at + 6] = sb[6]; target[at + 7] = sb[7]',
-        'at += 8',
+        ShapeBytes.emitWriteWord64('f64', value, tag),
       ].join('\n')
     }
 
     if (field instanceof NumberField && field.whole) {
       bindField()
-      const min = String(field.min)
-      const max = String(field.max)
-      const check =
-        field.kind === 'uint32'
-          ? `typeof ${value} !== 'number' || (${value} >>> 0) !== ${value} || ${value} < ${min} || ${value} > ${max}`
-          : field.kind === 'varint' || field.kind === 'varuint'
-            ? `typeof ${value} !== 'number' || !Number.isInteger(${value}) || ${value} < ${min} || ${value} > ${max}`
-            : `typeof ${value} !== 'number' || (${value} | 0) !== ${value} || ${value} < ${min} || ${value} > ${max}`
       return [
-        `if (${check}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Number is invalid')`,
-        ShapeWriters.emitInt(field, value),
+        `if (${ShapeWriters.emitNumberCheck(field, value)}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Number is invalid')`,
+        ShapeWriters.emitInt(field, value, tag),
       ].join('\n')
     }
 
     if (field instanceof QuantizedField) {
       bindField()
+      const min = String(field.min)
+      const max = String(field.max)
+      const steps = String(field.steps)
+      const step = String(field.precision)
       return [
         `if (typeof ${value} !== 'number' || !Number.isFinite(${value})) throw new Failure(${fieldName}.refusal(${value}) ?? 'Number is invalid')`,
+        `let qr_${tag} = Math.round((${value} - (${min})) / ${step})`,
+        `qr_${tag} = qr_${tag} < 0 ? 0 : qr_${tag} > ${steps} ? ${steps} : qr_${tag}`,
+        `let qv_${tag} = ${min} + qr_${tag} * ${step}`,
+        `qv_${tag} = qv_${tag} < ${min} ? ${min} : qv_${tag} > ${max} ? ${max} : qv_${tag}`,
         'target[at++] = 0xcb',
-        `sv.setFloat64(0, ${fieldName}.quantize(${value}), false)`,
-        'target[at] = sb[0]; target[at + 1] = sb[1]; target[at + 2] = sb[2]; target[at + 3] = sb[3]; target[at + 4] = sb[4]; target[at + 5] = sb[5]; target[at + 6] = sb[6]; target[at + 7] = sb[7]',
-        'at += 8',
+        ShapeBytes.emitWriteWord64('f64', `qv_${tag}`, tag),
       ].join('\n')
     }
 
@@ -84,13 +80,11 @@ export class ShapeWriters {
         `if (typeof ${value} !== 'bigint' || ${value} < ${min} || ${value} > ${max}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Number is invalid')`,
         `if (${value} >= 0n) {`,
         'target[at++] = 0xcf',
-        `sv.setBigUint64(0, ${value}, false)`,
+        ShapeBytes.emitWriteWord64('u64', value, `${tag}_u`),
         '} else {',
         'target[at++] = 0xd3',
-        `sv.setBigInt64(0, ${value}, false)`,
+        ShapeBytes.emitWriteWord64('i64', value, `${tag}_i`),
         '}',
-        'target[at] = sb[0]; target[at + 1] = sb[1]; target[at + 2] = sb[2]; target[at + 3] = sb[3]; target[at + 4] = sb[4]; target[at + 5] = sb[5]; target[at + 6] = sb[6]; target[at + 7] = sb[7]',
-        'at += 8',
       ].join('\n')
     }
 
@@ -128,15 +122,39 @@ export class ShapeWriters {
         `if (!(${value} instanceof Date)) throw new Failure('Date is invalid')`,
         `const ${msVar} = ${value}.getTime()`,
         `if (!Number.isFinite(${msVar}) || ${msVar} < ${String(field.minMs)} || ${msVar} > ${String(field.maxMs)}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Date is out of range')`,
-        ShapeWriters.emitWideInt(msVar),
+        ShapeWriters.emitWideInt(msVar, tag),
       ].join('\n')
     }
 
     if (ChoiceField.is(field)) {
-      bindField()
+      const writer = new MessagePackWriter()
+      if (field.names.length <= 12) {
+        const cases: string[] = [`switch (${value}) {`]
+        for (const name of field.names) {
+          const encoded = writer.write(name).slice()
+          cases.push(
+            `case ${Compiled.key(name)}:`,
+            ...ShapeWriters.emitCopy(encoded, plan),
+            'break',
+          )
+        }
+
+        cases.push("default: throw new Failure('Choice is unknown')", '}')
+        return cases.join('\n')
+      }
+
+      const choiceBytes = new Map<string, Uint8Array>()
+      for (const name of field.names) {
+        choiceBytes.set(name, writer.write(name).slice())
+      }
+
+      const mapParam = plan.bindConst('cb_', choiceBytes)
       return [
-        `if (typeof ${value} !== 'string' || ${fieldName}.indexOf(${value}) < 0) throw new Failure('Choice is unknown')`,
-        `at = Shape.writeString(target, at, ${value})`,
+        `const ce_${tag} = typeof ${value} === 'string' ? ${mapParam}.get(${value}) : undefined`,
+        `if (ce_${tag} === undefined) throw new Failure('Choice is unknown')`,
+        `const cl_${tag} = ce_${tag}.length`,
+        `if (cl_${tag} <= 24) { for (let ci_${tag} = 0; ci_${tag} < cl_${tag}; ci_${tag}++) target[at + ci_${tag}] = ce_${tag}[ci_${tag}] } else target.set(ce_${tag}, at)`,
+        `at += cl_${tag}`,
       ].join('\n')
     }
 
@@ -242,10 +260,15 @@ export class ShapeWriters {
    * Statements writing a validated integer in smallest MessagePack form
    * @param field the number field
    * @param value local variable holding the integer
+   * @param tag suffix for helper variables
    */
-  public static emitInt(field: NumberField, value: string): string {
+  public static emitInt(
+    field: NumberField,
+    value: string,
+    tag: string,
+  ): string {
     if (field.kind === 'varint' || field.kind === 'varuint') {
-      return ShapeWriters.emitWideInt(value)
+      return ShapeWriters.emitWideInt(value, tag)
     }
 
     if (field.min >= 0) return ShapeWriters.emitUint(value, field.max)
@@ -301,14 +324,13 @@ export class ShapeWriters {
   /**
    * Statements writing a safe JS integer as 32-bit MessagePack int or float64
    * @param value local variable holding the integer
+   * @param tag suffix for helper variables
    */
-  public static emitWideInt(value: string): string {
+  public static emitWideInt(value: string, tag: string): string {
     return [
       `if (${value} < -0x80000000 || ${value} > 0xffffffff) {`,
       'target[at++] = 0xcb',
-      `sv.setFloat64(0, ${value}, false)`,
-      'target[at] = sb[0]; target[at + 1] = sb[1]; target[at + 2] = sb[2]; target[at + 3] = sb[3]; target[at + 4] = sb[4]; target[at + 5] = sb[5]; target[at + 6] = sb[6]; target[at + 7] = sb[7]',
-      'at += 8',
+      ShapeBytes.emitWriteWord64('f64', value, `${tag}_w`),
       `} else if (${value} >= 0) {`,
       `if (${value} < 0x80) target[at++] = ${value}`,
       `else if (${value} < 0x100) { target[at++] = 0xcc; target[at++] = ${value} }`,
@@ -344,22 +366,9 @@ export class ShapeWriters {
       plan.bind(fieldName, field)
     }
 
-    if (field instanceof NumberField && !field.whole) {
+    if (field instanceof NumberField) {
       bindField()
-      return `if (typeof ${value} !== 'number' || !Number.isFinite(${value}) || ${value} < ${String(field.min)} || ${value} > ${String(field.max)}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Number is invalid')`
-    }
-
-    if (field instanceof NumberField && field.whole) {
-      bindField()
-      const min = String(field.min)
-      const max = String(field.max)
-      const check =
-        field.kind === 'uint32'
-          ? `typeof ${value} !== 'number' || (${value} >>> 0) !== ${value} || ${value} < ${min} || ${value} > ${max}`
-          : field.kind === 'varint' || field.kind === 'varuint'
-            ? `typeof ${value} !== 'number' || !Number.isInteger(${value}) || ${value} < ${min} || ${value} > ${max}`
-            : `typeof ${value} !== 'number' || (${value} | 0) !== ${value} || ${value} < ${min} || ${value} > ${max}`
-      return `if (${check}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Number is invalid')`
+      return `if (${ShapeWriters.emitNumberCheck(field, value)}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Number is invalid')`
     }
 
     if (ChoiceField.is(field)) {
@@ -401,5 +410,64 @@ export class ShapeWriters {
     }
 
     return null
+  }
+
+  /**
+   * Condition failing if a value does not satisfy a number field
+   * @param field the number field
+   * @param value local variable holding the value
+   */
+  private static emitNumberCheck(field: NumberField, value: string): string {
+    const min = String(field.min)
+    const max = String(field.max)
+    if (!field.whole) {
+      if (!field.narrowed && field.kind === 'float64') {
+        return `typeof ${value} !== 'number' || !Number.isFinite(${value})`
+      }
+
+      return `typeof ${value} !== 'number' || !Number.isFinite(${value}) || ${value} < ${min} || ${value} > ${max}`
+    }
+
+    if (!field.narrowed) {
+      if (field.kind === 'uint8') {
+        return `typeof ${value} !== 'number' || (${value} & 0xff) !== ${value}`
+      }
+
+      if (field.kind === 'int8') {
+        return `typeof ${value} !== 'number' || ((${value} << 24) >> 24) !== ${value}`
+      }
+
+      if (field.kind === 'uint16') {
+        return `typeof ${value} !== 'number' || (${value} & 0xffff) !== ${value}`
+      }
+
+      if (field.kind === 'int16') {
+        return `typeof ${value} !== 'number' || ((${value} << 16) >> 16) !== ${value}`
+      }
+
+      if (field.kind === 'int32') {
+        return `typeof ${value} !== 'number' || (${value} | 0) !== ${value}`
+      }
+
+      if (field.kind === 'uint32') {
+        return `typeof ${value} !== 'number' || (${value} >>> 0) !== ${value}`
+      }
+
+      if (field.kind === 'varint') {
+        return `typeof ${value} !== 'number' || !Number.isSafeInteger(${value})`
+      }
+
+      return `typeof ${value} !== 'number' || !Number.isSafeInteger(${value}) || ${value} < 0`
+    }
+
+    if (field.kind === 'uint32') {
+      return `typeof ${value} !== 'number' || (${value} >>> 0) !== ${value} || ${value} < ${min} || ${value} > ${max}`
+    }
+
+    if (field.kind === 'varint' || field.kind === 'varuint') {
+      return `typeof ${value} !== 'number' || !Number.isInteger(${value}) || ${value} < ${min} || ${value} > ${max}`
+    }
+
+    return `typeof ${value} !== 'number' || (${value} | 0) !== ${value} || ${value} < ${min} || ${value} > ${max}`
   }
 }

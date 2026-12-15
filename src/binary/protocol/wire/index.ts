@@ -261,6 +261,16 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
     if (reason !== null) throw new Error(reason)
 
     const shape = BinaryShape.of<P>(type, this.shapes)
+    let fixedRoom = -1
+    if (shape.fixedOnly) {
+      const raw = this.opcodeSize + shape.fixed
+      if (this.compressed === null) {
+        fixedRoom = this.lengthSize + raw
+      } else if (raw < this.compressed.config.threshold) {
+        fixedRoom = this.lengthSize + 1 + raw
+      }
+    }
+
     const entry: BinaryEntry = {
       opcode,
       type,
@@ -277,6 +287,7 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
             this.compressed?.config.maxDecompressedBytes ?? null,
           )
         : null,
+      fixedRoom,
     }
     if (reads) {
       this.opcodes[opcode] = entry
@@ -368,9 +379,9 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
       const config = compressed.config
       const fast = entry.fastWrite
       if (fast !== null) {
-        const rawBound = this.opcodeSize + entry.shape.bound(packet as object)
-        if (Number.isFinite(rawBound) && rawBound < config.threshold) {
-          const room = this.lengthSize + 1 + rawBound
+        if (entry.fixedRoom >= 0) {
+          const room = entry.fixedRoom
+          const rawBound = room - this.lengthSize - 1
           if (entry.shape.exact) {
             if (
               rawBound <= config.maxDecompressedBytes &&
@@ -380,11 +391,53 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
               fast(packet as object, bytes, 0)
               return bytes
             }
-          } else if (room <= this.lengthSize + this.maxFrameLength) {
+          } else if (room <= this.lengthSize + 3 * this.maxFrameLength) {
             const scratch = this.ensureScratch(room)
             const total = fast(packet as object, scratch, 0)
             return BinaryShape.copySlice(scratch, 0, total)
           }
+        } else {
+          const hasCaches = entry.shape.hasCaches
+          if (hasCaches) entry.shape.clearCaches()
+
+          const rawBound = this.opcodeSize + entry.shape.bound(packet as object)
+          if (Number.isFinite(rawBound) && rawBound < config.threshold) {
+            const room = this.lengthSize + 1 + rawBound
+            if (entry.shape.exact) {
+              if (
+                rawBound <= config.maxDecompressedBytes &&
+                1 + rawBound <= this.maxFrameLength
+              ) {
+                const bytes = new Uint8Array(room)
+                if (!hasCaches) {
+                  fast(packet as object, bytes, 0)
+                  return bytes
+                }
+
+                try {
+                  fast(packet as object, bytes, 0)
+                  return bytes
+                } finally {
+                  entry.shape.clearCaches()
+                }
+              }
+            } else if (room <= this.lengthSize + 3 * this.maxFrameLength) {
+              const scratch = this.ensureScratch(room)
+              if (!hasCaches) {
+                const total = fast(packet as object, scratch, 0)
+                return BinaryShape.copySlice(scratch, 0, total)
+              }
+
+              try {
+                const total = fast(packet as object, scratch, 0)
+                return BinaryShape.copySlice(scratch, 0, total)
+              } finally {
+                entry.shape.clearCaches()
+              }
+            }
+          }
+
+          if (hasCaches) entry.shape.clearCaches()
         }
       }
 
@@ -393,20 +446,60 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
 
     const fast = entry.fastWrite
     if (fast !== null) {
-      const room =
-        this.lengthSize + this.opcodeSize + entry.shape.bound(packet as object)
-      if (Number.isFinite(room)) {
+      if (entry.fixedRoom >= 0) {
+        const room = entry.fixedRoom
         if (entry.shape.exact) {
           if (room - this.lengthSize <= this.maxFrameLength) {
             const bytes = new Uint8Array(room)
             fast(packet as object, bytes, 0)
             return bytes
           }
-        } else if (room <= this.lengthSize + this.maxFrameLength) {
+        } else if (room <= this.lengthSize + 3 * this.maxFrameLength) {
           const scratch = this.ensureScratch(room)
           const total = fast(packet as object, scratch, 0)
           return BinaryShape.copySlice(scratch, 0, total)
         }
+      } else {
+        const hasCaches = entry.shape.hasCaches
+        if (hasCaches) entry.shape.clearCaches()
+
+        const room =
+          this.lengthSize +
+          this.opcodeSize +
+          entry.shape.bound(packet as object)
+        if (Number.isFinite(room)) {
+          if (entry.shape.exact) {
+            if (room - this.lengthSize <= this.maxFrameLength) {
+              const bytes = new Uint8Array(room)
+              if (!hasCaches) {
+                fast(packet as object, bytes, 0)
+                return bytes
+              }
+
+              try {
+                fast(packet as object, bytes, 0)
+                return bytes
+              } finally {
+                entry.shape.clearCaches()
+              }
+            }
+          } else if (room <= this.lengthSize + 3 * this.maxFrameLength) {
+            const scratch = this.ensureScratch(room)
+            if (!hasCaches) {
+              const total = fast(packet as object, scratch, 0)
+              return BinaryShape.copySlice(scratch, 0, total)
+            }
+
+            try {
+              const total = fast(packet as object, scratch, 0)
+              return BinaryShape.copySlice(scratch, 0, total)
+            } finally {
+              entry.shape.clearCaches()
+            }
+          }
+        }
+
+        if (hasCaches) entry.shape.clearCaches()
       }
     }
 
@@ -442,6 +535,12 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
   public measure(packet: unknown): number {
     const entry = this.entryOf(packet)
     if (entry === null) return -1
+
+    if (entry.fixedRoom >= 0) {
+      this.measured = entry
+      this.room = entry.fixedRoom
+      return entry.fixedRoom
+    }
 
     let bodyBound: number
     try {
@@ -488,7 +587,15 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
 
     this.measured = null
     const fast = entry.fastWrite
-    if (fast !== null) return fast(packet as object, target, offset)
+    if (fast !== null) {
+      if (!entry.shape.hasCaches) return fast(packet as object, target, offset)
+
+      try {
+        return fast(packet as object, target, offset)
+      } finally {
+        entry.shape.clearCaches()
+      }
+    }
 
     const compressed = this.compressed
     const prefixSize =

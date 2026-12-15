@@ -26,6 +26,11 @@ export class TextWireBytes {
   private static readonly outboundScratch: Uint8Array = new Uint8Array(4096)
 
   /**
+   * Largest small copy made with new Uint8Array and copyBytes
+   */
+  private static readonly smallCopy: number = 192
+
+  /**
    * Static helpers only
    */
   private constructor() {
@@ -52,6 +57,11 @@ export class TextWireBytes {
           : TextWireBytes.runtimeBytes.utf8Write(scratch, text, 0, maxBytes)
       if (size > maxFrameLength) {
         throw new EncoderError('Packet is too large')
+      }
+
+      if (size + 1 > TextWireBytes.smallCopy && size < scratch.length) {
+        scratch[size] = delimiter
+        return scratch.slice(0, size + 1)
       }
 
       const bytes = new Uint8Array(size + 1)
@@ -87,6 +97,8 @@ export class TextWireBytes {
       if (size > maxFrameLength) {
         throw new EncoderError('Packet is too large')
       }
+
+      if (size > TextWireBytes.smallCopy) return scratch.slice(0, size)
 
       const bytes = new Uint8Array(size)
       if (size > 0) ByteBuf.copyBytes(scratch, 0, bytes, 0, size)

@@ -128,7 +128,10 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
     sender: Role | null = null,
   ): this {
     const entry = this.registry.add<P>(name, type, sender)
-    if (sender !== this.role) this.noteInvalidOverride(entry.invalid)
+    if (sender !== this.role) {
+      this.header.register(entry)
+      this.noteInvalidOverride(entry.invalid)
+    }
 
     return this
   }

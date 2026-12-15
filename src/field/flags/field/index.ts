@@ -152,11 +152,21 @@ export class FlagsField<T extends string> extends FieldType<FlagMap<T>> {
    * @param names declared flag names in bit order
    */
   private static compilePacker(names: readonly string[]): FlagPacker {
+    const isBun =
+      typeof (globalThis as { readonly Bun?: unknown }).Bun !== 'undefined'
     const lines: string[] = [
       "if (typeof value !== 'object' || value === null || Array.isArray(value)) return -1",
       'const proto = Object.getPrototypeOf(value)',
       'if (proto !== Object.prototype && proto !== null) return -1',
-      `if (Object.keys(value).length !== ${String(names.length)}) return -1`,
+      ...(isBun
+        ? [
+            `if (Object.keys(value).length !== ${String(names.length)}) return -1`,
+          ]
+        : [
+            'let n = 0',
+            'for (const _ in value) n += 1',
+            `if (n !== ${String(names.length)}) return -1`,
+          ]),
       'let mask = 0',
     ]
 
@@ -189,7 +199,12 @@ export class FlagsField<T extends string> extends FieldType<FlagMap<T>> {
 
       const proto: unknown = Object.getPrototypeOf(value)
       if (proto !== Object.prototype && proto !== null) return -1
-      if (Object.keys(value).length !== count) return -1
+      let total = 0
+      for (const key in value) {
+        if (Object.hasOwn(value, key)) total += 1
+      }
+
+      if (total !== count) return -1
 
       const record = value as Readonly<Record<string, unknown>>
       let mask = 0

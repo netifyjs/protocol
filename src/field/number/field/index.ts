@@ -49,7 +49,7 @@ export class NumberField extends FieldType<number> {
   /**
    * Whether the limits are tighter than the width
    */
-  private readonly narrowed: boolean
+  public readonly narrowed: boolean
 
   /**
    * Limits as they were asked for

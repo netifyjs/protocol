@@ -107,6 +107,11 @@ export class XmlProtocol extends TextProtocol {
   private lastTyped: XmlEntry | null
 
   /**
+   * Readable entries by 32-bit FNV-1a ASCII tag name hash, null on collision
+   */
+  private readonly byHash: Map<number, XmlEntry | null>
+
+  /**
    * @param options framing
    */
   private constructor(options: XmlOptions) {
@@ -125,6 +130,7 @@ export class XmlProtocol extends TextProtocol {
     this.lastFastNamed = null
     this.lastType = null
     this.lastTyped = null
+    this.byHash = new Map<number, XmlEntry | null>()
   }
 
   /**
@@ -196,6 +202,7 @@ export class XmlProtocol extends TextProtocol {
     }
     if (reads) {
       this.names.set(name, entry)
+      this.indexHash(entry)
       this.noteInvalidOverride(entry.invalid)
       if (entry.fastRead !== null) this.hasFastRead = true
     }
@@ -310,11 +317,48 @@ export class XmlProtocol extends TextProtocol {
       entry = this.lastFastNamed
       at = start + lastOpen.length
     } else {
-      const close = XmlScanner.openTagEnd(bytes, start, end)
-      if (close < 0) return null
+      let close = start + 1
+      let hash = 0x811c9dc5
+      let ascii = true
+      while (close < end) {
+        const byte = bytes[close] ?? 0
+        if (byte === 0x3e) break
+        if (
+          byte <= 0x20 ||
+          byte === 0x2f ||
+          byte === 0x3c ||
+          byte === 0x21 ||
+          byte === 0x3f
+        ) {
+          return null
+        }
 
-      const name = XmlProtocol.runtimeBytes.utf8Slice(bytes, start + 1, close)
-      entry = this.names.get(name) ?? null
+        if (byte >= 0x80) ascii = false
+        else hash = Math.imul(hash ^ byte, 0x01000193)
+
+        close += 1
+      }
+
+      if (close >= end || close === start + 1) return null
+
+      entry = null
+      if (ascii) {
+        const candidate = this.byHash.get(hash >>> 0)
+        if (
+          candidate !== undefined &&
+          candidate !== null &&
+          start + candidate.openBytes.length === close + 1 &&
+          XmlScanner.matches(bytes, start, candidate.openBytes)
+        ) {
+          entry = candidate
+        }
+      }
+
+      if (entry === null) {
+        const name = XmlProtocol.runtimeBytes.utf8Slice(bytes, start + 1, close)
+        entry = this.names.get(name) ?? null
+      }
+
       if (entry !== null) {
         this.lastOpenBytes = entry.openBytes
         this.lastFastNamed = entry
@@ -439,5 +483,31 @@ export class XmlProtocol extends TextProtocol {
     if (writes && this.types.has(type)) return 'Packet is already added'
 
     return null
+  }
+
+  /**
+   * Indexes a readable packet entry by its raw ASCII element name hash
+   * @param entry registered packet entry
+   */
+  private indexHash(entry: XmlEntry): void {
+    const openBytes = entry.openBytes
+    const finish = openBytes.length - 1
+    if (finish <= 1) return
+
+    let hash = 0x811c9dc5
+    for (let index = 1; index < finish; index++) {
+      const byte = openBytes[index] ?? 0
+      if (byte >= 0x80) return
+
+      hash = Math.imul(hash ^ byte, 0x01000193)
+    }
+
+    const key = hash >>> 0
+    if (this.byHash.has(key)) {
+      this.byHash.set(key, null)
+      return
+    }
+
+    this.byHash.set(key, entry)
   }
 }

@@ -5,15 +5,32 @@ import type { FieldType } from '../../../field/base/index.ts'
 import { BigIntField } from '../../../field/bigint/index.ts'
 import { BooleanField } from '../../../field/boolean/index.ts'
 import { BytesField } from '../../../field/bytes/index.ts'
+import { ChoiceField } from '../../../field/choice/index.ts'
+import { DateField } from '../../../field/date/index.ts'
+import { FallbackField } from '../../../field/fallback/index.ts'
+import { FlagsField } from '../../../field/flags/index.ts'
+import { ListField } from '../../../field/list/index.ts'
+import { LiteralField } from '../../../field/literal/index.ts'
+import { MapField } from '../../../field/map/index.ts'
+import { NestedField } from '../../../field/nested/index.ts'
 import { NumberField } from '../../../field/number/index.ts'
+import { OptionalField } from '../../../field/optional/index.ts'
+import { QuantizedField } from '../../../field/quantized/index.ts'
+import { SetField } from '../../../field/set/index.ts'
 import { TextField } from '../../../field/text/index.ts'
+import { TransformField } from '../../../field/transform/index.ts'
+import { TupleField } from '../../../field/tuple/index.ts'
+import { UnionField } from '../../../field/union/index.ts'
+import { UuidField } from '../../../field/uuid/index.ts'
 import { Packet } from '../../../packet/index.ts'
 import type { SchemaType } from '../../../schema/index.ts'
 import type { Bound } from '../bound/index.ts'
 import type { Decode } from '../decode/index.ts'
 import { DirectBits } from '../direct/bits/index.ts'
 import type { Encode } from '../encode/index.ts'
+import { BinaryFieldInspector } from '../inspect/index.ts'
 import type { Read } from '../read/index.ts'
+import type { ShapeResolver } from '../resolver/index.ts'
 import type { Size } from '../size/index.ts'
 import type { Write } from '../write/index.ts'
 
@@ -147,40 +164,60 @@ export class BinaryShapePlan {
    * @param varied names of variable-width fields
    * @param variedFields variable-width field descriptors
    * @param sizes sizers for variable-width fields
+   * @param resolve nested shape compiler
    */
   public static compileBound(
     fixed: number,
     varied: readonly string[],
     variedFields: readonly FieldType<unknown>[],
     sizes: readonly Size[],
+    resolve: ShapeResolver,
   ): Bound {
+    if (varied.length === 0) {
+      return Compiled.build<Bound>(
+        ['fixed'],
+        [fixed],
+        'return function bound() {\nreturn fixed\n}',
+      )
+    }
+
     const parameters: string[] = ['fixed']
     const values: unknown[] = [fixed]
-    const sized: string[] = ['fixed']
+    const steps: string[] = ['let total = fixed']
 
     for (let index = 0; index < varied.length; index++) {
       const name = varied[index] ?? ''
       const field = variedFields[index]
       const expression = `packet[${Compiled.key(name)}]`
+      const valueName = `v${String(index)}`
       const inline =
         field === undefined
           ? null
-          : BinaryShapePlan.inlineSize(field, expression)
+          : BinaryShapePlan.inlineBound(
+              field,
+              valueName,
+              String(index),
+              resolve,
+              new Set<unknown>(),
+              0,
+            )
       if (inline !== null) {
-        sized.push(inline)
+        steps.push(`const ${valueName} = ${expression}`, ...inline)
         continue
       }
 
       const label = `s${String(index)}`
       parameters.push(label)
       values.push(sizes[index])
-      sized.push(`${label}(${expression})`)
+      steps.push(`total += ${label}(${expression})`)
     }
 
     return Compiled.build<Bound>(
       parameters,
       values,
-      `return function bound(packet) {\nreturn ${sized.join(' + ')}\n}`,
+      ['return function bound(packet) {', ...steps, 'return total', '}'].join(
+        '\n',
+      ),
     )
   }
 
@@ -265,20 +302,337 @@ export class BinaryShapePlan {
   }
 
   /**
-   * Inline bound expression for a variable primitive field, or null
+   * Static upper byte width of a fixed-size field, or null
    * @param field field descriptor
-   * @param value expression reading the field from the packet
+   * @param resolve nested shape compiler
+   * @param seen nested packet classes already on the current walk
    */
-  private static inlineSize(
+  private static fixedBytes(
+    field: FieldType<unknown>,
+    resolve: ShapeResolver,
+    seen: Set<unknown>,
+  ): number | null {
+    if (field instanceof NumberField) {
+      return BinaryFieldInspector.widths[field.kind]
+    }
+
+    if (field instanceof QuantizedField) return field.width
+    if (field instanceof BigIntField) return 8
+    if (field instanceof BooleanField) return 1
+    if (field instanceof UuidField) return UuidField.byteLength
+    if (FlagsField.is(field)) return field.width
+    if (field instanceof DateField) return 8
+    if (ChoiceField.is(field)) return field.width
+    if (field instanceof LiteralField) return 0
+    if (field instanceof BytesField) return field.fixed
+    if (FallbackField.is(field) || TransformField.is(field)) {
+      return BinaryShapePlan.fixedBytes(field.inner, resolve, seen)
+    }
+
+    if (TupleField.is(field)) {
+      let total = 0
+      for (const item of field.items) {
+        const size = BinaryShapePlan.fixedBytes(item, resolve, seen)
+        if (size === null) return null
+
+        total += size
+      }
+
+      return total
+    }
+
+    if (field instanceof UnionField) {
+      let widest = 0
+      for (const member of field.members) {
+        const size = BinaryShapePlan.fixedBytes(member, resolve, seen)
+        if (size === null) return null
+        if (size > widest) widest = size
+      }
+
+      return 1 + widest
+    }
+
+    if (field instanceof NestedField) {
+      if (seen.has(field.type)) return null
+
+      const shape = resolve(field.type)
+      return shape.fixedOnly ? shape.fixed : null
+    }
+
+    return null
+  }
+
+  /**
+   * Inline bound statements for a field, or null
+   * @param field field descriptor
+   * @param value local variable holding the value
+   * @param tag suffix for generated variable names
+   * @param resolve nested shape compiler
+   * @param seen nested packet classes already on the current walk
+   * @param depth current inline nesting depth
+   */
+  private static inlineBound(
     field: FieldType<unknown>,
     value: string,
-  ): string | null {
+    tag: string,
+    resolve: ShapeResolver,
+    seen: Set<unknown>,
+    depth: number,
+  ): string[] | null {
+    if (FallbackField.is(field)) {
+      return BinaryShapePlan.inlineBound(
+        field.inner,
+        value,
+        `${tag}_d`,
+        resolve,
+        seen,
+        depth,
+      )
+    }
+
+    const fixed = BinaryShapePlan.fixedBytes(field, resolve, seen)
+    if (fixed !== null) {
+      return fixed === 0 ? [] : [`total += ${String(fixed)}`]
+    }
+
     if (field instanceof TextField) {
-      return `(${String(field.prefix)} + (typeof ${value} === 'string' ? 3 * ${value}.length : 0))`
+      return [
+        `total += ${String(field.prefix)} + (typeof ${value} === 'string' ? 3 * ${value}.length : 0)`,
+      ]
     }
 
     if (field instanceof BytesField) {
-      return `(${String(field.prefix)} + (${value} instanceof Uint8Array ? ${value}.length : 0))`
+      return [
+        `total += ${String(field.prefix)} + (${value} instanceof Uint8Array ? ${value}.length : 0)`,
+      ]
+    }
+
+    if (field instanceof OptionalField) {
+      const innerFixed = BinaryShapePlan.fixedBytes(field.inner, resolve, seen)
+      if (innerFixed !== null) {
+        return [`total += ${value} === null ? 1 : ${String(1 + innerFixed)}`]
+      }
+
+      const inner = BinaryShapePlan.inlineBound(
+        field.inner,
+        value,
+        `${tag}_o`,
+        resolve,
+        seen,
+        depth,
+      )
+      if (inner === null) return null
+
+      return ['total += 1', `if (${value} !== null) {`, ...inner, '}']
+    }
+
+    if (field instanceof ListField) {
+      const itemFixed = BinaryShapePlan.fixedBytes(field.item, resolve, seen)
+      if (itemFixed !== null) {
+        return [
+          `total += ${String(field.prefix)} + (Array.isArray(${value}) ? ${value}.length * ${String(itemFixed)} : 0)`,
+        ]
+      }
+
+      const itemVar = `li_${tag}`
+      const inner = BinaryShapePlan.inlineBound(
+        field.item,
+        itemVar,
+        `${tag}_l`,
+        resolve,
+        seen,
+        depth,
+      )
+      if (inner === null) return null
+
+      return [
+        `total += ${String(field.prefix)}`,
+        `if (Array.isArray(${value})) {`,
+        `for (let idx_${tag} = 0; idx_${tag} < ${value}.length; idx_${tag}++) {`,
+        `const ${itemVar} = ${value}[idx_${tag}]`,
+        ...inner,
+        '}',
+        '}',
+      ]
+    }
+
+    if (field instanceof SetField) {
+      const itemFixed = BinaryShapePlan.fixedBytes(field.item, resolve, seen)
+      if (itemFixed !== null) {
+        return [
+          `total += ${String(field.prefix)} + (${value} instanceof Set ? ${value}.size * ${String(itemFixed)} : 0)`,
+        ]
+      }
+
+      const itemVar = `si_${tag}`
+      const inner = BinaryShapePlan.inlineBound(
+        field.item,
+        itemVar,
+        `${tag}_s`,
+        resolve,
+        seen,
+        depth,
+      )
+      if (inner === null) return null
+
+      return [
+        `total += ${String(field.prefix)}`,
+        `if (${value} instanceof Set) {`,
+        `for (const ${itemVar} of ${value}) {`,
+        ...inner,
+        '}',
+        '}',
+      ]
+    }
+
+    if (field instanceof MapField) {
+      const keyFixed = BinaryShapePlan.fixedBytes(field.key, resolve, seen)
+      const valFixed = BinaryShapePlan.fixedBytes(field.value, resolve, seen)
+      if (keyFixed !== null && valFixed !== null) {
+        return [
+          `total += ${String(field.prefix)} + (${value} instanceof Map ? ${value}.size * ${String(keyFixed + valFixed)} : 0)`,
+        ]
+      }
+
+      const keyVar = `mk_${tag}`
+      const valVar = `mv_${tag}`
+      const keyLines =
+        keyFixed !== null
+          ? keyFixed === 0
+            ? []
+            : [`total += ${String(keyFixed)}`]
+          : BinaryShapePlan.inlineBound(
+              field.key,
+              keyVar,
+              `${tag}_mk`,
+              resolve,
+              seen,
+              depth,
+            )
+      if (keyLines === null) return null
+
+      const valLines =
+        valFixed !== null
+          ? valFixed === 0
+            ? []
+            : [`total += ${String(valFixed)}`]
+          : BinaryShapePlan.inlineBound(
+              field.value,
+              valVar,
+              `${tag}_mv`,
+              resolve,
+              seen,
+              depth,
+            )
+      if (valLines === null) return null
+
+      return [
+        `total += ${String(field.prefix)}`,
+        `if (${value} instanceof Map) {`,
+        `for (const [${keyVar}, ${valVar}] of ${value}) {`,
+        ...keyLines,
+        ...valLines,
+        '}',
+        '}',
+      ]
+    }
+
+    if (TupleField.is(field)) {
+      let fixedTotal = 0
+      const variedLines: string[] = []
+      for (let index = 0; index < field.items.length; index++) {
+        const item = field.items[index]
+        if (item === undefined) continue
+
+        const itemFixed = BinaryShapePlan.fixedBytes(item, resolve, seen)
+        if (itemFixed !== null) {
+          fixedTotal += itemFixed
+          continue
+        }
+
+        const itemVar = `ti_${tag}_${String(index)}`
+        const inner = BinaryShapePlan.inlineBound(
+          item,
+          itemVar,
+          `${tag}_t${String(index)}`,
+          resolve,
+          seen,
+          depth,
+        )
+        if (inner === null) return null
+
+        variedLines.push(
+          `const ${itemVar} = ${value}[${String(index)}]`,
+          ...inner,
+        )
+      }
+
+      const lines: string[] = []
+      if (fixedTotal > 0) lines.push(`total += ${String(fixedTotal)}`)
+      if (variedLines.length > 0) {
+        lines.push(`if (Array.isArray(${value})) {`, ...variedLines, '}')
+      }
+
+      return lines
+    }
+
+    if (field instanceof NestedField) {
+      if (depth >= 8 || seen.has(field.type)) return null
+      if (field.type.schema.entries.length > 16) return null
+
+      const subDepth = BinaryFieldInspector.staticDepth(field.type)
+      if (subDepth === null || depth + 1 + subDepth >= DirectBits.deepest) {
+        return null
+      }
+
+      seen.add(field.type)
+      let fixedTotal = 0
+      const variedLines: string[] = []
+      for (let index = 0; index < field.type.schema.entries.length; index++) {
+        const entry = field.type.schema.entries[index]
+        if (entry === undefined) continue
+
+        const entryFixed = BinaryShapePlan.fixedBytes(
+          entry.field,
+          resolve,
+          seen,
+        )
+        if (entryFixed !== null) {
+          fixedTotal += entryFixed
+          continue
+        }
+
+        const entryVar = `nf_${tag}_${String(index)}`
+        const inner = BinaryShapePlan.inlineBound(
+          entry.field,
+          entryVar,
+          `${tag}_n${String(index)}`,
+          resolve,
+          seen,
+          depth + 1,
+        )
+        if (inner === null) {
+          seen.delete(field.type)
+          return null
+        }
+
+        variedLines.push(
+          `const ${entryVar} = ${value}[${Compiled.key(entry.name)}]`,
+          ...inner,
+        )
+      }
+
+      seen.delete(field.type)
+      const body: string[] = []
+      if (fixedTotal > 0) body.push(`total += ${String(fixedTotal)}`)
+      body.push(...variedLines)
+      if (body.length === 0) return []
+
+      return [
+        `if (typeof ${value} === 'object' && ${value} !== null) {`,
+        ...body,
+        '}',
+      ]
     }
 
     return null

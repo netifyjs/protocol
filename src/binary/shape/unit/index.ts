@@ -6,6 +6,16 @@ import type { PacketWriter } from '../../writer/index.ts'
  */
 export type BinaryUnit<P> = {
   /**
+   * Bytes taken by fixed-size fields together
+   */
+  readonly fixed: number
+
+  /**
+   * Whether the packet has a static non-recursive wire size
+   */
+  readonly fixedOnly: boolean
+
+  /**
    * Reads a full packet from the wire
    * @param reader active binary reader
    */

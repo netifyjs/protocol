@@ -196,10 +196,10 @@ export class BrowserMessagePackReader {
     if (width === 2) return ((bytes[at] ?? 0) << 8) | (bytes[at + 1] ?? 0)
 
     return (
-      ((bytes[at] ?? 0) * 0x1000000 +
-        (((bytes[at + 1] ?? 0) << 16) |
-          ((bytes[at + 2] ?? 0) << 8) |
-          (bytes[at + 3] ?? 0))) >>>
+      (((bytes[at] ?? 0) << 24) |
+        ((bytes[at + 1] ?? 0) << 16) |
+        ((bytes[at + 2] ?? 0) << 8) |
+        (bytes[at + 3] ?? 0)) >>>
       0
     )
   }
@@ -236,25 +236,73 @@ export class BrowserMessagePackReader {
    * @param size byte count
    */
   private string(size: number): string {
+    if (size === 0) return ''
+
     const at = this.at
     const end = at + size
     if (end > this.limit) throw new DecoderError('Packet is invalid')
 
     this.at = end
-    if (size === 0) return ''
-
     if (size <= 48) {
       const bytes = this.bytes
       let text = ''
+      let index = at
       let ascii = true
-      for (let index = at; index < end; index++) {
-        const byte = bytes[index] ?? 0
-        if (byte >= 0x80) {
+
+      while (index + 8 <= end) {
+        const byte0 = bytes[index] ?? 0
+        const byte1 = bytes[index + 1] ?? 0
+        const byte2 = bytes[index + 2] ?? 0
+        const byte3 = bytes[index + 3] ?? 0
+        const byte4 = bytes[index + 4] ?? 0
+        const byte5 = bytes[index + 5] ?? 0
+        const byte6 = bytes[index + 6] ?? 0
+        const byte7 = bytes[index + 7] ?? 0
+        if (
+          ((byte0 | byte1 | byte2 | byte3 | byte4 | byte5 | byte6 | byte7) &
+            0x80) !==
+          0
+        ) {
           ascii = false
           break
         }
 
-        text += String.fromCharCode(byte)
+        text += String.fromCharCode(
+          byte0,
+          byte1,
+          byte2,
+          byte3,
+          byte4,
+          byte5,
+          byte6,
+          byte7,
+        )
+        index += 8
+      }
+
+      if (ascii && index + 4 <= end) {
+        const byte0 = bytes[index] ?? 0
+        const byte1 = bytes[index + 1] ?? 0
+        const byte2 = bytes[index + 2] ?? 0
+        const byte3 = bytes[index + 3] ?? 0
+        if (((byte0 | byte1 | byte2 | byte3) & 0x80) !== 0) {
+          ascii = false
+        } else {
+          text += String.fromCharCode(byte0, byte1, byte2, byte3)
+          index += 4
+        }
+      }
+
+      if (ascii) {
+        for (; index < end; index++) {
+          const byte = bytes[index] ?? 0
+          if (byte >= 0x80) {
+            ascii = false
+            break
+          }
+
+          text += String.fromCharCode(byte)
+        }
       }
 
       if (ascii) return text

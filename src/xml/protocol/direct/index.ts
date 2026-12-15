@@ -13,6 +13,11 @@ export class XmlDirect {
   private static readonly maxScratch: number = 64 * 1024
 
   /**
+   * Largest small copy made with new Uint8Array and copyBytes
+   */
+  private static readonly smallCopy: number = 192
+
+  /**
    * Most bytes a packet takes before its delimiter
    */
   private readonly maxFrameLength: number
@@ -66,6 +71,8 @@ export class XmlDirect {
       throw new EncoderError('Packet is too large')
     }
 
+    if (written > XmlDirect.smallCopy) return scratch.slice(0, written)
+
     const copy = new Uint8Array(written)
     ByteBuf.copyBytes(scratch, 0, copy, 0, written)
     return copy
@@ -94,6 +101,8 @@ export class XmlDirect {
     if (size > this.maxFrameLength) {
       throw new EncoderError('Packet is too large')
     }
+
+    if (size > XmlDirect.smallCopy) return scratch.slice(0, size)
 
     const copy = new Uint8Array(size)
     ByteBuf.copyBytes(scratch, 0, copy, 0, size)

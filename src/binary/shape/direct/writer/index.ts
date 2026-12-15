@@ -9,9 +9,12 @@ import { MapField } from '../../../../field/map/index.ts'
 import { NestedField } from '../../../../field/nested/index.ts'
 import { OptionalField } from '../../../../field/optional/index.ts'
 import { SetField } from '../../../../field/set/index.ts'
+import { TransformField } from '../../../../field/transform/index.ts'
 import { TupleField } from '../../../../field/tuple/index.ts'
+import { UnionField } from '../../../../field/union/index.ts'
 import { UuidField } from '../../../../field/uuid/index.ts'
 import type { SchemaType } from '../../../../schema/index.ts'
+import type { WireCache } from '../../cache/index.ts'
 import { DirectBits } from '../bits/index.ts'
 import type { DirectContext } from '../context/index.ts'
 import { DirectWriteLeaves } from '../leaves/index.ts'
@@ -38,6 +41,7 @@ export class DirectWriteCompiler {
    * @param opcode packet opcode on the wire
    * @param maxFrameLength largest frame body allowed
    * @param maxDecompressedBytes largest uncompressed payload allowed for compressed framing, or null
+   * @param caches per-entry transform wire caches shared with bound, or null
    */
   public static compile(
     type: SchemaType<unknown>,
@@ -47,6 +51,7 @@ export class DirectWriteCompiler {
     opcode: number,
     maxFrameLength: number,
     maxDecompressedBytes: number | null = null,
+    caches: ReadonlyMap<number, WireCache> | null = null,
   ): DirectWrite | null {
     const schema = type.schema
     const little = endian === 'little'
@@ -59,8 +64,6 @@ export class DirectWriteCompiler {
       'Buf',
       'Uuid',
       'runtimeBytes',
-      'sb',
-      'sv',
     ]
     const values: unknown[] = [
       schema,
@@ -68,9 +71,20 @@ export class DirectWriteCompiler {
       ByteBuf,
       UuidField,
       DirectBits.runtimeBytes,
-      DirectBits.scratchBytes,
-      DirectBits.scratchView,
     ]
+    if (DirectBits.hostLittle) {
+      parameters.push('su32', 'sf32', 'sf64', 'si64', 'su64')
+      values.push(
+        DirectBits.scratchU32,
+        DirectBits.scratchF32,
+        DirectBits.scratchF64,
+        DirectBits.scratchI64,
+        DirectBits.scratchU64,
+      )
+    } else {
+      parameters.push('sb', 'sv')
+      values.push(DirectBits.scratchBytes, DirectBits.scratchView)
+    }
     const context: DirectContext = {
       little,
       parameters,
@@ -99,6 +113,7 @@ export class DirectWriteCompiler {
         valueName,
         tag,
         context,
+        caches?.get(index) ?? null,
       )
       if (step === null) return null
 
@@ -163,12 +178,14 @@ export class DirectWriteCompiler {
    * @param value local variable holding the value
    * @param tag suffix for helper variables
    * @param context compilation state
+   * @param cache wire value slot shared with bound, or null
    */
   private static emitField(
     field: FieldType<unknown>,
     value: string,
     tag: string,
     context: DirectContext,
+    cache: WireCache | null = null,
   ): string | null {
     const leaf = DirectWriteLeaves.emit(field, value, tag, context)
     if (leaf !== null) return leaf
@@ -418,6 +435,85 @@ export class DirectWriteCompiler {
           '}',
         ].join('\n'),
       )
+    }
+
+    if (field instanceof UnionField) {
+      const cases: string[] = []
+      for (let index = 0; index < field.members.length; index++) {
+        const member = field.members[index]
+        if (member === undefined) continue
+
+        const memberCode = DirectWriteCompiler.emitField(
+          member,
+          value,
+          `${tag}_u${String(index)}`,
+          context,
+        )
+        if (memberCode === null) return null
+
+        cases.push(`case ${String(index)}: {\n${memberCode}\nbreak\n}`)
+      }
+
+      bindField()
+      const idxVar = `ui_${tag}`
+      const lines: string[] = [...ruleLines()]
+      lines.push(
+        `const ${idxVar} = ${owner}.pick(${value})`,
+        `if (${idxVar} < 0) throw new Failure('Value matches no member')`,
+        `target[at++] = ${idxVar}`,
+        `switch (${idxVar}) {`,
+        ...cases,
+        '}',
+      )
+      return lines.join('\n')
+    }
+
+    if (TransformField.is(field)) {
+      const wireVar = `tw_${tag}`
+      const innerCode = DirectWriteCompiler.emitField(
+        field.inner,
+        wireVar,
+        `${tag}_tr`,
+        context,
+      )
+      if (innerCode === null) return null
+
+      bindField()
+      const lines: string[] = [`let ${wireVar}`]
+      if (cache !== null) {
+        const cacheVar = `wc_${tag}`
+        parameters.push(cacheVar)
+        values.push(cache)
+        lines.push(
+          `if (${cacheVar}.has && Object.is(${cacheVar}.input, ${value})) {`,
+          `${wireVar} = ${cacheVar}.wire`,
+          `${cacheVar}.has = false`,
+          `${cacheVar}.input = undefined`,
+          `${cacheVar}.wire = undefined`,
+          '} else {',
+          `${cacheVar}.has = false`,
+          `${cacheVar}.input = undefined`,
+          `${cacheVar}.wire = undefined`,
+          'try {',
+          `${wireVar} = ${owner}.encode(${value})`,
+          '} catch {',
+          "throw new Failure('Value is invalid')",
+          '}',
+          '}',
+        )
+      } else {
+        lines.push(
+          'try {',
+          `${wireVar} = ${owner}.encode(${value})`,
+          '} catch {',
+          "throw new Failure('Value is invalid')",
+          '}',
+        )
+      }
+
+      if (innerCode.length > 0) lines.push(innerCode)
+      lines.push(...ruleLines())
+      return lines.join('\n')
     }
 
     return null

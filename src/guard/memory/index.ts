@@ -68,10 +68,66 @@ export class MemoryLimitStore implements LimitStore {
   private static readonly probeLimit: number = 8
 
   /**
+   * Maximum normalised IPv6 source keys cached in memory
+   */
+  private static readonly ipv6CacheLimit: number = 4096
+
+  /**
+   * Maximum raw address length eligible for source key caching
+   */
+  private static readonly maxCachedAddressLength: number = 128
+
+  /**
+   * Bounded cache of normalised IPv6 source keys
+   */
+  private static readonly ipv6Cache: Map<string, string> = new Map<
+    string,
+    string
+  >()
+
+  /**
    * Normalises an address into an IPv4 host or canonical IPv6 /64 prefix
    * @param address remote IP address
    */
   public static sourceKey(address: string): string {
+    if (MemoryLimitStore.isCleanIpv4(address)) return address
+
+    const cached = MemoryLimitStore.ipv6Cache.get(address)
+    if (cached !== undefined) return cached
+
+    const normalized = MemoryLimitStore.normaliseSource(address)
+    if (address.length <= MemoryLimitStore.maxCachedAddressLength) {
+      if (MemoryLimitStore.ipv6Cache.size >= MemoryLimitStore.ipv6CacheLimit) {
+        MemoryLimitStore.ipv6Cache.clear()
+      }
+
+      MemoryLimitStore.ipv6Cache.set(address, normalized)
+    }
+
+    return normalized
+  }
+
+  /**
+   * Whether an address consists solely of ASCII digits and dots
+   * @param address remote IP address
+   */
+  private static isCleanIpv4(address: string): boolean {
+    const length = address.length
+    if (length === 0) return false
+
+    for (let index = 0; index < length; index++) {
+      const code = address.charCodeAt(index)
+      if ((code < 48 || code > 57) && code !== 46) return false
+    }
+
+    return true
+  }
+
+  /**
+   * Strips brackets, zone ids and casing then canonicalises IPv6 prefixes
+   * @param address remote IP address
+   */
+  private static normaliseSource(address: string): string {
     let plain = address.trim()
     if (plain.startsWith('[') && plain.endsWith(']')) {
       plain = plain.slice(1, -1)

@@ -43,6 +43,47 @@ export class MessagePackReader {
   )
 
   /**
+   * 32-bit unsigned word view over the shared scratch array
+   */
+  private static readonly scratchU32: Uint32Array = new Uint32Array(
+    MessagePackReader.scratchBytes.buffer,
+  )
+
+  /**
+   * 32-bit float view over the shared scratch array
+   */
+  private static readonly scratchF32: Float32Array = new Float32Array(
+    MessagePackReader.scratchBytes.buffer,
+  )
+
+  /**
+   * 64-bit float view over the shared scratch array
+   */
+  private static readonly scratchF64: Float64Array = new Float64Array(
+    MessagePackReader.scratchBytes.buffer,
+  )
+
+  /**
+   * Signed 64-bit integer view over the shared scratch array
+   */
+  private static readonly scratchI64: BigInt64Array = new BigInt64Array(
+    MessagePackReader.scratchBytes.buffer,
+  )
+
+  /**
+   * Unsigned 64-bit integer view over the shared scratch array
+   */
+  private static readonly scratchU64: BigUint64Array = new BigUint64Array(
+    MessagePackReader.scratchBytes.buffer,
+  )
+
+  /**
+   * Whether the host CPU is little endian
+   */
+  private static readonly hostLittle: boolean =
+    new Uint8Array(Uint16Array.of(1).buffer)[0] === 1
+
+  /**
    * The value being read
    */
   private bytes: Uint8Array
@@ -132,9 +173,9 @@ export class MessagePackReader {
       case 0xc6:
         return this.blob(this.size(4))
       case 0xca:
-        return this.load(4).getFloat32(0)
+        return this.float32()
       case 0xcb:
-        return this.load(8).getFloat64(0)
+        return this.float64()
       case 0xcc:
         return this.size(1)
       case 0xcd:
@@ -142,7 +183,7 @@ export class MessagePackReader {
       case 0xce:
         return this.size(4)
       case 0xcf:
-        return MessagePackReader.narrow(this.load(8).getBigUint64(0))
+        return MessagePackReader.narrow(this.uint64())
       case 0xd0:
         return (this.size(1) << 24) >> 24
       case 0xd1:
@@ -150,7 +191,7 @@ export class MessagePackReader {
       case 0xd2:
         return this.size(4) | 0
       case 0xd3:
-        return MessagePackReader.narrow(this.load(8).getBigInt64(0))
+        return MessagePackReader.narrow(this.int64())
       case 0xd9:
         return this.string(this.size(1))
       case 0xda:
@@ -196,12 +237,83 @@ export class MessagePackReader {
     if (width === 2) return ((bytes[at] ?? 0) << 8) | (bytes[at + 1] ?? 0)
 
     return (
-      ((bytes[at] ?? 0) * 0x1000000 +
-        (((bytes[at + 1] ?? 0) << 16) |
-          ((bytes[at + 2] ?? 0) << 8) |
-          (bytes[at + 3] ?? 0))) >>>
+      (((bytes[at] ?? 0) << 24) |
+        ((bytes[at + 1] ?? 0) << 16) |
+        ((bytes[at + 2] ?? 0) << 8) |
+        (bytes[at + 3] ?? 0)) >>>
       0
     )
+  }
+
+  /**
+   * Reads a big-endian 32-bit float
+   */
+  private float32(): number {
+    if (!MessagePackReader.hostLittle) return this.load(4).getFloat32(0)
+
+    const at = this.at
+    if (at + 4 > this.limit) throw new DecoderError('Packet is invalid')
+
+    const bytes = this.bytes
+    MessagePackReader.scratchU32[0] =
+      ((bytes[at] ?? 0) << 24) |
+      ((bytes[at + 1] ?? 0) << 16) |
+      ((bytes[at + 2] ?? 0) << 8) |
+      (bytes[at + 3] ?? 0)
+    this.at = at + 4
+    return MessagePackReader.scratchF32[0] ?? 0
+  }
+
+  /**
+   * Reads a big-endian 64-bit float
+   */
+  private float64(): number {
+    if (!MessagePackReader.hostLittle) return this.load(8).getFloat64(0)
+
+    this.loadWords64()
+    return MessagePackReader.scratchF64[0] ?? 0
+  }
+
+  /**
+   * Reads a big-endian unsigned 64-bit integer
+   */
+  private uint64(): bigint {
+    if (!MessagePackReader.hostLittle) return this.load(8).getBigUint64(0)
+
+    this.loadWords64()
+    return MessagePackReader.scratchU64[0] ?? 0n
+  }
+
+  /**
+   * Reads a big-endian signed 64-bit integer
+   */
+  private int64(): bigint {
+    if (!MessagePackReader.hostLittle) return this.load(8).getBigInt64(0)
+
+    this.loadWords64()
+    return MessagePackReader.scratchI64[0] ?? 0n
+  }
+
+  /**
+   * Packs 8 big-endian bytes into the little-endian 32-bit scratch words
+   */
+  private loadWords64(): void {
+    const at = this.at
+    if (at + 8 > this.limit) throw new DecoderError('Packet is invalid')
+
+    const bytes = this.bytes
+    const words = MessagePackReader.scratchU32
+    words[1] =
+      ((bytes[at] ?? 0) << 24) |
+      ((bytes[at + 1] ?? 0) << 16) |
+      ((bytes[at + 2] ?? 0) << 8) |
+      (bytes[at + 3] ?? 0)
+    words[0] =
+      ((bytes[at + 4] ?? 0) << 24) |
+      ((bytes[at + 5] ?? 0) << 16) |
+      ((bytes[at + 6] ?? 0) << 8) |
+      (bytes[at + 7] ?? 0)
+    this.at = at + 8
   }
 
   /**
@@ -242,6 +354,8 @@ export class MessagePackReader {
     if (end > this.limit) throw new DecoderError('Packet is invalid')
 
     this.at = end
+    if (size === 0) return ''
+
     return MessagePackReader.runtimeBytes.utf8Slice(bytes, at, end)
   }
 

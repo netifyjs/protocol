@@ -224,9 +224,47 @@ export class BrowserBinaryWriter {
    * @param value non-negative safe integer
    */
   public varUint(value: number): this {
-    if (value >= 0 && value < 0x80 && (value | 0) === value) {
-      const at = this.room(1)
-      this.buffer[at] = value
+    if (value >>> 0 === value) {
+      if (value < 0x80) {
+        const at = this.room(1)
+        this.buffer[at] = value
+        return this
+      }
+
+      if (value < 0x4000) {
+        const at = this.room(2)
+        const buffer = this.buffer
+        buffer[at] = (value & 0x7f) | 0x80
+        buffer[at + 1] = value >>> 7
+        return this
+      }
+
+      if (value < 0x200000) {
+        const at = this.room(3)
+        const buffer = this.buffer
+        buffer[at] = (value & 0x7f) | 0x80
+        buffer[at + 1] = ((value >>> 7) & 0x7f) | 0x80
+        buffer[at + 2] = value >>> 14
+        return this
+      }
+
+      if (value < 0x10000000) {
+        const at = this.room(4)
+        const buffer = this.buffer
+        buffer[at] = (value & 0x7f) | 0x80
+        buffer[at + 1] = ((value >>> 7) & 0x7f) | 0x80
+        buffer[at + 2] = ((value >>> 14) & 0x7f) | 0x80
+        buffer[at + 3] = value >>> 21
+        return this
+      }
+
+      const at = this.room(5)
+      const buffer = this.buffer
+      buffer[at] = (value & 0x7f) | 0x80
+      buffer[at + 1] = ((value >>> 7) & 0x7f) | 0x80
+      buffer[at + 2] = ((value >>> 14) & 0x7f) | 0x80
+      buffer[at + 3] = ((value >>> 21) & 0x7f) | 0x80
+      buffer[at + 4] = value >>> 28
       return this
     }
 
@@ -251,6 +289,10 @@ export class BrowserBinaryWriter {
    * @param value safe integer
    */
   public varInt(value: number): this {
+    if ((value | 0) === value) {
+      return this.varUint(((value << 1) ^ (value >> 31)) >>> 0)
+    }
+
     if (!Number.isSafeInteger(value)) {
       throw new EncoderError('Varint is out of range')
     }
@@ -292,6 +334,8 @@ export class BrowserBinaryWriter {
    */
   public string(value: string, prefix: PrefixSize = 2): this {
     const length = value.length
+    if (length === 0) return this.size(prefix, 0)
+
     const start = this.position
     const at = this.room(prefix + length)
     const buffer = this.buffer
@@ -305,15 +349,38 @@ export class BrowserBinaryWriter {
     }
 
     if (index === length) {
-      this.position = start
-      this.size(prefix, length)
-      this.position = body + length
+      if (length > BrowserBinaryWriter.largest[prefix]) {
+        this.position = start
+        throw new EncoderError('Length is too large')
+      }
+
+      this.put(start, prefix, length)
       return this
     }
 
-    this.position = start
-    const encoded = BrowserBinaryWriter.textEncoder.encode(value)
-    return this.size(prefix, encoded.length).bytes(encoded)
+    const maxBytes = index + (length - index) * 3
+    const available = Math.min(body + maxBytes, this.limit)
+    if (available > this.buffer.length) this.grow(available)
+
+    const tail = index === 0 ? value : value.slice(index)
+    const encoded = BrowserBinaryWriter.textEncoder.encodeInto(
+      tail,
+      this.buffer.subarray(body + index, available),
+    )
+    if (encoded.read < tail.length) {
+      this.position = start
+      throw new EncoderError('Packet is too large')
+    }
+
+    const total = index + encoded.written
+    if (total > BrowserBinaryWriter.largest[prefix]) {
+      this.position = start
+      throw new EncoderError('Length is too large')
+    }
+
+    this.put(start, prefix, total)
+    this.position = body + total
+    return this
   }
 
   /**

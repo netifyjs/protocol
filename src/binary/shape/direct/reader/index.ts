@@ -9,7 +9,9 @@ import { MapField } from '../../../../field/map/index.ts'
 import { NestedField } from '../../../../field/nested/index.ts'
 import { OptionalField } from '../../../../field/optional/index.ts'
 import { SetField } from '../../../../field/set/index.ts'
+import { TransformField } from '../../../../field/transform/index.ts'
 import { TupleField } from '../../../../field/tuple/index.ts'
+import { UnionField } from '../../../../field/union/index.ts'
 import { UuidField } from '../../../../field/uuid/index.ts'
 import { Packet } from '../../../../packet/index.ts'
 import type { SchemaType } from '../../../../schema/index.ts'
@@ -44,26 +46,27 @@ export class DirectReadCompiler {
     const schema = type.schema
     const entries = schema.entries
     const maker = Packet.maker<P>(type)
-    const parameters: string[] = [
-      'type',
-      'schema',
-      'Failure',
-      'Shape',
-      'Uuid',
-      'runtimeBytes',
-      'sb',
-      'sv',
-    ]
+    const parameters: string[] = ['type', 'schema', 'Failure', 'Shape', 'Uuid']
     const values: unknown[] = [
       type,
       schema,
       DecoderError,
       DirectBits,
       UuidField,
-      DirectBits.runtimeBytes,
-      DirectBits.scratchBytes,
-      DirectBits.scratchView,
     ]
+    if (DirectBits.hostLittle) {
+      parameters.push('su32', 'sf32', 'sf64', 'si64', 'su64')
+      values.push(
+        DirectBits.scratchU32,
+        DirectBits.scratchF32,
+        DirectBits.scratchF64,
+        DirectBits.scratchI64,
+        DirectBits.scratchU64,
+      )
+    } else {
+      parameters.push('sb', 'sv')
+      values.push(DirectBits.scratchBytes, DirectBits.scratchView)
+    }
     if (maker !== null) {
       parameters.push('make')
       values.push(maker)
@@ -132,12 +135,37 @@ export class DirectReadCompiler {
    * Emits direct byte read statements for a field sequence, coalescing fixed-width bounds checks
    * @param items ordered fields and variable bindings
    * @param context compilation state
+   * @param checked whether an outer bounds check already covers every item
+   * @param staticDepth current inlined nested packet depth
+   * @param inHelper whether emitting inside a nested helper function
    */
   private static emitSequence(
     items: readonly DirectReadItem[],
     context: DirectContext,
+    checked = false,
+    staticDepth = 0,
+    inHelper = false,
   ): string[] | null {
     const steps: string[] = []
+    if (checked) {
+      for (const item of items) {
+        const step = DirectReadCompiler.emitField(
+          item.field,
+          item.valueName,
+          item.tag,
+          context,
+          true,
+          staticDepth,
+          inHelper,
+        )
+        if (step === null) return null
+
+        steps.push(step)
+      }
+
+      return steps
+    }
+
     let index = 0
 
     while (index < items.length) {
@@ -155,6 +183,8 @@ export class DirectReadCompiler {
           item.tag,
           context,
           false,
+          staticDepth,
+          inHelper,
         )
         if (step === null) return null
 
@@ -194,6 +224,8 @@ export class DirectReadCompiler {
           current.tag,
           context,
           true,
+          staticDepth,
+          inHelper,
         )
         if (step === null) return null
 
@@ -213,6 +245,8 @@ export class DirectReadCompiler {
    * @param tag suffix for helper variables
    * @param context compilation state
    * @param checked whether a coalesced bounds check already covers this field
+   * @param staticDepth current inlined nested packet depth
+   * @param inHelper whether emitting inside a nested helper function
    */
   private static emitField(
     field: FieldType<unknown>,
@@ -220,6 +254,8 @@ export class DirectReadCompiler {
     tag: string,
     context: DirectContext,
     checked = false,
+    staticDepth = 0,
+    inHelper = false,
   ): string | null {
     const primitive = DirectReadPrimitives.emit(
       field,
@@ -249,6 +285,8 @@ export class DirectReadCompiler {
         `${tag}_d`,
         context,
         checked,
+        staticDepth,
+        inHelper,
       )
       return inner === null ? null : appendRule(inner)
     }
@@ -260,6 +298,9 @@ export class DirectReadCompiler {
         innerVar,
         `${tag}_o`,
         context,
+        false,
+        staticDepth,
+        inHelper,
       )
       if (innerCode === null) return null
 
@@ -287,12 +328,16 @@ export class DirectReadCompiler {
       )
       if (minItem === 0) return null
 
+      const itemChecked = DirectBits.fixedWidth(field.item) !== null
       const itemVar = `li_${tag}`
       const itemCode = DirectReadCompiler.emitField(
         field.item,
         itemVar,
         `${tag}_l`,
         context,
+        itemChecked,
+        staticDepth,
+        inHelper,
       )
       if (itemCode === null) return null
 
@@ -329,12 +374,16 @@ export class DirectReadCompiler {
       )
       if (minItem === 0) return null
 
+      const itemChecked = DirectBits.fixedWidth(field.item) !== null
       const itemVar = `si_${tag}`
       const itemCode = DirectReadCompiler.emitField(
         field.item,
         itemVar,
         `${tag}_s`,
         context,
+        itemChecked,
+        staticDepth,
+        inHelper,
       )
       if (itemCode === null) return null
 
@@ -380,7 +429,13 @@ export class DirectReadCompiler {
         itemVars.push(itemVar)
       }
 
-      const lines = DirectReadCompiler.emitSequence(tupleItems, context)
+      const lines = DirectReadCompiler.emitSequence(
+        tupleItems,
+        context,
+        checked,
+        staticDepth,
+        inHelper,
+      )
       if (lines === null) return null
 
       lines.push(`const ${value} = [${itemVars.join(', ')}]`)
@@ -391,6 +446,9 @@ export class DirectReadCompiler {
       const minPair = BinaryFieldInspector.pair(field, 0)
       if (minPair === 0) return null
 
+      const pairChecked =
+        DirectBits.fixedWidth(field.key) !== null &&
+        DirectBits.fixedWidth(field.value) !== null
       const keyVar = `mk_${tag}`
       const itemVar = `mv_${tag}`
       const keyCode = DirectReadCompiler.emitField(
@@ -398,6 +456,9 @@ export class DirectReadCompiler {
         keyVar,
         `${tag}_mk`,
         context,
+        pairChecked,
+        staticDepth,
+        inHelper,
       )
       if (keyCode === null) return null
 
@@ -406,6 +467,9 @@ export class DirectReadCompiler {
         itemVar,
         `${tag}_mv`,
         context,
+        pairChecked,
+        staticDepth,
+        inHelper,
       )
       if (itemCode === null) return null
 
@@ -438,6 +502,74 @@ export class DirectReadCompiler {
     }
 
     if (field instanceof NestedField) {
+      const nestedSchema = field.type.schema
+      const subDepth = inHelper
+        ? null
+        : BinaryFieldInspector.staticDepth(field.type)
+      if (
+        !inHelper &&
+        nestedSchema.entries.length <= 16 &&
+        subDepth !== null &&
+        staticDepth + 1 + subDepth < DirectBits.deepest
+      ) {
+        const nestedMaker = Packet.maker<unknown>(field.type)
+        const typeParam = `it_${tag}`
+        const schemaParam = `is_${tag}`
+        const makerParam = `im_${tag}`
+        if (nestedMaker === null) {
+          parameters.push(typeParam)
+          values.push(field.type)
+        } else {
+          parameters.push(makerParam)
+          values.push(nestedMaker)
+        }
+
+        if (nestedSchema.rules.length > 0) {
+          parameters.push(schemaParam)
+          values.push(nestedSchema)
+        }
+
+        const nestedSequence: DirectReadItem[] = []
+        const nestedFields: string[] = []
+        const nestedArgs: string[] = []
+        for (let index = 0; index < nestedSchema.entries.length; index++) {
+          const entry = nestedSchema.entries[index]
+          if (entry === undefined) continue
+
+          const fieldVar = `iv_${tag}_${String(index)}`
+          nestedSequence.push({
+            field: entry.field,
+            valueName: fieldVar,
+            tag: `${tag}_i${String(index)}`,
+          })
+          nestedFields.push(`${Compiled.key(entry.name)}: ${fieldVar}`)
+          nestedArgs.push(fieldVar)
+        }
+
+        const nestedBody = DirectReadCompiler.emitSequence(
+          nestedSequence,
+          context,
+          checked,
+          staticDepth + 1,
+          false,
+        )
+        if (nestedBody === null) return null
+
+        const build =
+          nestedMaker === null
+            ? `${typeParam}.from({ ${nestedFields.join(', ')} })`
+            : `new ${makerParam}(${nestedArgs.join(', ')})`
+        nestedBody.push(`const ${value} = ${build}`)
+        if (nestedSchema.rules.length > 0) {
+          nestedBody.push(
+            `const nr_${tag} = ${schemaParam}.breach(${value})`,
+            `if (nr_${tag} !== null) throw new Failure(nr_${tag})`,
+          )
+        }
+
+        return appendRule(nestedBody.join('\n'))
+      }
+
       const helper = DirectReadCompiler.emitNestedHelper(field.type, context)
       if (helper === null) return null
 
@@ -463,6 +595,76 @@ export class DirectReadCompiler {
           '}',
         ].join('\n'),
       )
+    }
+
+    if (field instanceof UnionField) {
+      const cases: string[] = []
+      for (let index = 0; index < field.members.length; index++) {
+        const member = field.members[index]
+        if (member === undefined) continue
+
+        const memberVar = `um_${tag}_${String(index)}`
+        const memberCode = DirectReadCompiler.emitField(
+          member,
+          memberVar,
+          `${tag}_u${String(index)}`,
+          context,
+          false,
+          staticDepth,
+          inHelper,
+        )
+        if (memberCode === null) return null
+
+        cases.push(
+          `case ${String(index)}: {\n${memberCode}\n${value} = ${memberVar}\nbreak\n}`,
+        )
+      }
+
+      return appendRule(
+        [
+          "if (at >= end) throw new Failure('Packet is too short')",
+          `let ${value}`,
+          'switch (bytes[at++]) {',
+          ...cases,
+          "default: throw new Failure('Union is invalid')",
+          '}',
+        ].join('\n'),
+      )
+    }
+
+    if (TransformField.is(field)) {
+      const wireVar = `tw_${tag}`
+      const innerCode = DirectReadCompiler.emitField(
+        field.inner,
+        wireVar,
+        `${tag}_tr`,
+        context,
+        checked,
+        staticDepth,
+        inHelper,
+      )
+      if (innerCode === null) return null
+
+      parameters.push(owner)
+      values.push(field)
+      const lines = [
+        innerCode,
+        `let ${value}`,
+        'try {',
+        `${value} = ${owner}.decode(${wireVar})`,
+        '} catch (cause) {',
+        "throw new Failure('Field is invalid', { cause })",
+        '}',
+        `if (${owner}.wireFault(${value}) !== null) throw new Failure('Field is invalid')`,
+      ]
+      if (field.rules.length > 0) {
+        lines.push(
+          `const rr_${tag} = ${owner}.breach(${value})`,
+          `if (rr_${tag} !== null) throw new Failure(rr_${tag})`,
+        )
+      }
+
+      return lines.join('\n')
     }
 
     return null
@@ -517,7 +719,13 @@ export class DirectReadCompiler {
       nestedArgs.push(fieldVar)
     }
 
-    const nestedBody = DirectReadCompiler.emitSequence(nestedSequence, context)
+    const nestedBody = DirectReadCompiler.emitSequence(
+      nestedSequence,
+      context,
+      false,
+      0,
+      true,
+    )
     if (nestedBody === null) return null
 
     nestedSteps.push(...nestedBody)

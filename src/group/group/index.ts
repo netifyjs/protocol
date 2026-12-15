@@ -50,7 +50,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
    */
   private constructor(protocol: Protocol, slow: SlowConsumerGuard | null) {
     this.protocol = protocol
-    this.members = new GroupMembers<U>(slow)
+    this.members = new GroupMembers<U>(protocol, slow)
     this.streams = new StreamSender<U>(protocol, this.members)
     this.direct = new DirectSender<U>(protocol, this.members)
     this.framed = new FramedSender<U>(protocol, this.members)

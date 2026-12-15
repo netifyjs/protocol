@@ -9,8 +9,11 @@ import { DateField } from '../../../../field/date/index.ts'
 import { FallbackField } from '../../../../field/fallback/index.ts'
 import { FlagsField } from '../../../../field/flags/index.ts'
 import { LiteralField } from '../../../../field/literal/index.ts'
+import { NestedField } from '../../../../field/nested/index.ts'
 import { NumberField, type NumberKind } from '../../../../field/number/index.ts'
 import { QuantizedField } from '../../../../field/quantized/index.ts'
+import { TransformField } from '../../../../field/transform/index.ts'
+import { TupleField } from '../../../../field/tuple/index.ts'
 import { UuidField } from '../../../../field/uuid/index.ts'
 import { BinaryFieldInspector } from '../../inspect/index.ts'
 
@@ -30,6 +33,47 @@ export class DirectBits {
   public static readonly scratchView: DataView = new DataView(
     DirectBits.scratchBytes.buffer,
   )
+
+  /**
+   * Uint32 view over the shared 8-byte scratch array
+   */
+  public static readonly scratchU32: Uint32Array = new Uint32Array(
+    DirectBits.scratchBytes.buffer,
+  )
+
+  /**
+   * Float32 view over the shared 8-byte scratch array
+   */
+  public static readonly scratchF32: Float32Array = new Float32Array(
+    DirectBits.scratchBytes.buffer,
+  )
+
+  /**
+   * Float64 view over the shared 8-byte scratch array
+   */
+  public static readonly scratchF64: Float64Array = new Float64Array(
+    DirectBits.scratchBytes.buffer,
+  )
+
+  /**
+   * BigInt64 view over the shared 8-byte scratch array
+   */
+  public static readonly scratchI64: BigInt64Array = new BigInt64Array(
+    DirectBits.scratchBytes.buffer,
+  )
+
+  /**
+   * BigUint64 view over the shared 8-byte scratch array
+   */
+  public static readonly scratchU64: BigUint64Array = new BigUint64Array(
+    DirectBits.scratchBytes.buffer,
+  )
+
+  /**
+   * Whether the host CPU uses little-endian byte order
+   */
+  public static readonly hostLittle: boolean =
+    new Uint16Array(new Uint8Array([1, 0]).buffer)[0] === 1
 
   /**
    * Cached runtime byte helpers
@@ -72,10 +116,59 @@ export class DirectBits {
   }
 
   /**
+   * Decodes a UTF-8 byte range with an inline ASCII fast path for short text
+   * @param bytes backing array
+   * @param start first byte
+   * @param length byte count
+   */
+  public static readUtf8(
+    bytes: Uint8Array,
+    start: number,
+    length: number,
+  ): string {
+    if (length === 0) return ''
+
+    const finish = start + length
+    if (length <= 24) {
+      let text = ''
+      let cursor = start
+      while (cursor + 4 <= finish) {
+        const first = bytes[cursor] ?? 0
+        const second = bytes[cursor + 1] ?? 0
+        const third = bytes[cursor + 2] ?? 0
+        const fourth = bytes[cursor + 3] ?? 0
+        if (((first | second | third | fourth) & 0x80) !== 0) {
+          return DirectBits.runtimeBytes.utf8Slice(bytes, start, finish)
+        }
+
+        text += String.fromCharCode(first, second, third, fourth)
+        cursor += 4
+      }
+
+      while (cursor < finish) {
+        const byte = bytes[cursor++] ?? 0
+        if (byte >= 0x80) {
+          return DirectBits.runtimeBytes.utf8Slice(bytes, start, finish)
+        }
+
+        text += String.fromCharCode(byte)
+      }
+
+      return text
+    }
+
+    return DirectBits.runtimeBytes.utf8Slice(bytes, start, finish)
+  }
+
+  /**
    * Fixed wire byte width of a field supported by direct reads, or null
    * @param field field descriptor
+   * @param seen nested packet classes already on the current walk
    */
-  public static fixedWidth(field: FieldType<unknown>): number | null {
+  public static fixedWidth(
+    field: FieldType<unknown>,
+    seen: Set<unknown> = new Set<unknown>(),
+  ): number | null {
     if (field instanceof NumberField) {
       if (field.kind === 'varint' || field.kind === 'varuint') return null
 
@@ -87,11 +180,45 @@ export class DirectBits {
     if (field instanceof BooleanField) return 1
     if (ChoiceField.is(field)) return field.width
     if (field instanceof LiteralField) return 0
-    if (FallbackField.is(field)) return DirectBits.fixedWidth(field.inner)
+    if (FallbackField.is(field) || TransformField.is(field)) {
+      return DirectBits.fixedWidth(field.inner, seen)
+    }
+
     if (field instanceof BytesField) return field.fixed
     if (field instanceof UuidField) return UuidField.byteLength
     if (FlagsField.is(field)) return field.width
     if (field instanceof DateField) return 8
+    if (TupleField.is(field)) {
+      let total = 0
+      for (const item of field.items) {
+        const width = DirectBits.fixedWidth(item, seen)
+        if (width === null) return null
+
+        total += width
+      }
+
+      return total
+    }
+
+    if (field instanceof NestedField) {
+      if (seen.has(field.type)) return null
+
+      seen.add(field.type)
+      let total = 0
+      for (const entry of field.type.schema.entries) {
+        const width = DirectBits.fixedWidth(entry.field, seen)
+        if (width === null) {
+          seen.delete(field.type)
+          return null
+        }
+
+        total += width
+      }
+
+      seen.delete(field.type)
+      return total
+    }
+
     return null
   }
 
@@ -247,6 +374,31 @@ export class DirectBits {
    * @param value local variable holding the value
    */
   public static numberCheck(field: NumberField, value: string): string {
+    if (!field.narrowed) {
+      switch (field.kind) {
+        case 'uint8':
+          return `typeof ${value} !== 'number' || (${value} & 0xff) !== ${value}`
+        case 'uint16':
+          return `typeof ${value} !== 'number' || (${value} & 0xffff) !== ${value}`
+        case 'int8':
+          return `typeof ${value} !== 'number' || ((${value} << 24) >> 24) !== ${value}`
+        case 'int16':
+          return `typeof ${value} !== 'number' || ((${value} << 16) >> 16) !== ${value}`
+        case 'int32':
+          return `typeof ${value} !== 'number' || (${value} | 0) !== ${value}`
+        case 'uint32':
+          return `typeof ${value} !== 'number' || (${value} >>> 0) !== ${value}`
+        case 'float64':
+          return `typeof ${value} !== 'number' || !Number.isFinite(${value})`
+        case 'varint':
+          return `typeof ${value} !== 'number' || !Number.isSafeInteger(${value})`
+        case 'varuint':
+          return `typeof ${value} !== 'number' || !Number.isSafeInteger(${value}) || ${value} < 0`
+        case 'float32':
+          break
+      }
+    }
+
     const min = String(field.min)
     const max = String(field.max)
     if (!field.whole) {

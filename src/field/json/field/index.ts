@@ -248,10 +248,12 @@ export class JsonField extends FieldType<JsonValue> {
       return 'Value is not JSON'
     }
 
-    for (const key of Object.keys(value)) {
+    const record = value as Readonly<Record<string, unknown>>
+    for (const key in record) {
+      if (!Object.hasOwn(record, key)) continue
       if (key === '__proto__') return 'Key is invalid'
 
-      const reason = JsonField.walk(Reflect.get(value, key), room - 1)
+      const reason = JsonField.walk(record[key], room - 1)
       if (reason !== null) return reason
     }
 

@@ -30,9 +30,14 @@ export class MessagePackShape<P = object> {
   public readonly entries: number
 
   /**
-   * Computes an upper bound on the encoded body size
+   * Constant upper bound in bytes for fixed-size schemas, or -1
    */
-  private readonly measurer: Bound
+  public readonly fixedBound: number
+
+  /**
+   * Computes an upper bound on the encoded body size, or null
+   */
+  private readonly measurer: Bound | null
 
   /**
    * Writes the packet body straight into a target array
@@ -46,17 +51,20 @@ export class MessagePackShape<P = object> {
 
   /**
    * @param entries total entries in the wire map
-   * @param measurer computes an upper bound on the body size
+   * @param fixedBound constant upper bound in bytes, or -1
+   * @param measurer computes an upper bound on the body size, or null
    * @param encoder writes the body straight into a target array
    * @param decoder direct byte decoder, or null
    */
   private constructor(
     entries: number,
-    measurer: Bound,
+    fixedBound: number,
+    measurer: Bound | null,
     encoder: Encode,
     decoder: Decode<P> | null,
   ) {
     this.entries = entries
+    this.fixedBound = fixedBound
     this.measurer = measurer
     this.encoder = encoder
     this.decoder = decoder
@@ -99,14 +107,22 @@ export class MessagePackShape<P = object> {
     if (firstKey !== undefined) headParts.push(firstKey)
 
     const head = ShapeBytes.join(headParts)
-    const measurer = BoundCompiler.compile<P>(head, keyBytes, type)
-    if (measurer === null) return null
+    const measured = BoundCompiler.compile<P>(head, keyBytes, type)
+    if (measured === null) return null
 
+    const fixedBound = typeof measured === 'number' ? measured : -1
+    const measurer = typeof measured === 'number' ? null : measured
     const encoder = EncodeCompiler.compile<P>(head, keyBytes, type)
     if (encoder === null) return null
 
     const decoder = DecodeCompiler.compile<P>(keyBytes, type)
-    return new MessagePackShape<P>(total, measurer, encoder, decoder)
+    return new MessagePackShape<P>(
+      total,
+      fixedBound,
+      measurer,
+      encoder,
+      decoder,
+    )
   }
 
   /**
@@ -164,7 +180,7 @@ export class MessagePackShape<P = object> {
    * @param packet what's being sent
    */
   public bound(packet: object): number {
-    return this.measurer(packet)
+    return this.measurer === null ? this.fixedBound : this.measurer(packet)
   }
 
   /**

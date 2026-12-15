@@ -61,7 +61,7 @@ export class MessagePackEncoder {
   public encode(entry: MessagePackEntry, packet: object): Uint8Array {
     const fast = entry.fast
     if (fast !== null) {
-      const bound = fast.bound(packet)
+      const bound = fast.fixedBound >= 0 ? fast.fixedBound : fast.bound(packet)
       if (bound >= 0 && bound <= 3 * this.framing.maxFrameLength + 64) {
         const lengthSize = this.framing.lengthSize
         const scratch = this.framing.ensureScratch(lengthSize + bound)
@@ -91,7 +91,7 @@ export class MessagePackEncoder {
   public message(entry: MessagePackEntry, packet: object): Uint8Array {
     const fast = entry.fast
     if (fast !== null) {
-      const bound = fast.bound(packet)
+      const bound = fast.fixedBound >= 0 ? fast.fixedBound : fast.bound(packet)
       if (bound >= 0 && bound <= 3 * this.framing.maxFrameLength + 64) {
         const scratch = this.framing.ensureScratch(bound)
         const size = fast.write(packet, scratch, 0)
@@ -114,7 +114,10 @@ export class MessagePackEncoder {
    */
   public measure(entry: MessagePackEntry, packet: object): number {
     if (entry.fast !== null) {
-      const bound = entry.fast.bound(packet)
+      const bound =
+        entry.fast.fixedBound >= 0
+          ? entry.fast.fixedBound
+          : entry.fast.bound(packet)
       if (bound >= 0 && bound <= 3 * this.framing.maxFrameLength + 64) {
         this.measuredEntry = entry
         this.measuredFast = true

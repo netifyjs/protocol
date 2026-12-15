@@ -1,3 +1,6 @@
+import { Runtime } from '@netifyjs/netify'
+
+import { Compiled } from '../../../compiled/index.ts'
 import type { FieldType } from '../../../field/base/index.ts'
 import { BigIntField } from '../../../field/bigint/index.ts'
 import { BooleanField } from '../../../field/boolean/index.ts'
@@ -11,6 +14,7 @@ import { QuantizedField } from '../../../field/quantized/index.ts'
 import { TextField } from '../../../field/text/index.ts'
 import { UuidField } from '../../../field/uuid/index.ts'
 import { MessagePackWriter } from '../../writer/index.ts'
+import { ShapeBytes } from '../bytes/index.ts'
 import type { ShapePlan } from '../plan/index.ts'
 
 /**
@@ -32,32 +36,26 @@ export class ShapeReaders {
     plan: ShapePlan,
   ): string | null {
     if (field instanceof NumberField && !field.whole) {
-      const min = String(field.min)
-      const max = String(field.max)
       const headVar = `fh_${tag}`
+      const guard =
+        !field.narrowed && field.kind === 'float64'
+          ? `if (!Number.isFinite(${value})) return null`
+          : `if (!Number.isFinite(${value}) || ${value} < ${String(field.min)} || ${value} > ${String(field.max)}) return null`
       return [
         'if (at >= end) return null',
         `const ${headVar} = bytes[at++]`,
         `if (${headVar} < 0x80) ${value} = ${headVar}`,
         `else if (${headVar} >= 0xe0) ${value} = ${headVar} - 0x100`,
-        `else if (${headVar} === 0xca) {`,
-        'if (at + 4 > end) return null',
-        'sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]',
-        `${value} = sv.getFloat32(0, false)`,
-        'at += 4',
-        `} else if (${headVar} === 0xcb) {`,
-        'if (at + 8 > end) return null',
-        'sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]',
-        `${value} = sv.getFloat64(0, false)`,
-        'at += 8',
-        `} else if (${headVar} === 0xcc) { if (at >= end) return null; ${value} = bytes[at++] }`,
+        `else if (${headVar} === 0xca) { if (at + 4 > end) return null; ${ShapeBytes.emitReadFloat32(value)} }`,
+        `else if (${headVar} === 0xcb) { if (at + 8 > end) return null; ${ShapeBytes.emitReadWord64('f64', value)} }`,
+        `else if (${headVar} === 0xcc) { if (at >= end) return null; ${value} = bytes[at++] }`,
         `else if (${headVar} === 0xcd) { if (at + 2 > end) return null; ${value} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
-        `else if (${headVar} === 0xce) { if (at + 4 > end) return null; ${value} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+        `else if (${headVar} === 0xce) { if (at + 4 > end) return null; ${value} = ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0; at += 4 }`,
         `else if (${headVar} === 0xd0) { if (at >= end) return null; ${value} = (bytes[at++] << 24) >> 24 }`,
         `else if (${headVar} === 0xd1) { if (at + 2 > end) return null; ${value} = (((bytes[at] << 8) | bytes[at + 1]) << 16) >> 16; at += 2 }`,
         `else if (${headVar} === 0xd2) { if (at + 4 > end) return null; ${value} = (bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]; at += 4 }`,
         'else return null',
-        `if (!Number.isFinite(${value}) || ${value} < ${min} || ${value} > ${max}) return null`,
+        guard,
       ].join('\n')
     }
 
@@ -66,32 +64,30 @@ export class ShapeReaders {
     }
 
     if (field instanceof QuantizedField) {
-      const quantParam = plan.bindConst('qf_', field)
       const headVar = `fh_${tag}`
+      const min = String(field.min)
+      const max = String(field.max)
+      const steps = String(field.steps)
+      const step = String(field.precision)
       return [
         'if (at >= end) return null',
         `const ${headVar} = bytes[at++]`,
         `if (${headVar} < 0x80) ${value} = ${headVar}`,
         `else if (${headVar} >= 0xe0) ${value} = ${headVar} - 0x100`,
-        `else if (${headVar} === 0xca) {`,
-        'if (at + 4 > end) return null',
-        'sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]',
-        `${value} = sv.getFloat32(0, false)`,
-        'at += 4',
-        `} else if (${headVar} === 0xcb) {`,
-        'if (at + 8 > end) return null',
-        'sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]',
-        `${value} = sv.getFloat64(0, false)`,
-        'at += 8',
-        `} else if (${headVar} === 0xcc) { if (at >= end) return null; ${value} = bytes[at++] }`,
+        `else if (${headVar} === 0xca) { if (at + 4 > end) return null; ${ShapeBytes.emitReadFloat32(value)} }`,
+        `else if (${headVar} === 0xcb) { if (at + 8 > end) return null; ${ShapeBytes.emitReadWord64('f64', value)} }`,
+        `else if (${headVar} === 0xcc) { if (at >= end) return null; ${value} = bytes[at++] }`,
         `else if (${headVar} === 0xcd) { if (at + 2 > end) return null; ${value} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
-        `else if (${headVar} === 0xce) { if (at + 4 > end) return null; ${value} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+        `else if (${headVar} === 0xce) { if (at + 4 > end) return null; ${value} = ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0; at += 4 }`,
         `else if (${headVar} === 0xd0) { if (at >= end) return null; ${value} = (bytes[at++] << 24) >> 24 }`,
         `else if (${headVar} === 0xd1) { if (at + 2 > end) return null; ${value} = (((bytes[at] << 8) | bytes[at + 1]) << 16) >> 16; at += 2 }`,
         `else if (${headVar} === 0xd2) { if (at + 4 > end) return null; ${value} = (bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]; at += 4 }`,
         'else return null',
         `if (!Number.isFinite(${value})) return null`,
-        `${value} = ${quantParam}.quantize(${value})`,
+        `let qr_${tag} = Math.round((${value} - (${min})) / ${step})`,
+        `qr_${tag} = qr_${tag} < 0 ? 0 : qr_${tag} > ${steps} ? ${steps} : qr_${tag}`,
+        `const qv_${tag} = ${min} + qr_${tag} * ${step}`,
+        `${value} = qv_${tag} < ${min} ? ${min} : qv_${tag} > ${max} ? ${max} : qv_${tag}`,
       ].join('\n')
     }
 
@@ -104,19 +100,11 @@ export class ShapeReaders {
         `const ${headVar} = bytes[at++]`,
         `if (${headVar} < 0x80) ${value} = BigInt(${headVar})`,
         `else if (${headVar} >= 0xe0) ${value} = BigInt(${headVar} - 0x100)`,
-        `else if (${headVar} === 0xcf) {`,
-        'if (at + 8 > end) return null',
-        'sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]',
-        `${value} = sv.getBigUint64(0, false)`,
-        'at += 8',
-        `} else if (${headVar} === 0xd3) {`,
-        'if (at + 8 > end) return null',
-        'sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]',
-        `${value} = sv.getBigInt64(0, false)`,
-        'at += 8',
-        `} else if (${headVar} === 0xcc) { if (at >= end) return null; ${value} = BigInt(bytes[at++]) }`,
+        `else if (${headVar} === 0xcf) { if (at + 8 > end) return null; ${ShapeBytes.emitReadWord64('u64', value)} }`,
+        `else if (${headVar} === 0xd3) { if (at + 8 > end) return null; ${ShapeBytes.emitReadWord64('i64', value)} }`,
+        `else if (${headVar} === 0xcc) { if (at >= end) return null; ${value} = BigInt(bytes[at++]) }`,
         `else if (${headVar} === 0xcd) { if (at + 2 > end) return null; ${value} = BigInt((bytes[at] << 8) | bytes[at + 1]); at += 2 }`,
-        `else if (${headVar} === 0xce) { if (at + 4 > end) return null; ${value} = BigInt(((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0); at += 4 }`,
+        `else if (${headVar} === 0xce) { if (at + 4 > end) return null; ${value} = BigInt(((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0); at += 4 }`,
         `else if (${headVar} === 0xd0) { if (at >= end) return null; ${value} = BigInt((bytes[at++] << 24) >> 24) }`,
         `else if (${headVar} === 0xd1) { if (at + 2 > end) return null; ${value} = BigInt((((bytes[at] << 8) | bytes[at + 1]) << 16) >> 16); at += 2 }`,
         `else if (${headVar} === 0xd2) { if (at + 4 > end) return null; ${value} = BigInt((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]); at += 4 }`,
@@ -143,7 +131,7 @@ export class ShapeReaders {
         `let ${lenVar}`,
         `if (${headVar} === 0xc4) { if (at >= end) return null; ${lenVar} = bytes[at++] }`,
         `else if (${headVar} === 0xc5) { if (at + 2 > end) return null; ${lenVar} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
-        `else if (${headVar} === 0xc6) { if (at + 4 > end) return null; ${lenVar} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+        `else if (${headVar} === 0xc6) { if (at + 4 > end) return null; ${lenVar} = ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0; at += 4 }`,
         'else return null',
         `if (${lenVar} !== 16 || at + 16 > end) return null`,
         `${value} = Uuid.readBytes(bytes, at)`,
@@ -152,21 +140,30 @@ export class ShapeReaders {
     }
 
     if (FlagsField.is(field)) {
-      const flagParam = plan.bindConst('ff_', field)
       const headVar = `fh_${tag}`
       const maskVar = `fm_${tag}`
-      return [
+      const props = field.names.map((name: string, index: number): string => {
+        const bit = String((1 << index) >>> 0)
+        return `${Compiled.key(name)}: ((${maskVar} & ${bit}) !== 0)`
+      })
+      const lines = [
         'if (at >= end) return null',
         `const ${headVar} = bytes[at++]`,
         `let ${maskVar}`,
         `if (${headVar} < 0x80) ${maskVar} = ${headVar}`,
         `else if (${headVar} === 0xcc) { if (at >= end) return null; ${maskVar} = bytes[at++] }`,
         `else if (${headVar} === 0xcd) { if (at + 2 > end) return null; ${maskVar} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
-        `else if (${headVar} === 0xce) { if (at + 4 > end) return null; ${maskVar} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+        `else if (${headVar} === 0xce) { if (at + 4 > end) return null; ${maskVar} = ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0; at += 4 }`,
         'else return null',
-        `if (!${flagParam}.acceptsMask(${maskVar})) return null`,
-        `${value} = ${flagParam}.unpack(${maskVar})`,
-      ].join('\n')
+      ]
+      if (field.names.length < 32) {
+        lines.push(
+          `if (((${maskVar} >>> 0) & ~${String(field.validMask)}) !== 0) return null`,
+        )
+      }
+
+      lines.push(`${value} = { ${props.join(', ')} }`)
+      return lines.join('\n')
     }
 
     if (field instanceof DateField) {
@@ -239,7 +236,7 @@ export class ShapeReaders {
       `if (${head} < 0x80) ${value} = ${head}`,
       `else if (${head} === 0xcc) { if (at >= end) return null; ${value} = bytes[at++] }`,
       `else if (${head} === 0xcd) { if (at + 2 > end) return null; ${value} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
-      `else if (${head} === 0xce) { if (at + 4 > end) return null; ${value} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+      `else if (${head} === 0xce) { if (at + 4 > end) return null; ${value} = ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0; at += 4 }`,
     ]
     if (field.min < 0) {
       lines.push(
@@ -252,9 +249,9 @@ export class ShapeReaders {
 
     if (field.kind === 'varint' || field.kind === 'varuint') {
       lines.push(
-        `else if (${head} === 0xcb) { if (at + 8 > end) return null; sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]; ${value} = sv.getFloat64(0, false); at += 8; if (!Number.isInteger(${value})) return null }`,
-        `else if (${head} === 0xcf) { if (at + 8 > end) return null; sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]; const bg_${tag} = sv.getBigUint64(0, false); at += 8; if (bg_${tag} > 9007199254740991n) return null; ${value} = Number(bg_${tag}) }`,
-        `else if (${head} === 0xd3) { if (at + 8 > end) return null; sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]; const bg_${tag} = sv.getBigInt64(0, false); at += 8; if (bg_${tag} < -9007199254740991n || bg_${tag} > 9007199254740991n) return null; ${value} = Number(bg_${tag}) }`,
+        `else if (${head} === 0xcb) { if (at + 8 > end) return null; ${ShapeBytes.emitReadWord64('f64', value)}; if (!Number.isInteger(${value})) return null }`,
+        `else if (${head} === 0xcf) { if (at + 8 > end) return null; let bg_${tag}; ${ShapeBytes.emitReadWord64('u64', `bg_${tag}`)}; if (bg_${tag} > 9007199254740991n) return null; ${value} = Number(bg_${tag}) }`,
+        `else if (${head} === 0xd3) { if (at + 8 > end) return null; let bg_${tag}; ${ShapeBytes.emitReadWord64('i64', `bg_${tag}`)}; if (bg_${tag} < -9007199254740991n || bg_${tag} > 9007199254740991n) return null; ${value} = Number(bg_${tag}) }`,
       )
     }
 
@@ -285,14 +282,14 @@ export class ShapeReaders {
       `if (${head} < 0x80) ${value} = ${head}`,
       `else if (${head} === 0xcc) { if (at >= end) return null; ${value} = bytes[at++] }`,
       `else if (${head} === 0xcd) { if (at + 2 > end) return null; ${value} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
-      `else if (${head} === 0xce) { if (at + 4 > end) return null; ${value} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+      `else if (${head} === 0xce) { if (at + 4 > end) return null; ${value} = ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0; at += 4 }`,
       `else if (${head} >= 0xe0) ${value} = ${head} - 0x100`,
       `else if (${head} === 0xd0) { if (at >= end) return null; ${value} = (bytes[at++] << 24) >> 24 }`,
       `else if (${head} === 0xd1) { if (at + 2 > end) return null; ${value} = (((bytes[at] << 8) | bytes[at + 1]) << 16) >> 16; at += 2 }`,
       `else if (${head} === 0xd2) { if (at + 4 > end) return null; ${value} = (bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]; at += 4 }`,
-      `else if (${head} === 0xcb) { if (at + 8 > end) return null; sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]; ${value} = sv.getFloat64(0, false); at += 8; if (!Number.isInteger(${value})) return null }`,
-      `else if (${head} === 0xcf) { if (at + 8 > end) return null; sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]; const bg_${tag} = sv.getBigUint64(0, false); at += 8; if (bg_${tag} > 9007199254740991n) return null; ${value} = Number(bg_${tag}) }`,
-      `else if (${head} === 0xd3) { if (at + 8 > end) return null; sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]; const bg_${tag} = sv.getBigInt64(0, false); at += 8; if (bg_${tag} < -9007199254740991n || bg_${tag} > 9007199254740991n) return null; ${value} = Number(bg_${tag}) }`,
+      `else if (${head} === 0xcb) { if (at + 8 > end) return null; ${ShapeBytes.emitReadWord64('f64', value)}; if (!Number.isInteger(${value})) return null }`,
+      `else if (${head} === 0xcf) { if (at + 8 > end) return null; let bg_${tag}; ${ShapeBytes.emitReadWord64('u64', `bg_${tag}`)}; if (bg_${tag} > 9007199254740991n) return null; ${value} = Number(bg_${tag}) }`,
+      `else if (${head} === 0xd3) { if (at + 8 > end) return null; let bg_${tag}; ${ShapeBytes.emitReadWord64('i64', `bg_${tag}`)}; if (bg_${tag} < -9007199254740991n || bg_${tag} > 9007199254740991n) return null; ${value} = Number(bg_${tag}) }`,
       'else return null',
       `if (${value} < ${String(min)} || ${value} > ${String(max)}) return null`,
     ].join('\n')
@@ -311,10 +308,12 @@ export class ShapeReaders {
       `if ((sh_${tag} & 0xe0) === 0xa0) sl_${tag} = sh_${tag} & 0x1f`,
       `else if (sh_${tag} === 0xd9) { if (at >= end) return null; sl_${tag} = bytes[at++] }`,
       `else if (sh_${tag} === 0xda) { if (at + 2 > end) return null; sl_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
-      `else if (sh_${tag} === 0xdb) { if (at + 4 > end) return null; sl_${tag} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+      `else if (sh_${tag} === 0xdb) { if (at + 4 > end) return null; sl_${tag} = ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0; at += 4 }`,
       'else return null',
       `if (at + sl_${tag} > end) return null`,
-      `${value} = runtimeBytes.utf8Slice(bytes, at, at + sl_${tag})`,
+      Runtime.isBun
+        ? `${value} = sl_${tag} === 0 ? '' : runtimeBytes.utf8Slice(bytes, at, at + sl_${tag})`
+        : `${value} = sl_${tag} === 0 ? '' : sl_${tag} <= 24 ? Shape.readShortString(bytes, at, sl_${tag}) : runtimeBytes.utf8Slice(bytes, at, at + sl_${tag})`,
       `at += sl_${tag}`,
     ].join('\n')
   }
@@ -332,13 +331,38 @@ export class ShapeReaders {
     tag: string,
     plan: ShapePlan,
   ): string {
+    const lines = [
+      'if (at >= end) return null',
+      `const sh_${tag} = bytes[at++]`,
+      `let sl_${tag}`,
+      `if ((sh_${tag} & 0xe0) === 0xa0) sl_${tag} = sh_${tag} & 0x1f`,
+      `else if (sh_${tag} === 0xd9) { if (at >= end) return null; sl_${tag} = bytes[at++] }`,
+      `else if (sh_${tag} === 0xda) { if (at + 2 > end) return null; sl_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
+      `else if (sh_${tag} === 0xdb) { if (at + 4 > end) return null; sl_${tag} = ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0; at += 4 }`,
+      'else return null',
+      `if (at + sl_${tag} > end) return null`,
+    ]
+    if (field.min > 0) {
+      lines.push(`if (sl_${tag} < ${String(field.min)}) return null`)
+    }
+
+    if (field.max !== null) {
+      lines.push(`if (sl_${tag} > ${String(3 * field.max)}) return null`)
+    }
+
+    lines.push(
+      Runtime.isBun
+        ? `${value} = sl_${tag} === 0 ? '' : runtimeBytes.utf8Slice(bytes, at, at + sl_${tag})`
+        : `${value} = sl_${tag} === 0 ? '' : sl_${tag} <= 24 ? Shape.readShortString(bytes, at, sl_${tag}) : runtimeBytes.utf8Slice(bytes, at, at + sl_${tag})`,
+      `at += sl_${tag}`,
+    )
+
     const checks: string[] = []
     if (field.min > 0) checks.push(`${value}.length < ${String(field.min)}`)
     if (field.max !== null) {
       checks.push(`${value}.length > ${String(field.max)}`)
     }
 
-    const lines = [ShapeReaders.emitReadRawString(value, tag)]
     if (checks.length > 0) {
       lines.push(`if (${checks.join(' || ')}) return null`)
     }
@@ -374,7 +398,7 @@ export class ShapeReaders {
       `let bl_${tag}`,
       `if (bh_${tag} === 0xc4) { if (at >= end) return null; bl_${tag} = bytes[at++] }`,
       `else if (bh_${tag} === 0xc5) { if (at + 2 > end) return null; bl_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
-      `else if (bh_${tag} === 0xc6) { if (at + 4 > end) return null; bl_${tag} = ((bytes[at] * 0x1000000) + ((bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3])) >>> 0; at += 4 }`,
+      `else if (bh_${tag} === 0xc6) { if (at + 4 > end) return null; bl_${tag} = ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0; at += 4 }`,
       'else return null',
       `if (at + bl_${tag} > end) return null`,
       ...(checks.length === 0

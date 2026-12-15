@@ -42,15 +42,17 @@ export class XmlReadCompiler {
     type: SchemaType<P>,
   ): XmlByteReader | null {
     const schema = type.schema
-    if (schema.rules.length > 0) return null
-
     const maker = Packet.maker<P>(type)
     const state = new XmlReadState(
-      ['type', 'runtimeBytes'],
-      [type, XmlReadCompiler.runtimeBytes],
+      ['type', 'runtimeBytes', 'pow10', 'Scanner'],
+      [type, XmlReadCompiler.runtimeBytes, XmlScanner.pow10, XmlScanner],
     )
     if (maker !== null) {
       state.bind('make', maker)
+    }
+
+    if (schema.rules.length > 0) {
+      state.bind('schema', schema)
     }
 
     const steps: string[] = []
@@ -70,11 +72,19 @@ export class XmlReadCompiler {
     const closing = XmlScanner.textEncoder.encode(`</${name}>`)
     steps.push(XmlReadScalars.emitByteMatch(closing))
     steps.push('if (at !== end) return null')
-    steps.push(
+    const build =
       maker === null
-        ? `return type.from({ ${fields.join(', ')} })`
-        : `return new make(${args.join(', ')})`,
-    )
+        ? `type.from({ ${fields.join(', ')} })`
+        : `new make(${args.join(', ')})`
+    if (schema.rules.length > 0) {
+      steps.push(
+        `const packet = ${build}`,
+        'if (schema.breach(packet) !== null) return null',
+        'return packet',
+      )
+    } else {
+      steps.push(`return ${build}`)
+    }
 
     const preamble = ['let at = start', 'let depth = 2', ...state.helpers]
     return Compiled.build<XmlByteReader>(
@@ -113,8 +123,6 @@ export class XmlReadCompiler {
       if (entry === undefined) continue
 
       const field = entry.field
-      if (field.rules.length > 0) return false
-
       const valueName = `${varPrefix}${String(index)}`
       const tag = `${tagPrefix}${String(index)}`
       const openBytes = XmlScanner.textEncoder.encode(`<${entry.name}>`)
@@ -136,6 +144,13 @@ export class XmlReadCompiler {
           XmlReadScalars.emitByteMatch(closeBytes),
           '}',
         )
+        if (field.rules.length > 0) {
+          const ruleParam = `rf_${tag}`
+          state.bind(ruleParam, field)
+          steps.push(
+            `if (${ruleParam}.breach(${valueName}) !== null) return null`,
+          )
+        }
       } else {
         const valueStep = XmlReadCompiler.emitValue(
           field,
@@ -173,8 +188,27 @@ export class XmlReadCompiler {
     tag: string,
     state: XmlReadState,
   ): string | null {
-    if (field.rules.length > 0) return null
+    const code = XmlReadCompiler.emitBody(field, value, tag, state)
+    if (code === null || field.rules.length === 0) return code
 
+    const ruleParam = `rf_${tag}`
+    state.bind(ruleParam, field)
+    return `${code}\nif (${ruleParam}.breach(${value}) !== null) return null`
+  }
+
+  /**
+   * Unwrapped read statements for one XML element's inner content, or null
+   * @param field what it holds
+   * @param value target variable name
+   * @param tag suffix for helper variables
+   * @param state compilation state
+   */
+  private static emitBody(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    state: XmlReadState,
+  ): string | null {
     const scalar = XmlReadScalars.emit(field, value, tag, state)
     if (scalar !== null) return scalar
 
@@ -302,9 +336,7 @@ export class XmlReadCompiler {
     }
 
     if (field instanceof MapField) {
-      if (field.key.rules.length > 0 || field.value instanceof OptionalField) {
-        return null
-      }
+      if (field.value instanceof OptionalField) return null
 
       const keyVar = `mk_${tag}`
       const valVar = `mv_${tag}`
@@ -361,17 +393,20 @@ export class XmlReadCompiler {
       let helper = state.helperFor(field.type)
       if (helper === undefined) {
         const nestedSchema = field.type.schema
-        if (nestedSchema.rules.length > 0) return null
-
         const helperId = state.allocateHelper(field.type)
         helper = `rn_${String(helperId)}`
 
         const nestedMaker = Packet.maker<unknown>(field.type)
         const typeParam = `nt_${String(helperId)}`
         const makerParam = `nm_${String(helperId)}`
+        const schemaParam = `ns_${String(helperId)}`
         state.bind(typeParam, field.type)
         if (nestedMaker !== null) {
           state.bind(makerParam, nestedMaker)
+        }
+
+        if (nestedSchema.rules.length > 0) {
+          state.bind(schemaParam, nestedSchema)
         }
 
         const nestedSteps: string[] = [
@@ -395,7 +430,17 @@ export class XmlReadCompiler {
           nestedMaker === null
             ? `${typeParam}.from({ ${nestedFields.join(', ')} })`
             : `new ${makerParam}(${nestedArgs.join(', ')})`
-        nestedSteps.push('depth -= 1', `return ${build}`)
+        if (nestedSchema.rules.length > 0) {
+          nestedSteps.push(
+            'depth -= 1',
+            `const nested = ${build}`,
+            `if (${schemaParam}.breach(nested) !== null) return null`,
+            'return nested',
+          )
+        } else {
+          nestedSteps.push('depth -= 1', `return ${build}`)
+        }
+
         state.addHelper(
           [`function ${helper}() {`, ...nestedSteps, '}'].join('\n'),
         )

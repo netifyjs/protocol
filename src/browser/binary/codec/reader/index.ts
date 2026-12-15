@@ -264,17 +264,56 @@ export class BrowserBinaryReader {
     const bytes = this.source
     const limit = this.limit
     let at = this.at
-    let value = 0
-    let scale = 1
+    if (at >= limit) throw new DecoderError('Packet is too short')
 
-    for (let count = 0; count < 8; count++) {
+    const byte0 = bytes[at] ?? 0
+    if (byte0 < 0x80) {
+      this.at = at + 1
+      return byte0
+    }
+
+    if (at + 1 >= limit) throw new DecoderError('Packet is too short')
+    const byte1 = bytes[at + 1] ?? 0
+    if (byte1 === 0) throw new DecoderError('Varint is overlong')
+    if (byte1 < 0x80) {
+      this.at = at + 2
+      return (byte0 & 0x7f) | (byte1 << 7)
+    }
+
+    if (at + 2 >= limit) throw new DecoderError('Packet is too short')
+    const byte2 = bytes[at + 2] ?? 0
+    if (byte2 === 0) throw new DecoderError('Varint is overlong')
+    if (byte2 < 0x80) {
+      this.at = at + 3
+      return (byte0 & 0x7f) | ((byte1 & 0x7f) << 7) | (byte2 << 14)
+    }
+
+    if (at + 3 >= limit) throw new DecoderError('Packet is too short')
+    const byte3 = bytes[at + 3] ?? 0
+    if (byte3 === 0) throw new DecoderError('Varint is overlong')
+    if (byte3 < 0x80) {
+      this.at = at + 4
+      return (
+        (byte0 & 0x7f) |
+        ((byte1 & 0x7f) << 7) |
+        ((byte2 & 0x7f) << 14) |
+        (byte3 << 21)
+      )
+    }
+
+    let value =
+      (byte0 & 0x7f) |
+      ((byte1 & 0x7f) << 7) |
+      ((byte2 & 0x7f) << 14) |
+      ((byte3 & 0x7f) << 21)
+    at += 4
+    let scale = 0x10000000
+
+    for (let count = 4; count < 8; count++) {
       if (at >= limit) throw new DecoderError('Packet is too short')
 
       const byte = bytes[at++] ?? 0
-      if (count > 0 && byte === 0) {
-        throw new DecoderError('Varint is overlong')
-      }
-
+      if (byte === 0) throw new DecoderError('Varint is overlong')
       if (count === 7 && byte > 0x0f && byte < 0x80) {
         throw new DecoderError('Varint is too large')
       }
@@ -298,16 +337,58 @@ export class BrowserBinaryReader {
     const bytes = this.source
     const limit = this.limit
     let at = this.at
-    let value = 0
-    let scale = 1
+    if (at >= limit) throw new DecoderError('Packet is too short')
 
-    for (let count = 0; count < 8; count++) {
+    const byte0 = bytes[at] ?? 0
+    if (byte0 < 0x80) {
+      this.at = at + 1
+      return (byte0 >>> 1) ^ -(byte0 & 1)
+    }
+
+    if (at + 1 >= limit) throw new DecoderError('Packet is too short')
+    const byte1 = bytes[at + 1] ?? 0
+    if (byte1 === 0) throw new DecoderError('Varint is overlong')
+    if (byte1 < 0x80) {
+      this.at = at + 2
+      const raw = (byte0 & 0x7f) | (byte1 << 7)
+      return (raw >>> 1) ^ -(raw & 1)
+    }
+
+    if (at + 2 >= limit) throw new DecoderError('Packet is too short')
+    const byte2 = bytes[at + 2] ?? 0
+    if (byte2 === 0) throw new DecoderError('Varint is overlong')
+    if (byte2 < 0x80) {
+      this.at = at + 3
+      const raw = (byte0 & 0x7f) | ((byte1 & 0x7f) << 7) | (byte2 << 14)
+      return (raw >>> 1) ^ -(raw & 1)
+    }
+
+    if (at + 3 >= limit) throw new DecoderError('Packet is too short')
+    const byte3 = bytes[at + 3] ?? 0
+    if (byte3 === 0) throw new DecoderError('Varint is overlong')
+    if (byte3 < 0x80) {
+      this.at = at + 4
+      const raw =
+        (byte0 & 0x7f) |
+        ((byte1 & 0x7f) << 7) |
+        ((byte2 & 0x7f) << 14) |
+        (byte3 << 21)
+      return (raw >>> 1) ^ -(raw & 1)
+    }
+
+    let value =
+      (byte0 & 0x7f) |
+      ((byte1 & 0x7f) << 7) |
+      ((byte2 & 0x7f) << 14) |
+      ((byte3 & 0x7f) << 21)
+    at += 4
+    let scale = 0x10000000
+
+    for (let count = 4; count < 8; count++) {
       if (at >= limit) throw new DecoderError('Packet is too short')
 
       const byte = bytes[at++] ?? 0
-      if (count > 0 && byte === 0) {
-        throw new DecoderError('Varint is overlong')
-      }
+      if (byte === 0) throw new DecoderError('Varint is overlong')
 
       if (count === 7) {
         if (byte >= 0x80) throw new DecoderError('Varint is too long')
@@ -358,22 +439,70 @@ export class BrowserBinaryReader {
    */
   public string(prefix: PrefixSize = 2): string {
     const size = this.size(prefix)
-    const at = this.take(size)
     if (size === 0) return ''
 
+    const at = this.take(size)
     const end = at + size
     if (size <= 48) {
       const bytes = this.source
       let text = ''
+      let index = at
       let ascii = true
-      for (let index = at; index < end; index++) {
-        const byte = bytes[index] ?? 0
-        if (byte >= 0x80) {
+
+      while (index + 8 <= end) {
+        const byte0 = bytes[index] ?? 0
+        const byte1 = bytes[index + 1] ?? 0
+        const byte2 = bytes[index + 2] ?? 0
+        const byte3 = bytes[index + 3] ?? 0
+        const byte4 = bytes[index + 4] ?? 0
+        const byte5 = bytes[index + 5] ?? 0
+        const byte6 = bytes[index + 6] ?? 0
+        const byte7 = bytes[index + 7] ?? 0
+        if (
+          ((byte0 | byte1 | byte2 | byte3 | byte4 | byte5 | byte6 | byte7) &
+            0x80) !==
+          0
+        ) {
           ascii = false
           break
         }
 
-        text += String.fromCharCode(byte)
+        text += String.fromCharCode(
+          byte0,
+          byte1,
+          byte2,
+          byte3,
+          byte4,
+          byte5,
+          byte6,
+          byte7,
+        )
+        index += 8
+      }
+
+      if (ascii && index + 4 <= end) {
+        const byte0 = bytes[index] ?? 0
+        const byte1 = bytes[index + 1] ?? 0
+        const byte2 = bytes[index + 2] ?? 0
+        const byte3 = bytes[index + 3] ?? 0
+        if (((byte0 | byte1 | byte2 | byte3) & 0x80) !== 0) {
+          ascii = false
+        } else {
+          text += String.fromCharCode(byte0, byte1, byte2, byte3)
+          index += 4
+        }
+      }
+
+      if (ascii) {
+        for (; index < end; index++) {
+          const byte = bytes[index] ?? 0
+          if (byte >= 0x80) {
+            ascii = false
+            break
+          }
+
+          text += String.fromCharCode(byte)
+        }
       }
 
       if (ascii) return text

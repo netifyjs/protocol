@@ -97,6 +97,11 @@ export class JsonTable {
   private lastTyped: JsonEntry | null
 
   /**
+   * Readable entries by 32-bit FNV-1a ASCII name hash, null on collision
+   */
+  private readonly byHash: Map<number, JsonEntry | null>
+
+  /**
    * @param key property naming each packet's type
    * @param delimiter trailing frame delimiter byte
    * @param treeStyle leaf and unknown-field decoding style
@@ -124,6 +129,7 @@ export class JsonTable {
     this.lastFastNamed = null
     this.lastType = null
     this.lastTyped = null
+    this.byHash = new Map<number, JsonEntry | null>()
   }
 
   /**
@@ -169,7 +175,10 @@ export class JsonTable {
         ? JsonFormatter.compile<P>(this.key, name, type, this.runtimeBytes)
         : null,
     }
-    if (reads) this.names.set(name, entry)
+    if (reads) {
+      this.names.set(name, entry)
+      this.indexHash(entry)
+    }
 
     if (writes) {
       this.types.set(type, entry)
@@ -266,18 +275,38 @@ export class JsonTable {
 
       at = start + prefix.length
       let close = at
+      let hash = 0x811c9dc5
+      let ascii = true
       while (close < end) {
         const byte = bytes[close] ?? 0
         if (byte === 0x22) break
         if (byte === 0x5c || byte < 0x20) return null
+        if (byte >= 0x80) ascii = false
+        else hash = Math.imul(hash ^ byte, 0x01000193)
 
         close += 1
       }
 
       if (close >= end) return null
 
-      const name = this.runtimeBytes.utf8Slice(bytes, at, close)
-      entry = this.names.get(name) ?? null
+      entry = null
+      if (ascii) {
+        const candidate = this.byHash.get(hash >>> 0)
+        if (
+          candidate !== undefined &&
+          candidate !== null &&
+          start + candidate.tagBytes.length === close + 1 &&
+          JsonWire.matches(bytes, start, candidate.tagBytes)
+        ) {
+          entry = candidate
+        }
+      }
+
+      if (entry === null) {
+        const name = this.runtimeBytes.utf8Slice(bytes, at, close)
+        entry = this.names.get(name) ?? null
+      }
+
       if (entry !== null) {
         this.lastTagBytes = entry.tagBytes
         this.lastFastNamed = entry
@@ -316,5 +345,32 @@ export class JsonTable {
     }
 
     return null
+  }
+
+  /**
+   * Indexes a readable packet entry by its raw ASCII tag name hash
+   * @param entry registered packet entry
+   */
+  private indexHash(entry: JsonEntry): void {
+    const tagBytes = entry.tagBytes
+    const start = this.prefixBytes.length
+    const finish = tagBytes.length - 1
+    if (finish <= start) return
+
+    let hash = 0x811c9dc5
+    for (let index = start; index < finish; index++) {
+      const byte = tagBytes[index] ?? 0
+      if (byte >= 0x80 || byte === 0x5c || byte === 0x22 || byte < 0x20) return
+
+      hash = Math.imul(hash ^ byte, 0x01000193)
+    }
+
+    const key = hash >>> 0
+    if (this.byHash.has(key)) {
+      this.byHash.set(key, null)
+      return
+    }
+
+    this.byHash.set(key, entry)
   }
 }

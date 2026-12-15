@@ -351,7 +351,43 @@ export class TreeCompiler<P> {
       const min = String(field.min)
       const max = String(field.max)
       if (!field.whole) {
+        if (!field.narrowed && field.kind === 'float64') {
+          return `typeof ${value} === 'number' && Number.isFinite(${value})`
+        }
+
         return `typeof ${value} === 'number' && Number.isFinite(${value}) && ${value} >= ${min} && ${value} <= ${max}`
+      }
+
+      if (!field.narrowed) {
+        if (field.kind === 'uint8') {
+          return `typeof ${value} === 'number' && (${value} & 0xff) === ${value}`
+        }
+
+        if (field.kind === 'int8') {
+          return `typeof ${value} === 'number' && ((${value} << 24) >> 24) === ${value}`
+        }
+
+        if (field.kind === 'uint16') {
+          return `typeof ${value} === 'number' && (${value} & 0xffff) === ${value}`
+        }
+
+        if (field.kind === 'int16') {
+          return `typeof ${value} === 'number' && ((${value} << 16) >> 16) === ${value}`
+        }
+
+        if (field.kind === 'int32') {
+          return `typeof ${value} === 'number' && (${value} | 0) === ${value}`
+        }
+
+        if (field.kind === 'uint32') {
+          return `typeof ${value} === 'number' && (${value} >>> 0) === ${value}`
+        }
+
+        if (field.kind === 'varint') {
+          return `typeof ${value} === 'number' && Number.isSafeInteger(${value})`
+        }
+
+        return `typeof ${value} === 'number' && Number.isSafeInteger(${value}) && ${value} >= 0`
       }
 
       if (field.kind === 'uint32') {

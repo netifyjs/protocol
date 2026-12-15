@@ -59,11 +59,13 @@ export class BinaryFieldSizers {
    * @param field field descriptor
    * @param resolve nested shape compiler
    * @param cache wire value slot shared with the writer, or null
+   * @param seen nested packet classes already on the current walk
    */
   public static compile(
     field: FieldType<unknown>,
     resolve: ShapeResolver,
     cache: WireCache | null = null,
+    seen: Set<unknown> = new Set<unknown>(),
   ): number | Size {
     if (field instanceof NumberField) {
       return BinaryFieldInspector.widths[field.kind]
@@ -91,22 +93,28 @@ export class BinaryFieldSizers {
     }
 
     if (field instanceof ListField) {
-      return BinaryFieldSizers.list(field, resolve)
+      return BinaryFieldSizers.list(field, resolve, seen)
     }
 
     if (field instanceof SetField) {
-      return BinaryFieldSizers.set(field, resolve)
+      return BinaryFieldSizers.set(field, resolve, seen)
     }
 
     if (field instanceof OptionalField) {
-      const inner = BinaryFieldSizers.compile(field.inner, resolve)
+      const inner = BinaryFieldSizers.compile(field.inner, resolve, null, seen)
       return typeof inner === 'number'
         ? (value: unknown): number => (value === null ? 1 : 1 + inner)
         : (value: unknown): number => (value === null ? 1 : 1 + inner(value))
     }
 
     if (field instanceof NestedField) {
+      const recursive = seen.has(field.type)
+      if (!recursive) seen.add(field.type)
+
       const shape = resolve(field.type)
+      if (!recursive) seen.delete(field.type)
+      if (!recursive && shape.fixedOnly) return shape.fixed
+
       return (value: unknown): number => {
         if (typeof value !== 'object' || value === null) return 0
         if (BinaryFieldSizers.boundDepth >= BinaryFieldSizers.deepest) {
@@ -123,10 +131,16 @@ export class BinaryFieldSizers {
     }
 
     if (field instanceof LiteralField) return 0
-    if (TupleField.is(field)) return BinaryFieldSizers.tuple(field, resolve)
-    if (field instanceof MapField) return BinaryFieldSizers.map(field, resolve)
+    if (TupleField.is(field)) {
+      return BinaryFieldSizers.tuple(field, resolve, seen)
+    }
+
+    if (field instanceof MapField) {
+      return BinaryFieldSizers.map(field, resolve, seen)
+    }
+
     if (field instanceof UnionField) {
-      return BinaryFieldSizers.union(field, resolve)
+      return BinaryFieldSizers.union(field, resolve, seen)
     }
 
     if (DiscriminatedField.is(field)) {
@@ -134,11 +148,11 @@ export class BinaryFieldSizers {
     }
 
     if (FallbackField.is(field)) {
-      return BinaryFieldSizers.compile(field.inner, resolve)
+      return BinaryFieldSizers.compile(field.inner, resolve, null, seen)
     }
 
     if (TransformField.is(field)) {
-      return BinaryFieldSizers.transform(field, resolve, cache)
+      return BinaryFieldSizers.transform(field, resolve, cache, seen)
     }
 
     return Number.POSITIVE_INFINITY
@@ -148,9 +162,14 @@ export class BinaryFieldSizers {
    * Bounds a list from its count and items
    * @param field list field descriptor
    * @param resolve nested shape compiler
+   * @param seen nested packet classes already on the current walk
    */
-  private static list(field: ListField<unknown>, resolve: ShapeResolver): Size {
-    const item = BinaryFieldSizers.compile(field.item, resolve)
+  private static list(
+    field: ListField<unknown>,
+    resolve: ShapeResolver,
+    seen: Set<unknown>,
+  ): Size {
+    const item = BinaryFieldSizers.compile(field.item, resolve, null, seen)
     const prefix = field.prefix
 
     if (typeof item === 'number') {
@@ -171,9 +190,14 @@ export class BinaryFieldSizers {
    * Bounds a set from its count and items
    * @param field set field descriptor
    * @param resolve nested shape compiler
+   * @param seen nested packet classes already on the current walk
    */
-  private static set(field: SetField<unknown>, resolve: ShapeResolver): Size {
-    const item = BinaryFieldSizers.compile(field.item, resolve)
+  private static set(
+    field: SetField<unknown>,
+    resolve: ShapeResolver,
+    seen: Set<unknown>,
+  ): Size {
+    const item = BinaryFieldSizers.compile(field.item, resolve, null, seen)
     const prefix = field.prefix
 
     if (typeof item === 'number') {
@@ -194,13 +218,15 @@ export class BinaryFieldSizers {
    * Most bytes a tuple can take
    * @param field tuple field descriptor
    * @param resolve nested shape compiler
+   * @param seen nested packet classes already on the current walk
    */
   private static tuple(
     field: TupleField<readonly unknown[]>,
     resolve: ShapeResolver,
+    seen: Set<unknown>,
   ): number | Size {
     const items = field.items.map((item: FieldType<unknown>): number | Size =>
-      BinaryFieldSizers.compile(item, resolve),
+      BinaryFieldSizers.compile(item, resolve, null, seen),
     )
 
     let fixed = 0
@@ -226,14 +252,22 @@ export class BinaryFieldSizers {
    * Most bytes a map can take
    * @param field map field descriptor
    * @param resolve nested shape compiler
+   * @param seen nested packet classes already on the current walk
    */
   private static map(
     field: MapField<unknown, unknown>,
     resolve: ShapeResolver,
+    seen: Set<unknown>,
   ): Size {
-    const key = BinaryFieldSizers.compile(field.key, resolve)
-    const item = BinaryFieldSizers.compile(field.value, resolve)
+    const key = BinaryFieldSizers.compile(field.key, resolve, null, seen)
+    const item = BinaryFieldSizers.compile(field.value, resolve, null, seen)
     const prefix = field.prefix
+
+    if (typeof key === 'number' && typeof item === 'number') {
+      const pair = key + item
+      return (value: unknown): number =>
+        prefix + (value instanceof Map ? value.size * pair : 0)
+    }
 
     return (value: unknown): number => {
       if (!(value instanceof Map)) return prefix
@@ -252,14 +286,16 @@ export class BinaryFieldSizers {
    * Most bytes a union can take, its index included
    * @param field union field descriptor
    * @param resolve nested shape compiler
+   * @param seen nested packet classes already on the current walk
    */
   private static union(
     field: UnionField<unknown>,
     resolve: ShapeResolver,
+    seen: Set<unknown>,
   ): number | Size {
     const members = field.members.map(
       (member: FieldType<unknown>): number | Size =>
-        BinaryFieldSizers.compile(member, resolve),
+        BinaryFieldSizers.compile(member, resolve, null, seen),
     )
 
     if (
@@ -313,13 +349,15 @@ export class BinaryFieldSizers {
    * @param field transform field descriptor
    * @param resolve nested shape compiler
    * @param cache wire value slot shared with the writer, or null
+   * @param seen nested packet classes already on the current walk
    */
   private static transform(
     field: TransformField<unknown, unknown>,
     resolve: ShapeResolver,
     cache: WireCache | null,
+    seen: Set<unknown>,
   ): number | Size {
-    const inner = BinaryFieldSizers.compile(field.inner, resolve)
+    const inner = BinaryFieldSizers.compile(field.inner, resolve, null, seen)
     if (typeof inner === 'number') return inner
 
     return (value: unknown): number => {

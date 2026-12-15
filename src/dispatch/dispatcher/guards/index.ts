@@ -5,6 +5,7 @@ import {
   type GuardPlan,
 } from '../../../guard/table/index.ts'
 import type { Route } from '../../route/index.ts'
+import type { Session } from '../../session/client/index.ts'
 import type { ClassGuardPlan } from '../plan/index.ts'
 
 /**
@@ -85,7 +86,10 @@ export class RouteGuards {
       classGuards.length === 0
         ? methodGuards
         : [...classGuards, ...methodGuards]
-    if (guards.length === 0) return target.bind(handler)
+    if (guards.length === 0) {
+      return (session: Session, packet: unknown): unknown =>
+        target.call(handler, session, packet)
+    }
 
     return GuardChain.wrapBound(handler, target, guards)
   }

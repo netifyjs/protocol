@@ -48,8 +48,8 @@ export class JsonByteReader {
     const schema = type.schema
     const entries = schema.entries
     const maker = Packet.maker<P>(type)
-    const parameters: string[] = ['type', 'runtimeBytes']
-    const values: unknown[] = [type, runtimeBytes]
+    const parameters: string[] = ['type', 'runtimeBytes', 'pow10', 'Wire']
+    const values: unknown[] = [type, runtimeBytes, JsonWire.pow10, JsonWire]
     if (maker !== null) {
       parameters.push('make')
       values.push(maker)

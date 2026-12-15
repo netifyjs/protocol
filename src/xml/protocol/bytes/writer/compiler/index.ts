@@ -44,14 +44,20 @@ export class XmlWriteCompiler {
     type: SchemaType<P>,
   ): XmlFastBytes | null {
     const schema = type.schema
-    if (schema.rules.length > 0) return null
-
     const state = new XmlWriteState(
       ['Failure', 'plain', 'runtimeBytes'],
       [EncoderError, XmlShape.plain, XmlWriteCompiler.runtimeBytes],
     )
     const boundSteps: string[] = []
     const writeSteps: string[] = []
+
+    if (schema.rules.length > 0) {
+      state.bindWrite('schema', schema)
+      writeSteps.push(
+        'const reason = schema.breach(packet)',
+        'if (reason !== null) throw new Failure(reason)',
+      )
+    }
 
     const rootOpen = XmlScanner.textEncoder.encode(`<${name}>`)
     writeSteps.push(...state.emitStaticLiteral(rootOpen))
@@ -139,8 +145,6 @@ export class XmlWriteCompiler {
       if (entry === undefined) continue
 
       const field = entry.field
-      if (field.rules.length > 0) return null
-
       const key = Compiled.key(entry.name)
       const valueName = `${varPrefix}${String(index)}`
       const tagName = `${tagPrefix}${String(index)}`
@@ -172,6 +176,14 @@ export class XmlWriteCompiler {
           ...state.emitStaticLiteral(closeBytes),
           '}',
         )
+        if (field.rules.length > 0) {
+          const ruleParam = `rf_${tagName}`
+          state.bindWrite(ruleParam, field)
+          writeSteps.push(
+            `const rr_${tagName} = ${ruleParam}.breach(${valueName})`,
+            `if (rr_${tagName} !== null) throw new Failure(rr_${tagName})`,
+          )
+        }
       } else {
         const step = XmlWriteCompiler.emitValue(
           field,
@@ -217,8 +229,46 @@ export class XmlWriteCompiler {
     failReturn: string,
     state: XmlWriteState,
   ): XmlWritePlan | null {
-    if (field.rules.length > 0) return null
+    const plan = XmlWriteCompiler.emitBody(
+      field,
+      value,
+      tag,
+      sizeVar,
+      failReturn,
+      state,
+    )
+    if (plan === null || field.rules.length === 0) return plan
 
+    const ruleParam = `rf_${tag}`
+    state.bindWrite(ruleParam, field)
+    return {
+      fixed: plan.fixed,
+      bound: plan.bound,
+      write: [
+        ...plan.write,
+        `const rr_${tag} = ${ruleParam}.breach(${value})`,
+        `if (rr_${tag} !== null) throw new Failure(rr_${tag})`,
+      ],
+    }
+  }
+
+  /**
+   * Unwrapped bound and write statements for one XML field value, or null
+   * @param field what it holds
+   * @param value local variable holding the value
+   * @param tag suffix for helper variables
+   * @param sizeVar accumulator variable name for bound steps
+   * @param failReturn expression returned on escape fallback
+   * @param state compilation state
+   */
+  private static emitBody(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    sizeVar: string,
+    failReturn: string,
+    state: XmlWriteState,
+  ): XmlWritePlan | null {
     const scalar = XmlWriteScalars.emit(
       field,
       value,
@@ -259,8 +309,6 @@ export class XmlWriteCompiler {
       let helperId = state.helperIdFor(field.type)
       if (helperId === undefined) {
         const nestedSchema = field.type.schema
-        if (nestedSchema.rules.length > 0) return null
-
         helperId = state.allocateHelper(field.type)
         const boundName = `bn_${String(helperId)}`
         const writeName = `wn_${String(helperId)}`
@@ -273,8 +321,17 @@ export class XmlWriteCompiler {
         const nestedWriteSteps: string[] = [
           "if (typeof packet !== 'object' || packet === null) throw new Failure('Packet is invalid')",
           `if (depth >= ${String(XmlScanner.deepest)}) throw new Failure('Value is too deep')`,
-          'depth += 1',
         ]
+        if (nestedSchema.rules.length > 0) {
+          const schemaParam = `ns_${String(helperId)}`
+          state.bindWrite(schemaParam, nestedSchema)
+          nestedWriteSteps.push(
+            `const nr = ${schemaParam}.breach(packet)`,
+            'if (nr !== null) throw new Failure(nr)',
+          )
+        }
+
+        nestedWriteSteps.push('depth += 1')
 
         const nestedFixed = XmlWriteCompiler.emitEntries(
           nestedSchema.entries,

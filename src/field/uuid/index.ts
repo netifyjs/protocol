@@ -82,6 +82,71 @@ export class UuidField extends FieldType<string> {
   }
 
   /**
+   * Encodes a valid UUID string into 36 lowercase ASCII bytes at offset, false if invalid
+   * @param value UUID string
+   * @param target destination array
+   * @param offset first byte to write
+   */
+  public static writeText(
+    value: string,
+    target: Uint8Array,
+    offset: number,
+  ): boolean {
+    if (value.length !== UuidField.textLength) return false
+    if (
+      value.charCodeAt(8) !== 0x2d ||
+      value.charCodeAt(13) !== 0x2d ||
+      value.charCodeAt(18) !== 0x2d ||
+      value.charCodeAt(23) !== 0x2d
+    ) {
+      return false
+    }
+
+    const table = UuidField.hexValue
+    for (let index = 0; index < UuidField.textLength; index++) {
+      if (index === 8 || index === 13 || index === 18 || index === 23) {
+        target[offset + index] = 0x2d
+        continue
+      }
+
+      const code = value.charCodeAt(index)
+      if (code >= 128 || table[code] === -1) return false
+
+      target[offset + index] = code >= 65 && code <= 70 ? code + 32 : code
+    }
+
+    return true
+  }
+
+  /**
+   * Checks 36 raw UUID bytes, returning -1 if invalid, 0 if lowercase, or 1 if uppercase hex appears
+   * @param bytes source array
+   * @param offset first byte of the UUID text
+   */
+  public static checkTextBytes(bytes: Uint8Array, offset: number): number {
+    if (
+      bytes[offset + 8] !== 0x2d ||
+      bytes[offset + 13] !== 0x2d ||
+      bytes[offset + 18] !== 0x2d ||
+      bytes[offset + 23] !== 0x2d
+    ) {
+      return -1
+    }
+
+    const table = UuidField.hexValue
+    let hasUpper = 0
+    for (let index = 0; index < UuidField.textLength; index++) {
+      if (index === 8 || index === 13 || index === 18 || index === 23) continue
+
+      const code = bytes[offset + index] ?? 128
+      if (code >= 128 || table[code] === -1) return -1
+      if (code >= 65 && code <= 70) hasUpper = 1
+    }
+
+    return hasUpper
+  }
+
+  /**
    * Encodes a valid UUID string into 16 raw bytes at offset, false if invalid
    * @param value UUID string
    * @param target destination array

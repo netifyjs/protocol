@@ -1,6 +1,7 @@
 import type { Handler } from '../../../guard/chain/index.ts'
 import { Guards, type Guard } from '../../../guard/table/index.ts'
 import { Routes, type Keyed, type Route } from '../../route/index.ts'
+import type { BoundRoute } from '../bound/index.ts'
 import type { DiscoveredRoute } from '../discovered/index.ts'
 import { RouteGuards } from '../guards/index.ts'
 
@@ -15,24 +16,19 @@ export class RouteTable {
   public lastRouteName: string
 
   /**
-   * Handlers by packet class
+   * Handlers and names by packet class
    */
-  private readonly typed: Map<unknown, Handler>
+  private readonly typed: Map<unknown, BoundRoute>
 
   /**
-   * Handlers by packet class, then key
+   * Handlers and names by packet class, then key
    */
-  private readonly keyed: Map<unknown, Map<string | number, Handler>>
+  private readonly keyed: Map<unknown, Map<string | number, BoundRoute>>
 
   /**
    * Listeners by event class
    */
   private readonly events: Map<unknown, Handler[]>
-
-  /**
-   * Route names keyed by bound handler for middleware context
-   */
-  private readonly routeNames: Map<Handler, string>
 
   /**
    * Guard builder allocating labels and session meter slots
@@ -50,9 +46,9 @@ export class RouteTable {
   private lastType: unknown
 
   /**
-   * Keyed handlers of the last packet's class, or null
+   * Keyed routes of the last packet's class, or null
    */
-  private lastKeys: Map<string | number, Handler> | null
+  private lastKeys: Map<string | number, BoundRoute> | null
 
   /**
    * The handler of the last packet's class, or null
@@ -65,16 +61,6 @@ export class RouteTable {
   private lastTypedName: string
 
   /**
-   * Last matched keyed handler, or null
-   */
-  private lastKeyedBound: Handler | null
-
-  /**
-   * Route name of the last matched keyed handler
-   */
-  private lastKeyedName: string
-
-  /**
    * Starts with no registered routes or listeners
    */
   public constructor() {
@@ -84,13 +70,10 @@ export class RouteTable {
     this.lastTyped = null
     this.lastRouteName = ''
     this.lastTypedName = ''
-    this.lastKeyedBound = null
-    this.lastKeyedName = ''
 
     this.events = new Map<unknown, Handler[]>()
-    this.typed = new Map<unknown, Handler>()
-    this.keyed = new Map<unknown, Map<string | number, Handler>>()
-    this.routeNames = new Map<Handler, string>()
+    this.typed = new Map<unknown, BoundRoute>()
+    this.keyed = new Map<unknown, Map<string | number, BoundRoute>>()
     this.guards = new RouteGuards()
   }
 
@@ -160,10 +143,9 @@ export class RouteTable {
     if (!this.hasKeyed) {
       if (type !== this.lastType) {
         this.lastType = type
-        const bound = this.typed.get(type) ?? null
-        this.lastTyped = bound
-        this.lastRouteName =
-          bound === null ? '' : (this.routeNames.get(bound) ?? '')
+        const entry = this.typed.get(type) ?? null
+        this.lastTyped = entry === null ? null : entry.handler
+        this.lastRouteName = entry === null ? '' : entry.name
       }
 
       return this.lastTyped
@@ -172,22 +154,16 @@ export class RouteTable {
     if (type !== this.lastType) {
       this.lastType = type
       this.lastKeys = this.keyed.get(type) ?? null
-      const typed = this.typed.get(type) ?? null
-      this.lastTyped = typed
-      this.lastTypedName =
-        typed === null ? '' : (this.routeNames.get(typed) ?? '')
+      const entry = this.typed.get(type) ?? null
+      this.lastTyped = entry === null ? null : entry.handler
+      this.lastTypedName = entry === null ? '' : entry.name
     }
 
     if (this.lastKeys !== null) {
       const keyed = this.lastKeys.get((message as Keyed).route)
       if (keyed !== undefined) {
-        if (keyed !== this.lastKeyedBound) {
-          this.lastKeyedBound = keyed
-          this.lastKeyedName = this.routeNames.get(keyed) ?? ''
-        }
-
-        this.lastRouteName = this.lastKeyedName
-        return keyed
+        this.lastRouteName = keyed.name
+        return keyed.handler
       }
     }
 
@@ -249,17 +225,33 @@ export class RouteTable {
         throw new Error('Packet is already handled')
       }
 
-      this.routeNames.set(bound, base)
-      this.typed.set(route.type, bound)
+      this.typed.set(route.type, {
+        /**
+         * Wrapped route handler
+         */
+        handler: bound,
+        /**
+         * Route label for middleware context
+         */
+        name: base,
+      })
       return
     }
 
     const keys =
-      this.keyed.get(route.type) ?? new Map<string | number, Handler>()
+      this.keyed.get(route.type) ?? new Map<string | number, BoundRoute>()
     if (keys.has(route.key)) throw new Error('Packet is already handled')
 
-    this.routeNames.set(bound, `${base}:${String(route.key)}`)
-    keys.set(route.key, bound)
+    keys.set(route.key, {
+      /**
+       * Wrapped route handler
+       */
+      handler: bound,
+      /**
+       * Route label for middleware context
+       */
+      name: `${base}:${String(route.key)}`,
+    })
     this.keyed.set(route.type, keys)
     this.hasKeyed = true
   }
@@ -273,7 +265,5 @@ export class RouteTable {
     this.lastTyped = null
     this.lastRouteName = ''
     this.lastTypedName = ''
-    this.lastKeyedBound = null
-    this.lastKeyedName = ''
   }
 }

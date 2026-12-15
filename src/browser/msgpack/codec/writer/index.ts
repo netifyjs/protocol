@@ -228,43 +228,86 @@ export class BrowserMessagePackWriter {
    */
   private string(value: string): void {
     const length = value.length
-    if (this.at + 1 + length > this.maxFrameLength) {
+    if (length === 0) {
+      this.room(1)
+      this.bytes[this.at++] = 0xa0
+      return
+    }
+
+    const minHeader =
+      length < 0x20 ? 1 : length < 0x100 ? 2 : length < 0x10000 ? 3 : 5
+    if (this.at + minHeader + length > this.maxFrameLength) {
       throw new EncoderError('Frame is too large')
     }
 
     if (length <= 48) {
       const header = length < 0x20 ? 1 : 2
-      if (this.at + header + length <= this.maxFrameLength) {
-        this.room(header + length)
-        const bytes = this.bytes
-        const at = this.at
-        let ascii = true
-        for (let index = 0; index < length; index++) {
-          const code = value.charCodeAt(index)
-          if (code >= 0x80) {
-            ascii = false
-            break
-          }
-
-          bytes[at + header + index] = code
+      this.room(header + length)
+      const bytes = this.bytes
+      const at = this.at
+      let ascii = true
+      for (let index = 0; index < length; index++) {
+        const code = value.charCodeAt(index)
+        if (code >= 0x80) {
+          ascii = false
+          break
         }
 
-        if (ascii) {
-          this.header(length, header, 0xa0, 0xd9)
-          this.at = at + header + length
-          return
-        }
+        bytes[at + header + index] = code
+      }
+
+      if (ascii) {
+        this.header(length, header, 0xa0, 0xd9)
+        this.at = at + header + length
+        return
       }
     }
 
-    const encoded = BrowserMessagePackWriter.textEncoder.encode(value)
-    const size = encoded.length
-    const header = size < 0x20 ? 1 : size < 0x100 ? 2 : size < 0x10000 ? 3 : 5
-    this.room(header + size)
-
     const at = this.at
+    const maxBytes = length * 3
+    const reservedHeader =
+      maxBytes < 0x20 ? 1 : maxBytes < 0x100 ? 2 : maxBytes < 0x10000 ? 3 : 5
+    let offsetHeader =
+      at + reservedHeader + length <= this.maxFrameLength
+        ? reservedHeader
+        : minHeader
+    const available = Math.min(
+      at + offsetHeader + maxBytes,
+      this.maxFrameLength,
+    )
+    this.room(available - at)
+
+    let encoded = BrowserMessagePackWriter.textEncoder.encodeInto(
+      value,
+      this.bytes.subarray(at + offsetHeader, available),
+    )
+    if (encoded.read < length && offsetHeader > minHeader) {
+      offsetHeader = minHeader
+      encoded = BrowserMessagePackWriter.textEncoder.encodeInto(
+        value,
+        this.bytes.subarray(at + minHeader, this.maxFrameLength),
+      )
+    }
+
+    if (encoded.read < length) {
+      throw new EncoderError('Frame is too large')
+    }
+
+    const size = encoded.written
+    const header = size < 0x20 ? 1 : size < 0x100 ? 2 : size < 0x10000 ? 3 : 5
+    if (at + header + size > this.maxFrameLength) {
+      throw new EncoderError('Frame is too large')
+    }
+
+    if (header !== offsetHeader) {
+      this.bytes.copyWithin(
+        at + header,
+        at + offsetHeader,
+        at + offsetHeader + size,
+      )
+    }
+
     this.header(size, header, 0xa0, 0xd9)
-    this.bytes.set(encoded, at + header)
     this.at = at + header + size
   }
 

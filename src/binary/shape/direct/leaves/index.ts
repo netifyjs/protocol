@@ -73,6 +73,19 @@ export class DirectWriteLeaves {
       bindField()
       const check = `if (${DirectBits.numberCheck(field, value)}) throw new Failure(${owner}.refusal(${value}) ?? 'Number is invalid')`
       if (field.kind === 'float32') {
+        if (DirectBits.hostLittle) {
+          const wordVar = `fw_${tag}`
+          return fuse(
+            check,
+            [
+              `sf32[0] = ${value}`,
+              `const ${wordVar} = su32[0]`,
+              DirectBits.emitPutInteger('at', 4, wordVar, little),
+              'at += 4',
+            ].join('\n'),
+          )
+        }
+
         return fuse(
           check,
           [
@@ -84,6 +97,24 @@ export class DirectWriteLeaves {
       }
 
       if (field.kind === 'float64') {
+        if (DirectBits.hostLittle) {
+          const loVar = `fl_${tag}`
+          const hiVar = `fh_${tag}`
+          const put = little
+            ? `${DirectBits.emitPutInteger('at', 4, loVar, true)}\n${DirectBits.emitPutInteger('at + 4', 4, hiVar, true)}`
+            : `${DirectBits.emitPutInteger('at', 4, hiVar, false)}\n${DirectBits.emitPutInteger('at + 4', 4, loVar, false)}`
+          return fuse(
+            check,
+            [
+              `sf64[0] = ${value}`,
+              `const ${loVar} = su32[0]`,
+              `const ${hiVar} = su32[1]`,
+              put,
+              'at += 8',
+            ].join('\n'),
+          )
+        }
+
         return fuse(
           check,
           [
@@ -98,7 +129,13 @@ export class DirectWriteLeaves {
         return fuse(
           check,
           [
-            `if (${value} < 0x80) { target[at++] = ${value} } else {`,
+            `if (${value} < 0x80) { target[at++] = ${value} }`,
+            `else if (${value} < 0x4000) { target[at++] = (${value} & 0x7f) | 0x80; target[at++] = ${value} >>> 7 }`,
+            `else if (${value} < 0x100000000) {`,
+            `let vr_${tag} = ${value} >>> 0`,
+            `while (vr_${tag} > 0x7f) { target[at++] = (vr_${tag} & 0x7f) | 0x80; vr_${tag} >>>= 7 }`,
+            `target[at++] = vr_${tag}`,
+            '} else {',
             `let vr_${tag} = ${value}`,
             `while (vr_${tag} > 0x7f) { target[at++] = (vr_${tag} % 0x80) | 0x80; vr_${tag} = Math.floor(vr_${tag} / 0x80) }`,
             `target[at++] = vr_${tag}`,
@@ -111,8 +148,15 @@ export class DirectWriteLeaves {
         return fuse(
           check,
           [
-            `if (${value} >= -64 && ${value} <= 63) { target[at++] = ${value} < 0 ? -${value} * 2 - 1 : ${value} * 2 }`,
-            `else if (${value} >= -4503599627370496 && ${value} <= 4503599627370495) {`,
+            `if (${value} >= -64 && ${value} <= 63) { target[at++] = ((${value} << 1) ^ (${value} >> 31)) >>> 0 }`,
+            `else if (${value} >= -8192 && ${value} <= 8191) {`,
+            `const vr_${tag} = ((${value} << 1) ^ (${value} >> 31)) >>> 0`,
+            `target[at++] = (vr_${tag} & 0x7f) | 0x80; target[at++] = vr_${tag} >>> 7`,
+            `} else if (${value} >= -2147483648 && ${value} <= 2147483647) {`,
+            `let vr_${tag} = ((${value} << 1) ^ (${value} >> 31)) >>> 0`,
+            `while (vr_${tag} > 0x7f) { target[at++] = (vr_${tag} & 0x7f) | 0x80; vr_${tag} >>>= 7 }`,
+            `target[at++] = vr_${tag}`,
+            `} else if (${value} >= -4503599627370496 && ${value} <= 4503599627370495) {`,
             `let vr_${tag} = ${value} < 0 ? -${value} * 2 - 1 : ${value} * 2`,
             `while (vr_${tag} > 0x7f) { target[at++] = (vr_${tag} % 0x80) | 0x80; vr_${tag} = Math.floor(vr_${tag} / 0x80) }`,
             `target[at++] = vr_${tag}`,
@@ -138,8 +182,27 @@ export class DirectWriteLeaves {
       bindField()
       const min = `${String(field.min)}n`
       const max = `${String(field.max)}n`
+      const check = `if (typeof ${value} !== 'bigint' || ${value} < ${min} || ${value} > ${max}) throw new Failure(${owner}.refusal(${value}) ?? 'Number is invalid')`
+      if (DirectBits.hostLittle) {
+        const loVar = `bl_${tag}`
+        const hiVar = `bh_${tag}`
+        const put = little
+          ? `${DirectBits.emitPutInteger('at', 4, loVar, true)}\n${DirectBits.emitPutInteger('at + 4', 4, hiVar, true)}`
+          : `${DirectBits.emitPutInteger('at', 4, hiVar, false)}\n${DirectBits.emitPutInteger('at + 4', 4, loVar, false)}`
+        return fuse(
+          check,
+          [
+            `${field.kind === 'int64' ? 'si64[0]' : 'su64[0]'} = ${value}`,
+            `const ${loVar} = su32[0]`,
+            `const ${hiVar} = su32[1]`,
+            put,
+            'at += 8',
+          ].join('\n'),
+        )
+      }
+
       return fuse(
-        `if (typeof ${value} !== 'bigint' || ${value} < ${min} || ${value} > ${max}) throw new Failure(${owner}.refusal(${value}) ?? 'Number is invalid')`,
+        check,
         [
           `sv.${field.kind === 'int64' ? 'setBigInt64' : 'setBigUint64'}(0, ${value}, ${String(little)})`,
           'target[at] = sb[0]; target[at + 1] = sb[1]; target[at + 2] = sb[2]; target[at + 3] = sb[3]; target[at + 4] = sb[4]; target[at + 5] = sb[5]; target[at + 6] = sb[6]; target[at + 7] = sb[7]',
@@ -151,10 +214,14 @@ export class DirectWriteLeaves {
     if (field instanceof QuantizedField) {
       bindField()
       const rawVar = `qw_${tag}`
+      const min = String(field.min)
+      const step = String(field.precision)
+      const steps = String(field.steps)
       return fuse(
         `if (typeof ${value} !== 'number' || !Number.isFinite(${value})) throw new Failure(${owner}.refusal(${value}) ?? 'Number is invalid')`,
         [
-          `const ${rawVar} = ${owner}.pack(${value})`,
+          `const qi_${tag} = Math.round((${value} - (${min})) / ${step})`,
+          `const ${rawVar} = qi_${tag} < 0 ? 0 : qi_${tag} > ${steps} ? ${steps} : qi_${tag}`,
           DirectBits.emitPutInteger('at', field.width, rawVar, little),
           `at += ${String(field.width)}`,
         ].join('\n'),

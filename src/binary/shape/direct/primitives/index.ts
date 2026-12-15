@@ -1,3 +1,6 @@
+import { Runtime } from '@netifyjs/netify'
+
+import { Compiled } from '../../../../compiled/index.ts'
 import type { FieldType } from '../../../../field/base/index.ts'
 import { BigIntField } from '../../../../field/bigint/index.ts'
 import { BooleanField } from '../../../../field/boolean/index.ts'
@@ -69,11 +72,19 @@ export class DirectReadPrimitives {
           )
         }
 
-        lines.push(
-          'sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]',
-          `const ${value} = sv.getFloat32(0, ${String(little)})`,
-          'at += 4',
-        )
+        if (DirectBits.hostLittle) {
+          const word = little
+            ? 'bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16) | (bytes[at + 3] << 24)'
+            : '(bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]'
+          lines.push(`su32[0] = ${word}`, `const ${value} = sf32[0]`, 'at += 4')
+        } else {
+          lines.push(
+            'sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]',
+            `const ${value} = sv.getFloat32(0, ${String(little)})`,
+            'at += 4',
+          )
+        }
+
         read = lines.join('\n')
       } else if (field.kind === 'float64') {
         const lines: string[] = []
@@ -83,11 +94,28 @@ export class DirectReadPrimitives {
           )
         }
 
-        lines.push(
-          'sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]',
-          `const ${value} = sv.getFloat64(0, ${String(little)})`,
-          'at += 8',
-        )
+        if (DirectBits.hostLittle) {
+          if (little) {
+            lines.push(
+              'su32[0] = bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16) | (bytes[at + 3] << 24)',
+              'su32[1] = bytes[at + 4] | (bytes[at + 5] << 8) | (bytes[at + 6] << 16) | (bytes[at + 7] << 24)',
+            )
+          } else {
+            lines.push(
+              'su32[1] = (bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]',
+              'su32[0] = (bytes[at + 4] << 24) | (bytes[at + 5] << 16) | (bytes[at + 6] << 8) | bytes[at + 7]',
+            )
+          }
+
+          lines.push(`const ${value} = sf64[0]`, 'at += 8')
+        } else {
+          lines.push(
+            'sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]',
+            `const ${value} = sv.getFloat64(0, ${String(little)})`,
+            'at += 8',
+          )
+        }
+
         read = lines.join('\n')
       } else if (field.kind === 'varuint') {
         read = [
@@ -95,16 +123,40 @@ export class DirectReadPrimitives {
           `let ${value} = bytes[at++]`,
           `if (${value} >= 0x80) {`,
           `${value} &= 0x7f`,
-          `let sc_${tag} = 0x80`,
-          `for (let c_${tag} = 1; ; c_${tag}++) {`,
+          "if (at >= end) throw new Failure('Packet is too short')",
+          `let b_${tag} = bytes[at++]`,
+          `if (b_${tag} === 0) throw new Failure('Varint is overlong')`,
+          `if (b_${tag} < 0x80) {`,
+          `${value} |= b_${tag} << 7`,
+          '} else {',
+          `${value} |= (b_${tag} & 0x7f) << 7`,
+          "if (at >= end) throw new Failure('Packet is too short')",
+          `b_${tag} = bytes[at++]`,
+          `if (b_${tag} === 0) throw new Failure('Varint is overlong')`,
+          `if (b_${tag} < 0x80) {`,
+          `${value} |= b_${tag} << 14`,
+          '} else {',
+          `${value} |= (b_${tag} & 0x7f) << 14`,
+          "if (at >= end) throw new Failure('Packet is too short')",
+          `b_${tag} = bytes[at++]`,
+          `if (b_${tag} === 0) throw new Failure('Varint is overlong')`,
+          `if (b_${tag} < 0x80) {`,
+          `${value} |= b_${tag} << 21`,
+          '} else {',
+          `${value} |= (b_${tag} & 0x7f) << 21`,
+          `let sc_${tag} = 0x10000000`,
+          `for (let c_${tag} = 4; ; c_${tag}++) {`,
           `if (c_${tag} >= 8) throw new Failure('Varint is too long')`,
           "if (at >= end) throw new Failure('Packet is too short')",
-          `const b_${tag} = bytes[at++]`,
+          `b_${tag} = bytes[at++]`,
           `if (b_${tag} === 0) throw new Failure('Varint is overlong')`,
           `if (c_${tag} === 7 && b_${tag} > 0x0f && b_${tag} < 0x80) throw new Failure('Varint is too large')`,
           `${value} += (b_${tag} & 0x7f) * sc_${tag}`,
           `if (b_${tag} < 0x80) break`,
           `sc_${tag} *= 0x80`,
+          '}',
+          '}',
+          '}',
           '}',
           '}',
         ].join('\n')
@@ -114,15 +166,39 @@ export class DirectReadPrimitives {
           `let vr_${tag} = bytes[at++]`,
           `let ${value}`,
           `if (vr_${tag} < 0x80) {`,
-          `${value} = (vr_${tag} & 1) === 0 ? vr_${tag} >>> 1 : -((vr_${tag} + 1) >>> 1)`,
+          `${value} = (vr_${tag} >>> 1) ^ -(vr_${tag} & 1)`,
           '} else {',
           `vr_${tag} &= 0x7f`,
-          `let sc_${tag} = 0x80`,
+          "if (at >= end) throw new Failure('Packet is too short')",
+          `let b_${tag} = bytes[at++]`,
+          `if (b_${tag} === 0) throw new Failure('Varint is overlong')`,
+          `if (b_${tag} < 0x80) {`,
+          `vr_${tag} |= b_${tag} << 7`,
+          `${value} = (vr_${tag} >>> 1) ^ -(vr_${tag} & 1)`,
+          '} else {',
+          `vr_${tag} |= (b_${tag} & 0x7f) << 7`,
+          "if (at >= end) throw new Failure('Packet is too short')",
+          `b_${tag} = bytes[at++]`,
+          `if (b_${tag} === 0) throw new Failure('Varint is overlong')`,
+          `if (b_${tag} < 0x80) {`,
+          `vr_${tag} |= b_${tag} << 14`,
+          `${value} = (vr_${tag} >>> 1) ^ -(vr_${tag} & 1)`,
+          '} else {',
+          `vr_${tag} |= (b_${tag} & 0x7f) << 14`,
+          "if (at >= end) throw new Failure('Packet is too short')",
+          `b_${tag} = bytes[at++]`,
+          `if (b_${tag} === 0) throw new Failure('Varint is overlong')`,
+          `if (b_${tag} < 0x80) {`,
+          `vr_${tag} |= b_${tag} << 21`,
+          `${value} = (vr_${tag} >>> 1) ^ -(vr_${tag} & 1)`,
+          '} else {',
+          `vr_${tag} |= (b_${tag} & 0x7f) << 21`,
+          `let sc_${tag} = 0x10000000`,
           `let hi_${tag} = false`,
-          `for (let c_${tag} = 1; ; c_${tag}++) {`,
+          `for (let c_${tag} = 4; ; c_${tag}++) {`,
           `if (c_${tag} >= 8) throw new Failure('Varint is too long')`,
           "if (at >= end) throw new Failure('Packet is too short')",
-          `const b_${tag} = bytes[at++]`,
+          `b_${tag} = bytes[at++]`,
           `if (b_${tag} === 0) throw new Failure('Varint is overlong')`,
           `if (c_${tag} === 7) {`,
           `if (b_${tag} >= 0x80) throw new Failure('Varint is too long')`,
@@ -140,6 +216,9 @@ export class DirectReadPrimitives {
           '}',
           `if (!hi_${tag}) ${value} = vr_${tag} % 2 === 0 ? vr_${tag} / 2 : -(vr_${tag} + 1) / 2`,
           '}',
+          '}',
+          '}',
+          '}',
         ].join('\n')
       } else {
         read = DirectBits.emitReadInteger(field.kind, value, little, checked)
@@ -151,7 +230,9 @@ export class DirectReadPrimitives {
       bindField()
       const guard = field.whole
         ? `${value} < ${String(field.min)} || ${value} > ${String(field.max)}`
-        : `!Number.isFinite(${value}) || ${value} < ${String(field.min)} || ${value} > ${String(field.max)}`
+        : field.narrowed
+          ? `!Number.isFinite(${value}) || ${value} < ${String(field.min)} || ${value} > ${String(field.max)}`
+          : `!Number.isFinite(${value})`
       return appendRule(
         `${read}\nif (${guard}) throw new Failure(${owner}.refusal(${value}) ?? 'Number is out of range')`,
       )
@@ -163,11 +244,31 @@ export class DirectReadPrimitives {
         lines.push("if (at + 8 > end) throw new Failure('Packet is too short')")
       }
 
-      lines.push(
-        'sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]',
-        `const ${value} = sv.${field.kind === 'int64' ? 'getBigInt64' : 'getBigUint64'}(0, ${String(little)})`,
-        'at += 8',
-      )
+      if (DirectBits.hostLittle) {
+        if (little) {
+          lines.push(
+            'su32[0] = bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16) | (bytes[at + 3] << 24)',
+            'su32[1] = bytes[at + 4] | (bytes[at + 5] << 8) | (bytes[at + 6] << 16) | (bytes[at + 7] << 24)',
+          )
+        } else {
+          lines.push(
+            'su32[1] = (bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]',
+            'su32[0] = (bytes[at + 4] << 24) | (bytes[at + 5] << 16) | (bytes[at + 6] << 8) | bytes[at + 7]',
+          )
+        }
+
+        lines.push(
+          `const ${value} = ${field.kind === 'int64' ? 'si64[0]' : 'su64[0]'}`,
+          'at += 8',
+        )
+      } else {
+        lines.push(
+          'sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]',
+          `const ${value} = sv.${field.kind === 'int64' ? 'getBigInt64' : 'getBigUint64'}(0, ${String(little)})`,
+          'at += 8',
+        )
+      }
+
       const read = lines.join('\n')
       if (!field.ruled) return read
 
@@ -178,8 +279,10 @@ export class DirectReadPrimitives {
     }
 
     if (field instanceof QuantizedField) {
-      bindField()
       const rawVar = `qr_${tag}`
+      const min = String(field.min)
+      const max = String(field.max)
+      const step = String(field.precision)
       const lines = [
         DirectBits.emitReadPrefix(field.width, rawVar, little, checked),
       ]
@@ -190,7 +293,10 @@ export class DirectReadPrimitives {
         )
       }
 
-      lines.push(`const ${value} = ${owner}.unpack(${rawVar})`)
+      lines.push(
+        `const qv_${tag} = ${min} + ${rawVar} * ${step}`,
+        `const ${value} = qv_${tag} < ${min} ? ${min} : qv_${tag} > ${max} ? ${max} : qv_${tag}`,
+      )
       return appendRule(lines.join('\n'))
     }
 
@@ -290,7 +396,6 @@ export class DirectReadPrimitives {
     }
 
     if (FlagsField.is(field)) {
-      bindField()
       const maskVar = `fm_${tag}`
       const lines = [
         DirectBits.emitReadPrefix(field.width, maskVar, little, checked),
@@ -301,7 +406,11 @@ export class DirectReadPrimitives {
         )
       }
 
-      lines.push(`const ${value} = ${owner}.unpack(${maskVar})`)
+      const props = field.names.map((name: string, index: number): string => {
+        const bit = String((1 << index) >>> 0)
+        return `${Compiled.key(name)}: (${maskVar} & ${bit}) !== 0`
+      })
+      lines.push(`const ${value} = { ${props.join(', ')} }`)
       return appendRule(lines.join('\n'))
     }
 
@@ -346,7 +455,9 @@ export class DirectReadPrimitives {
       }
 
       lines.push(
-        `const ${value} = runtimeBytes.utf8Slice(bytes, at, at + ${lengthVar})`,
+        Runtime.isBun
+          ? `const ${value} = ${lengthVar} === 0 ? '' : Shape.runtimeBytes.utf8Slice(bytes, at, at + ${lengthVar})`
+          : `const ${value} = ${lengthVar} === 0 ? '' : Shape.readUtf8(bytes, at, ${lengthVar})`,
         `at += ${lengthVar}`,
       )
       const checks: string[] = []
