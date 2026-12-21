@@ -1,3 +1,5 @@
+import type { Logger } from '@netifyjs/netify'
+
 /**
  * Settings for signed session resumption and outbound replay buffering
  */
@@ -33,4 +35,9 @@ export type SessionResumeOptions<U = unknown> = {
    * @param sessionId identifier of the expired session
    */
   readonly onExpire?: (user: U | null, sessionId: string) => void
+
+  /**
+   * Hears about failed expiry callbacks, the console by default
+   */
+  readonly logger?: Logger
 }

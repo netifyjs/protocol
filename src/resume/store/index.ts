@@ -1,3 +1,5 @@
+import type { Logger } from '@netifyjs/netify'
+
 import type { GroupMembership, Session } from '../../dispatch/session/index.ts'
 import { ResumeEntry } from '../entry/index.ts'
 import { ResumeExpiry } from '../expiry/index.ts'
@@ -12,6 +14,11 @@ export class ResumeStore<U = unknown> {
    */
   private readonly onExpire:
     ((user: U | null, sessionId: string) => void) | null
+
+  /**
+   * Hears about failed expiry callbacks
+   */
+  private readonly logger: Logger
 
   /**
    * Active and parked entries indexed by session identifier
@@ -36,12 +43,15 @@ export class ResumeStore<U = unknown> {
   /**
    * @param onExpire optional callback fired on expiry, or null
    * @param onDisconnect parks a session on close
+   * @param logger hears about failed expiry callbacks
    */
   public constructor(
     onExpire: ((user: U | null, sessionId: string) => void) | null,
     onDisconnect: (session: Session<U>) => void,
+    logger: Logger,
   ) {
     this.onExpire = onExpire
+    this.logger = logger
     this.byId = new Map<string, ResumeEntry<U>>()
     this.bySession = new Map<Session<U>, ResumeEntry<U>>()
     this.expiry = new ResumeExpiry<U>(
@@ -223,7 +233,7 @@ export class ResumeStore<U = unknown> {
   }
 
   /**
-   * Calls the expiry hook and ignores errors
+   * Calls the expiry hook and logs what it throws
    * @param entry expired parked entry
    */
   private notifyExpire(entry: ResumeEntry<U>): void {
@@ -231,8 +241,8 @@ export class ResumeStore<U = unknown> {
 
     try {
       this.onExpire(entry.user, entry.id)
-    } catch {
-      return
+    } catch (err) {
+      this.logger.warn({ err }, 'Expiry callback failed')
     }
   }
 }
