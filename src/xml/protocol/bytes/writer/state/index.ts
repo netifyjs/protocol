@@ -1,3 +1,10 @@
+import type { FieldType } from '../../../../../field/base/index.ts'
+import type { TransformField } from '../../../../../field/transform/index.ts'
+import type { UnionField } from '../../../../../field/union/index.ts'
+import { Stash } from '../../../../../stash/index.ts'
+import type { TreeFields } from '../../../../../tree/index.ts'
+import type { XmlWritePlan } from '../plan/index.ts'
+
 /**
  * Shared compilation state for a direct XML byte sizer and writer
  * @class
@@ -49,10 +56,30 @@ export class XmlWriteState {
   private nextChunk: number
 
   /**
+   * Plain writers for values with no byte writer
+   */
+  public readonly fields: TreeFields
+
+  /**
+   * Carries values from the bound to the write
+   */
+  private readonly stash: Stash
+
+  /**
+   * Whether any field uses the stash
+   */
+  private stashes: boolean
+
+  /**
    * @param writeParameters initial bound write parameter names
    * @param writeValues initial bound write parameter values
+   * @param fields plain writers for values with no byte writer
    */
-  public constructor(writeParameters: string[], writeValues: unknown[]) {
+  public constructor(
+    writeParameters: string[],
+    writeValues: unknown[],
+    fields: TreeFields,
+  ) {
     this.boundParameters = []
     this.boundValues = []
     this.boundHelpers = []
@@ -62,6 +89,186 @@ export class XmlWriteState {
     this.helperIds = new Map<unknown, number>()
     this.nextHelper = 0
     this.nextChunk = 0
+    this.fields = fields
+    this.stash = new Stash()
+    this.stashes = false
+  }
+
+  /**
+   * Binds a value into both functions
+   * @param name parameter name
+   * @param value what it holds
+   */
+  public bindBoth(name: string, value: unknown): void {
+    this.boundParameters.push(name)
+    this.boundValues.push(value)
+    this.bindWrite(name, value)
+  }
+
+  /**
+   * Adds a field's own rules to the end of its write
+   * @param field what it holds
+   * @param value local variable holding it
+   * @param tag suffix for helper variables
+   * @param plan how it's written
+   */
+  public ruled(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    plan: XmlWritePlan,
+  ): XmlWritePlan {
+    if (field.rules.length === 0) return plan
+
+    const ruleParam = `rf_${tag}`
+    this.bindWrite(ruleParam, field)
+    return {
+      fixed: plan.fixed,
+      bound: plan.bound,
+      write: [
+        ...plan.write,
+        `const rr_${tag} = ${ruleParam}.breach(${value})`,
+        `if (rr_${tag} !== null) throw new Failure(rr_${tag})`,
+      ],
+    }
+  }
+
+  /**
+   * Encodes a value once and plans around its wire form
+   * @param field the transform field
+   * @param value local variable holding it
+   * @param tag suffix for helper variables
+   * @param emit plans the wire value
+   */
+  public encoded(
+    field: TransformField<unknown, unknown>,
+    value: string,
+    tag: string,
+    emit: (wire: string) => XmlWritePlan,
+  ): XmlWritePlan {
+    const wire = `tw_${tag}`
+    const owner = `tr_${tag}`
+    this.boundParameters.push(owner)
+    this.boundValues.push(field)
+    this.stashes = true
+
+    const inner = emit(wire)
+    return {
+      fixed: inner.fixed,
+      bound: [
+        `let ${wire}`,
+        `try { ${wire} = ${owner}.encode(${value}) } catch { return -1 }`,
+        `stash.push(${wire})`,
+        ...inner.bound,
+      ],
+      write: [`const ${wire} = stash[taken++]`, ...inner.write],
+    }
+  }
+
+  /**
+   * Picks a union member once and plans around its index
+   * @param field the union field
+   * @param value local variable holding it
+   * @param tag suffix for helper variables
+   * @param sizeVar running size in the bound
+   * @param plans each member in order
+   */
+  public picked(
+    field: UnionField<unknown>,
+    value: string,
+    tag: string,
+    sizeVar: string,
+    plans: readonly XmlWritePlan[],
+  ): XmlWritePlan {
+    const owner = `uo_${tag}`
+    this.boundParameters.push(owner)
+    this.boundValues.push(field)
+    this.stashes = true
+
+    return {
+      fixed: 0,
+      bound: [
+        `const up_${tag} = ${owner}.candidate(${value})`,
+        `stash.push(up_${tag})`,
+        `switch (up_${tag}) {`,
+        ...plans.flatMap((plan: XmlWritePlan, index: number): string[] => [
+          `case ${String(index)}: {`,
+          `${sizeVar} += ${String(plan.fixed)}`,
+          ...plan.bound,
+          'break',
+          '}',
+        ]),
+        'default: return -1',
+        '}',
+      ],
+      write: [
+        'switch (stash[taken++]) {',
+        ...plans.flatMap((plan: XmlWritePlan, index: number): string[] => [
+          `case ${String(index)}: {`,
+          ...plan.write,
+          'break',
+          '}',
+        ]),
+        '}',
+      ],
+    }
+  }
+
+  /**
+   * Plans a value that a function turns into text
+   * @param print makes the text, or throws
+   * @param value local variable holding it
+   * @param tag suffix for helper variables
+   * @param sizeVar running size in the bound
+   */
+  public text(
+    print: (value: unknown, depth: number) => string,
+    value: string,
+    tag: string,
+    sizeVar: string,
+  ): XmlWritePlan {
+    const printParam = `il_${tag}`
+    const text = `is_${tag}`
+    this.boundParameters.push(printParam)
+    this.boundValues.push(print)
+    this.stashes = true
+
+    return {
+      fixed: 0,
+      bound: [
+        `let ${text}`,
+        `try { ${text} = ${printParam}(${value}, depth) } catch { return -1 }`,
+        `stash.push(${text})`,
+        `${sizeVar} += 3 * ${text}.length`,
+      ],
+      write: [
+        `const ${text} = stash[taken++]`,
+        `if (${text}.length > 0) at += runtimeBytes.utf8Write(target, ${text}, at, 3 * ${text}.length)`,
+      ],
+    }
+  }
+
+  /**
+   * Hands the stash to both functions if any field uses it
+   * @param boundPreamble lines at the top of the bound
+   * @param boundSteps lines of the bound
+   * @param writePreamble lines at the top of the write
+   */
+  public share(
+    boundPreamble: string[],
+    boundSteps: string[],
+    writePreamble: string[],
+  ): void {
+    if (!this.stashes) return
+
+    this.bindBoth('held', this.stash)
+    boundPreamble.push('const stash = []')
+    boundSteps.push('held.keep(packet, stash)')
+    writePreamble.push(
+      'const stash = held.take(packet)',
+      'if (stash === null) return -1',
+      'let taken = 0',
+    )
   }
 
   /**

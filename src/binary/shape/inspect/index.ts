@@ -277,6 +277,145 @@ export class BinaryFieldInspector {
   }
 
   /**
+   * Most bytes a field can take, or null
+   * @param field any field
+   * @param seen nested packet classes already on the current walk
+   */
+  public static most(
+    field: FieldType<unknown>,
+    seen: Set<unknown> = new Set<unknown>(),
+  ): number | null {
+    if (field instanceof NumberField) {
+      return BinaryFieldInspector.widths[field.kind]
+    }
+
+    if (field instanceof QuantizedField) return field.width
+    if (field instanceof BigIntField) return 8
+    if (field instanceof BooleanField) return 1
+    if (field instanceof UuidField) return UuidField.byteLength
+    if (FlagsField.is(field)) return field.width
+    if (field instanceof DateField) return 8
+    if (ChoiceField.is(field)) return field.width
+    if (field instanceof LiteralField) return 0
+    if (field instanceof BytesField) return field.fixed
+    if (FallbackField.is(field) || TransformField.is(field)) {
+      return BinaryFieldInspector.most(field.inner, seen)
+    }
+
+    if (TupleField.is(field)) {
+      return BinaryFieldInspector.total(field.items, seen)
+    }
+
+    if (field instanceof UnionField) {
+      let widest = 0
+      for (const member of field.members) {
+        const size = BinaryFieldInspector.most(member, seen)
+        if (size === null) return null
+        if (size > widest) widest = size
+      }
+
+      return 1 + widest
+    }
+
+    if (field instanceof NestedField) {
+      if (seen.has(field.type)) return null
+
+      seen.add(field.type)
+      const total = BinaryFieldInspector.total(
+        field.type.schema.entries.map(
+          (entry: SchemaEntry): FieldType<unknown> => entry.field,
+        ),
+        seen,
+      )
+      seen.delete(field.type)
+      return total
+    }
+
+    return null
+  }
+
+  /**
+   * Whether sizing a value works out something its writer needs
+   * @param field any field
+   */
+  public static carried(field: FieldType<unknown>): boolean {
+    if (field instanceof JsonField || field instanceof CustomField) return true
+    if (!TransformField.is(field) && !(field instanceof UnionField)) {
+      return false
+    }
+
+    return BinaryFieldInspector.most(field) === null
+  }
+
+  /**
+   * Whether anything inside a packet is carried from sizing to writing
+   * @param type packet class
+   * @param seen packet classes already looked at
+   */
+  public static carries(
+    type: SchemaType<unknown>,
+    seen: Set<unknown> = new Set<unknown>(),
+  ): boolean {
+    if (seen.has(type)) return false
+
+    seen.add(type)
+    return type.schema.entries.some((entry: SchemaEntry): boolean =>
+      BinaryFieldInspector.carriesIn(entry.field, seen),
+    )
+  }
+
+  /**
+   * Whether a field or anything inside it is carried
+   * @param field any field
+   * @param seen packet classes already looked at
+   */
+  private static carriesIn(
+    field: FieldType<unknown>,
+    seen: Set<unknown>,
+  ): boolean {
+    if (BinaryFieldInspector.carried(field)) return true
+    if (field instanceof NestedField) {
+      return BinaryFieldInspector.carries(field.type, seen)
+    }
+
+    if (DiscriminatedField.is(field)) {
+      return field.entries.some((entry: DiscriminatedEntry): boolean =>
+        BinaryFieldInspector.carries(entry.type, seen),
+      )
+    }
+
+    const inside =
+      field instanceof ListField || field instanceof SetField
+        ? [field.item]
+        : field instanceof OptionalField
+          ? [field.inner]
+          : (BinaryFieldInspector.inside(field) ?? [])
+    return inside.some((each: FieldType<unknown>): boolean =>
+      BinaryFieldInspector.carriesIn(each, seen),
+    )
+  }
+
+  /**
+   * Most bytes several fields take together, or null
+   * @param fields fields in wire order
+   * @param seen nested packet classes already on the current walk
+   */
+  private static total(
+    fields: readonly FieldType<unknown>[],
+    seen: Set<unknown>,
+  ): number | null {
+    let total = 0
+    for (const field of fields) {
+      const size = BinaryFieldInspector.most(field, seen)
+      if (size === null) return null
+
+      total += size
+    }
+
+    return total
+  }
+
+  /**
    * Fewest bytes a field takes on the wire
    * @param field field descriptor
    * @param seen packets being counted further out

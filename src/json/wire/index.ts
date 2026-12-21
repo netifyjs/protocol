@@ -39,6 +39,37 @@ export class JsonWire {
   }
 
   /**
+   * Index just past a value's last byte, or -1
+   * @param bytes backing array
+   * @param start first byte of the value
+   * @param end index just past the packet
+   */
+  public static skip(bytes: Uint8Array, start: number, end: number): number {
+    let depth = 0
+    let at = start
+
+    while (at < end) {
+      const byte = bytes[at] ?? 0
+      if (byte === 0x22) {
+        at += 1
+        while (at < end && bytes[at] !== 0x22) at += bytes[at] === 0x5c ? 2 : 1
+        if (at >= end) return -1
+      } else if (byte === 0x5b || byte === 0x7b) {
+        depth += 1
+      } else if (byte === 0x5d || byte === 0x7d) {
+        if (depth === 0) return at
+        depth -= 1
+      } else if (byte === 0x2c && depth === 0) {
+        return at
+      }
+
+      at += 1
+    }
+
+    return -1
+  }
+
+  /**
    * Encodes a constant string as UTF-8 bytes
    * @param text string to encode
    */

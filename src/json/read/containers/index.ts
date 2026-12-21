@@ -1,5 +1,7 @@
 import type { FieldType } from '../../../field/base/index.ts'
 import { ChoiceField } from '../../../field/choice/index.ts'
+import { DiscriminatedField } from '../../../field/discriminated/index.ts'
+import { FallbackField } from '../../../field/fallback/index.ts'
 import { ListField } from '../../../field/list/index.ts'
 import { MapField } from '../../../field/map/index.ts'
 import { NestedField } from '../../../field/nested/index.ts'
@@ -7,6 +9,7 @@ import { NumberField } from '../../../field/number/index.ts'
 import { OptionalField } from '../../../field/optional/index.ts'
 import { SetField } from '../../../field/set/index.ts'
 import { TextField } from '../../../field/text/index.ts'
+import { TransformField } from '../../../field/transform/index.ts'
 import { TupleField } from '../../../field/tuple/index.ts'
 import { UuidField } from '../../../field/uuid/index.ts'
 import { JsonWire } from '../../wire/index.ts'
@@ -14,6 +17,7 @@ import type { JsonReadContext } from '../context/index.ts'
 import type { ReadEmitter } from '../emitter/index.ts'
 import { JsonReadNested } from '../nested/index.ts'
 import { JsonReadPrimitives } from '../primitives/index.ts'
+import { JsonReadVariants } from '../variants/index.ts'
 
 /**
  * Emits canonical JSON byte read statements for container fields
@@ -52,7 +56,6 @@ export class JsonReadContainers {
         container,
         context,
       )
-      if (innerStep === null) return null
 
       return [
         `if (at + 4 <= end && bytes[at] === 110 && bytes[at + 1] === 117 && bytes[at + 2] === 108 && bytes[at + 3] === 108) { ${value} = null; at += 4 }`,
@@ -60,6 +63,21 @@ export class JsonReadContainers {
         innerStep,
         '}',
       ].join('\n')
+    }
+
+    if (FallbackField.is(field)) {
+      return emitValue(field.inner, value, `${tag}_d`, container, context)
+    }
+
+    if (TransformField.is(field)) {
+      return JsonReadContainers.emitTransform(
+        field,
+        value,
+        tag,
+        container,
+        context,
+        emitValue,
+      )
     }
 
     if (field instanceof ListField) {
@@ -71,7 +89,6 @@ export class JsonReadContainers {
         'array',
         context,
       )
-      if (itemStep === null) return null
 
       const maxLine =
         field.max === null
@@ -118,7 +135,6 @@ export class JsonReadContainers {
         'array',
         context,
       )
-      if (itemStep === null) return null
 
       const maxLine =
         field.max === null
@@ -177,7 +193,6 @@ export class JsonReadContainers {
           'array',
           context,
         )
-        if (itemStep === null) return null
 
         if (index > 0) {
           steps.push(
@@ -207,7 +222,41 @@ export class JsonReadContainers {
       return JsonReadNested.emit(field.type, value, context, emitValue)
     }
 
+    if (DiscriminatedField.is(field)) {
+      return JsonReadVariants.emit(field, value, context, emitValue)
+    }
+
     return null
+  }
+
+  /**
+   * Statements reading a wire value and decoding it
+   * @param field the transform field
+   * @param value local variable to receive it
+   * @param tag suffix for helper variables
+   * @param container what the value sits in
+   * @param context compilation state
+   * @param emitValue reads the wire value
+   */
+  private static emitTransform(
+    field: TransformField<unknown, unknown>,
+    value: string,
+    tag: string,
+    container: 'object' | 'array',
+    context: JsonReadContext,
+    emitValue: ReadEmitter,
+  ): string {
+    const wireVar = `tw_${tag}`
+    const owner = `tr_${tag}`
+    context.parameters.push(owner)
+    context.values.push(field)
+
+    return [
+      `let ${wireVar}`,
+      emitValue(field.inner, wireVar, `${tag}_w`, container, context),
+      `try { ${value} = ${owner}.decode(${wireVar}) } catch { return null }`,
+      `if (${owner}.wireFault(${value}) !== null) return null`,
+    ].join('\n')
   }
 
   /**
@@ -243,7 +292,6 @@ export class JsonReadContainers {
       'object',
       context,
     )
-    if (valStep === null) return null
 
     const maxLine =
       field.max === null

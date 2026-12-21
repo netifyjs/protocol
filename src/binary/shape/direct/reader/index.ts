@@ -2,19 +2,23 @@ import { DecoderError, type Endian } from '@netifyjs/netify'
 
 import { Compiled } from '../../../../compiled/index.ts'
 import type { FieldType } from '../../../../field/base/index.ts'
+import { CustomField } from '../../../../field/custom/index.ts'
 import { DiscriminatedField } from '../../../../field/discriminated/index.ts'
 import { FallbackField } from '../../../../field/fallback/index.ts'
+import { JsonField } from '../../../../field/json/index.ts'
 import { ListField } from '../../../../field/list/index.ts'
 import { MapField } from '../../../../field/map/index.ts'
 import { NestedField } from '../../../../field/nested/index.ts'
 import { OptionalField } from '../../../../field/optional/index.ts'
 import { SetField } from '../../../../field/set/index.ts'
+import { TextField } from '../../../../field/text/index.ts'
 import { TransformField } from '../../../../field/transform/index.ts'
 import { TupleField } from '../../../../field/tuple/index.ts'
 import { UnionField } from '../../../../field/union/index.ts'
 import { UuidField } from '../../../../field/uuid/index.ts'
 import { Packet } from '../../../../packet/index.ts'
 import type { SchemaType } from '../../../../schema/index.ts'
+import { BinaryCustom } from '../../custom/index.ts'
 import { BinaryFieldInspector } from '../../inspect/index.ts'
 import { DirectBits } from '../bits/index.ts'
 import type { DirectContext } from '../context/index.ts'
@@ -49,10 +53,7 @@ export class DirectReadCompiler {
    * @param type packet class
    * @param endian byte order of every number
    */
-  public static compile<P>(
-    type: SchemaType<P>,
-    endian: Endian,
-  ): DirectRead<P> | null {
+  public static compile<P>(type: SchemaType<P>, endian: Endian): DirectRead<P> {
     return DirectReadCompiler.attempt<P>(
       type,
       endian,
@@ -70,17 +71,25 @@ export class DirectReadCompiler {
     type: SchemaType<P>,
     endian: Endian,
     budget: number,
-  ): DirectRead<P> | null {
+  ): DirectRead<P> {
     const schema = type.schema
     const entries = schema.entries
     const maker = Packet.maker<P>(type)
-    const parameters: string[] = ['type', 'schema', 'Failure', 'Shape', 'Uuid']
+    const parameters: string[] = [
+      'type',
+      'schema',
+      'Failure',
+      'Shape',
+      'Uuid',
+      'Json',
+    ]
     const values: unknown[] = [
       type,
       schema,
       DecoderError,
       DirectBits,
       UuidField,
+      JsonField,
     ]
     if (DirectBits.hostLittle) {
       parameters.push('su32', 'sf32', 'sf64', 'si64', 'su64')
@@ -125,7 +134,6 @@ export class DirectReadCompiler {
     }
 
     const steps = DirectReadCompiler.emitSequence(sequence, context)
-    if (steps === null) return null
     if (budget > DirectReadCompiler.roomy && context.written >= budget) {
       return DirectReadCompiler.attempt<P>(
         type,
@@ -182,7 +190,7 @@ export class DirectReadCompiler {
     checked = false,
     staticDepth = 0,
     inHelper = false,
-  ): string[] | null {
+  ): string[] {
     const steps: string[] = []
     if (checked) {
       for (const item of items) {
@@ -195,8 +203,6 @@ export class DirectReadCompiler {
           staticDepth,
           inHelper,
         )
-        if (step === null) return null
-
         steps.push(step)
       }
 
@@ -223,8 +229,6 @@ export class DirectReadCompiler {
           staticDepth,
           inHelper,
         )
-        if (step === null) return null
-
         steps.push(step)
         index += 1
         continue
@@ -264,8 +268,6 @@ export class DirectReadCompiler {
           staticDepth,
           inHelper,
         )
-        if (step === null) return null
-
         steps.push(step)
       }
 
@@ -293,7 +295,7 @@ export class DirectReadCompiler {
     checked = false,
     staticDepth = 0,
     inHelper = false,
-  ): string | null {
+  ): string {
     const primitive = DirectReadPrimitives.emit(
       field,
       value,
@@ -328,7 +330,7 @@ export class DirectReadCompiler {
         staticDepth,
         inHelper,
       )
-      return inner === null ? null : appendRule(inner)
+      return appendRule(inner)
     }
 
     if (field instanceof OptionalField) {
@@ -342,8 +344,6 @@ export class DirectReadCompiler {
         staticDepth,
         inHelper,
       )
-      if (innerCode === null) return null
-
       return appendRule(
         [
           "if (at >= end) throw new Failure('Packet is too short')",
@@ -361,12 +361,13 @@ export class DirectReadCompiler {
     }
 
     if (field instanceof ListField) {
+      const trusting =
+        BinaryFieldInspector.least(field.item, new Set<unknown>(), 0) === 0
       const minItem = BinaryFieldInspector.least(
         field.item,
         new Set<unknown>(),
-        0,
+        trusting ? 1 : 0,
       )
-      if (minItem === 0) return null
 
       const itemChecked = DirectBits.fixedWidth(field.item) !== null
       const itemVar = `li_${tag}`
@@ -379,8 +380,6 @@ export class DirectReadCompiler {
         staticDepth,
         inHelper,
       )
-      if (itemCode === null) return null
-
       const countVar = `lc_${tag}`
       const lines = [DirectBits.emitReadPrefix(field.prefix, countVar, little)]
       if (field.min > 0) {
@@ -399,20 +398,23 @@ export class DirectReadCompiler {
         `if (${countVar} * ${String(minItem)} > end - at) throw new Failure('Packet is too short')`,
         `const ${value} = new Array(${countVar})`,
         `for (let idx_${tag} = 0; idx_${tag} < ${countVar}; idx_${tag}++) {`,
-        itemCode,
-        `${value}[idx_${tag}] = ${itemVar}`,
+        ...DirectReadCompiler.guarded(trusting, 'List item', tag, [
+          itemCode,
+          `${value}[idx_${tag}] = ${itemVar}`,
+        ]),
         '}',
       )
       return appendRule(lines.join('\n'))
     }
 
     if (field instanceof SetField) {
+      const trusting =
+        BinaryFieldInspector.least(field.item, new Set<unknown>(), 0) === 0
       const minItem = BinaryFieldInspector.least(
         field.item,
         new Set<unknown>(),
-        0,
+        trusting ? 1 : 0,
       )
-      if (minItem === 0) return null
 
       const itemChecked = DirectBits.fixedWidth(field.item) !== null
       const itemVar = `si_${tag}`
@@ -425,8 +427,6 @@ export class DirectReadCompiler {
         staticDepth,
         inHelper,
       )
-      if (itemCode === null) return null
-
       const countVar = `ec_${tag}`
       const lines = [DirectBits.emitReadPrefix(field.prefix, countVar, little)]
       if (field.min > 0) {
@@ -445,9 +445,11 @@ export class DirectReadCompiler {
         `if (${countVar} * ${String(minItem)} > end - at) throw new Failure('Packet is too short')`,
         `const ${value} = new Set()`,
         `for (let idx_${tag} = 0; idx_${tag} < ${countVar}; idx_${tag}++) {`,
-        itemCode,
-        `if (${value}.has(${itemVar})) throw new Failure('Item is repeated')`,
-        `${value}.add(${itemVar})`,
+        ...DirectReadCompiler.guarded(trusting, 'Set item', tag, [
+          itemCode,
+          `if (${value}.has(${itemVar})) throw new Failure('Item is repeated')`,
+          `${value}.add(${itemVar})`,
+        ]),
         '}',
       )
       return appendRule(lines.join('\n'))
@@ -476,15 +478,13 @@ export class DirectReadCompiler {
         staticDepth,
         inHelper,
       )
-      if (lines === null) return null
-
       lines.push(`const ${value} = [${itemVars.join(', ')}]`)
       return appendRule(lines.join('\n'))
     }
 
     if (field instanceof MapField) {
-      const minPair = BinaryFieldInspector.pair(field, 0)
-      if (minPair === 0) return null
+      const trusting = BinaryFieldInspector.pair(field, 0) === 0
+      const minPair = BinaryFieldInspector.pair(field, trusting ? 1 : 0)
 
       const pairChecked =
         DirectBits.fixedWidth(field.key) !== null &&
@@ -500,8 +500,6 @@ export class DirectReadCompiler {
         staticDepth,
         inHelper,
       )
-      if (keyCode === null) return null
-
       const itemCode = DirectReadCompiler.emitField(
         field.value,
         itemVar,
@@ -511,8 +509,6 @@ export class DirectReadCompiler {
         staticDepth,
         inHelper,
       )
-      if (itemCode === null) return null
-
       const countVar = `mc_${tag}`
       const lines = [DirectBits.emitReadPrefix(field.prefix, countVar, little)]
       if (field.min > 0) {
@@ -531,11 +527,13 @@ export class DirectReadCompiler {
         `if (${countVar} * ${String(minPair)} > end - at) throw new Failure('Map is too long')`,
         `const ${value} = new Map()`,
         `for (let idx_${tag} = 0; idx_${tag} < ${countVar}; idx_${tag}++) {`,
-        keyCode,
-        `if (${keyVar} === '__proto__') throw new Failure('Key is invalid')`,
-        `if (${value}.has(${keyVar})) throw new Failure('Key is repeated')`,
-        itemCode,
-        `${value}.set(${keyVar}, ${itemVar})`,
+        ...DirectReadCompiler.guarded(trusting, 'Map entry', tag, [
+          keyCode,
+          `if (${keyVar} === '__proto__') throw new Failure('Key is invalid')`,
+          `if (${value}.has(${keyVar})) throw new Failure('Key is repeated')`,
+          itemCode,
+          `${value}.set(${keyVar}, ${itemVar})`,
+        ]),
         '}',
       )
       return appendRule(lines.join('\n'))
@@ -594,8 +592,6 @@ export class DirectReadCompiler {
           staticDepth + 1,
           false,
         )
-        if (nestedBody === null) return null
-
         const build =
           nestedMaker === null
             ? `${typeParam}.from({ ${nestedFields.join(', ')} })`
@@ -612,8 +608,6 @@ export class DirectReadCompiler {
       }
 
       const helper = DirectReadCompiler.emitNestedHelper(field.type, context)
-      if (helper === null) return null
-
       return appendRule(`const ${value} = ${helper}()`)
     }
 
@@ -621,8 +615,6 @@ export class DirectReadCompiler {
       const cases: string[] = []
       for (const entry of field.entries) {
         const helper = DirectReadCompiler.emitNestedHelper(entry.type, context)
-        if (helper === null) return null
-
         cases.push(`case ${String(entry.index)}: ${value} = ${helper}(); break`)
       }
 
@@ -654,8 +646,6 @@ export class DirectReadCompiler {
           staticDepth,
           inHelper,
         )
-        if (memberCode === null) return null
-
         cases.push(
           `case ${String(index)}: {\n${memberCode}\n${value} = ${memberVar}\nbreak\n}`,
         )
@@ -684,8 +674,6 @@ export class DirectReadCompiler {
         staticDepth,
         inHelper,
       )
-      if (innerCode === null) return null
-
       parameters.push(owner)
       values.push(field)
       const lines = [
@@ -708,7 +696,63 @@ export class DirectReadCompiler {
       return lines.join('\n')
     }
 
-    return null
+    if (field instanceof JsonField) {
+      const textVar = `jt_${tag}`
+      parameters.push(owner)
+      values.push(field)
+      return [
+        DirectReadPrimitives.emit(
+          new TextField({ prefix: field.prefix }),
+          textVar,
+          `${tag}_j`,
+          context,
+          false,
+        ) ?? '',
+        `Json.scan(${textVar}, ${String(field.depth)}, 'Value is too deep')`,
+        `let ${value}`,
+        'try {',
+        `${value} = JSON.parse(${textVar})`,
+        '} catch (cause) {',
+        "throw new Failure('Field is invalid', { cause })",
+        '}',
+        `const rr_${tag} = ${owner}.refusal(${value})`,
+        `if (rr_${tag} !== null) throw new Failure(rr_${tag})`,
+      ].join('\n')
+    }
+
+    if (field instanceof CustomField) {
+      const customVar = `cr_${tag}`
+      parameters.push(customVar)
+      values.push(new BinaryCustom(field, little ? 'little' : 'big'))
+      return [
+        `const ${value} = ${customVar}.read(bytes, at, end)`,
+        `at = ${customVar}.at`,
+      ].join('\n')
+    }
+
+    throw new Error('Field has no binary form')
+  }
+
+  /**
+   * Statements for one item of a list, set or map
+   * @param trusting whether the item might take no bytes
+   * @param name what to call the item in errors
+   * @param tag suffix for helper variables
+   * @param lines statements reading the item
+   */
+  private static guarded(
+    trusting: boolean,
+    name: string,
+    tag: string,
+    lines: readonly string[],
+  ): readonly string[] {
+    if (!trusting) return lines
+
+    return [
+      `const ib_${tag} = at`,
+      ...lines,
+      `if (at === ib_${tag}) throw new Failure('${name} is empty')`,
+    ]
   }
 
   /**
@@ -719,7 +763,7 @@ export class DirectReadCompiler {
   private static emitNestedHelper(
     type: SchemaType<unknown>,
     context: DirectContext,
-  ): string | null {
+  ): string {
     const existing = context.helperNames.get(type)
     if (existing !== undefined) return existing
 
@@ -767,8 +811,6 @@ export class DirectReadCompiler {
       0,
       true,
     )
-    if (nestedBody === null) return null
-
     nestedSteps.push(...nestedBody)
 
     const build =

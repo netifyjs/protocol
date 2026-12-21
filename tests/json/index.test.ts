@@ -19,11 +19,13 @@ import {
   Session,
   on,
   when,
+  type JsonValue,
   type PacketGroup,
   type TextCodec,
   type TextFrameCodec,
 } from '../../src/index.ts'
 import { JsonByteReader } from '../../src/json/read/compiler/index.ts'
+import { TreeFields } from '../../src/tree/index.ts'
 import {
   Chat,
   Sample,
@@ -452,7 +454,7 @@ test('strips unknown JSON fields under strip mode and rejects duplicate and prot
   ).toEqual(escaped)
 
   /**
-   * Packet using a free JSON field so measure runs through TextProtocol.measure
+   * Packet with a free JSON field that can hold itself
    * @class
    */
   class Dynamic extends Packet.of({
@@ -460,9 +462,11 @@ test('strips unknown JSON fields under strip mode and rejects duplicate and prot
     meta: Field.json(),
   }) {}
 
+  const loop: JsonValue[] = []
+  loop.push(loop)
   const dynamicProtocol = JsonProtocol.of().add<Dynamic>('dynamic', Dynamic)
   expect<() => number>((): number =>
-    dynamicProtocol.measure(Dynamic.of({ value: 99, meta: {} })),
+    dynamicProtocol.measure(Dynamic.of({ value: 99, meta: loop })),
   ).toThrow('Number is out of range')
 
   const tiny = JsonProtocol.of({ maxFrameLength: 30 }).add<Precise>(
@@ -637,8 +641,8 @@ test('decodes 16-digit safe integers on the JSON byte reader fast path', (): voi
   const fastReader = JsonByteReader.compile<SafeIntegerPacket>(
     SafeIntegerPacket,
     Runtime.current.bytes,
+    new TreeFields({ text: false, bigints: false, bytes: false }),
   )
-  if (fastReader === null) throw new Error('Expected compiled JSON byte reader')
 
   const encoder = new TextEncoder()
   const maxSafe = 9_007_199_254_740_991

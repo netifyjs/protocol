@@ -11,14 +11,18 @@ import { FallbackField } from '../../../field/fallback/index.ts'
 import { ListField } from '../../../field/list/index.ts'
 import { MapField } from '../../../field/map/index.ts'
 import { NestedField } from '../../../field/nested/index.ts'
+import { NumberField } from '../../../field/number/index.ts'
 import { OptionalField } from '../../../field/optional/index.ts'
 import { SetField } from '../../../field/set/index.ts'
 import { TextField } from '../../../field/text/index.ts'
+import { TransformField } from '../../../field/transform/index.ts'
 import { TupleField } from '../../../field/tuple/index.ts'
 import { UuidField } from '../../../field/uuid/index.ts'
 import { Packet } from '../../../packet/index.ts'
 import type { Schema, SchemaEntry, SchemaType } from '../../../schema/index.ts'
+import type { TreeFields } from '../../../tree/index.ts'
 import { ShapeBytes } from '../bytes/index.ts'
+import { MessagePackIsland } from '../island/index.ts'
 import { ShapePlan } from '../plan/index.ts'
 import { ShapeReaders } from '../readers/index.ts'
 
@@ -45,11 +49,13 @@ export class DecodeCompiler {
   public static compile<P>(
     keyBytes: readonly Uint8Array[],
     type: SchemaType<P>,
-  ): Decode<P> | null {
+    treeFields: TreeFields,
+  ): Decode<P> {
     const schema = type.schema
     const entries = schema.entries
     const maker = Packet.maker<P>(type)
     const plan = new ShapePlan(
+      treeFields,
       [
         'type',
         'runtimeBytes',
@@ -87,7 +93,7 @@ export class DecodeCompiler {
     for (let index = 0; index < entries.length; index++) {
       const entry = entries[index]
       const key = keyBytes[index]
-      if (entry === undefined || key === undefined) return null
+      if (entry === undefined || key === undefined) continue
 
       const valueName = `v${String(index)}`
       const step = DecodeCompiler.emitValue(
@@ -96,8 +102,6 @@ export class DecodeCompiler {
         String(index),
         plan,
       )
-      if (step === null) return null
-
       steps.push(
         DecodeCompiler.emitEntry(entry.field, key, valueName, step, 'missing'),
       )
@@ -197,9 +201,13 @@ export class DecodeCompiler {
     value: string,
     tag: string,
     plan: ShapePlan,
-  ): string | null {
+  ): string {
     const code = DecodeCompiler.emitValueBody(field, value, tag, plan)
-    if (code === null || field.rules.length === 0) return code
+    if (code === null) {
+      return MessagePackIsland.emitRead(field, value, tag, plan)
+    }
+
+    if (field.rules.length === 0) return code
 
     const ruleParam = `rf_${tag}`
     plan.bind(ruleParam, field)
@@ -233,8 +241,6 @@ export class DecodeCompiler {
         `${tag}_o`,
         plan,
       )
-      if (inner === null) return null
-
       return [
         'if (at >= end) return null',
         `if (bytes[at] === 0xc0) { ${value} = null; at += 1 } else {`,
@@ -251,8 +257,6 @@ export class DecodeCompiler {
         `${tag}_l`,
         plan,
       )
-      if (inner === null) return null
-
       const lines = [
         `if (depth >= ${String(ShapeBytes.deepest)}) return null`,
         'if (at >= end) return null',
@@ -293,8 +297,6 @@ export class DecodeCompiler {
         `${tag}_s`,
         plan,
       )
-      if (inner === null) return null
-
       const lines = [
         `if (depth >= ${String(ShapeBytes.deepest)}) return null`,
         'if (at >= end) return null',
@@ -353,14 +355,24 @@ export class DecodeCompiler {
           `${tag}_t${String(index)}`,
           plan,
         )
-        if (inner === null) return null
-
         lines.push(`let ${itemVar}`, inner)
         itemVars.push(itemVar)
       }
 
       lines.push('depth -= 1', `${value} = [${itemVars.join(', ')}]`)
       return lines.join('\n')
+    }
+
+    if (TransformField.is(field)) {
+      const wire = `tw_${tag}`
+      const owner = `tr_${tag}`
+      plan.bind(owner, field)
+      return [
+        `let ${wire}`,
+        DecodeCompiler.emitValue(field.inner, wire, `${tag}_w`, plan),
+        `try { ${value} = ${owner}.decode(${wire}) } catch { return null }`,
+        `if (${owner}.wireFault(${value}) !== null) return null`,
+      ].join('\n')
     }
 
     if (field instanceof MapField) {
@@ -394,6 +406,7 @@ export class DecodeCompiler {
     if (
       !(field.key instanceof TextField) &&
       !ChoiceField.is(field.key) &&
+      !(field.key instanceof NumberField) &&
       !(field.key instanceof UuidField)
     ) {
       return null
@@ -401,7 +414,7 @@ export class DecodeCompiler {
 
     const keyVar = `mk_${tag}`
     const itemVar = `mv_${tag}`
-    let keyStep: string | null
+    let keyStep: string
     if (field.key instanceof UuidField) {
       const keyLines = [
         ShapeReaders.emitReadRawString(keyVar, `${tag}_mk`),
@@ -415,19 +428,22 @@ export class DecodeCompiler {
       }
 
       keyStep = keyLines.join('\n')
+    } else if (field.key instanceof NumberField) {
+      const keyRead = `rk_${tag}`
+      plan.bind(keyRead, plan.fields.keyReader(field.key))
+      keyStep = [
+        ShapeReaders.emitReadRawString(keyVar, `${tag}_mk`),
+        `try { ${keyVar} = ${keyRead}(${keyVar}) } catch { return null }`,
+      ].join('\n')
     } else {
       keyStep = DecodeCompiler.emitValue(field.key, keyVar, `${tag}_mk`, plan)
     }
-    if (keyStep === null) return null
-
     const valStep = DecodeCompiler.emitValue(
       field.value,
       itemVar,
       `${tag}_mv`,
       plan,
     )
-    if (valStep === null) return null
-
     const lines = [
       `if (depth >= ${String(ShapeBytes.deepest)}) return null`,
       'if (at >= end) return null',
@@ -517,9 +533,7 @@ export class DecodeCompiler {
         const entry = nestedSchema.entries[index]
         if (entry === undefined) continue
 
-        const encodedKey = ShapeBytes.encodeKey(entry.name)
-        if (encodedKey === null) return null
-
+        const encodedKey = ShapeBytes.encodeName(entry.name)
         const fieldVar = `nv_${String(helperId)}_${String(index)}`
         const step = DecodeCompiler.emitValue(
           entry.field,
@@ -527,8 +541,6 @@ export class DecodeCompiler {
           `n${String(helperId)}_${String(index)}`,
           plan,
         )
-        if (step === null) return null
-
         nestedSteps.push(
           DecodeCompiler.emitEntry(
             entry.field,
@@ -580,6 +592,8 @@ export class DecodeCompiler {
   ): string | null {
     let helper = plan.helperOf(field)
     if (helper === undefined) {
+      if (!ShapeBytes.tagged(field)) return null
+
       const tagBytes = ShapeBytes.encodeKey(field.tag)
       if (tagBytes === null) return null
 
@@ -673,9 +687,7 @@ export class DecodeCompiler {
           const entry = variantEntries[index]
           if (entry === undefined) continue
 
-          const encodedKey = ShapeBytes.encodeKey(entry.name)
-          if (encodedKey === null) return null
-
+          const encodedKey = ShapeBytes.encodeName(entry.name)
           const fieldVar = `dv_${String(helperId)}_${String(variantIndex)}_${String(index)}`
           const step = DecodeCompiler.emitValue(
             entry.field,
@@ -683,8 +695,6 @@ export class DecodeCompiler {
             `d${String(helperId)}_${String(variantIndex)}_${String(index)}`,
             plan,
           )
-          if (step === null) return null
-
           variantSteps.push(
             DecodeCompiler.emitEntry(
               entry.field,

@@ -1,5 +1,7 @@
 import type { FieldType } from '../../../field/base/index.ts'
 import { ChoiceField } from '../../../field/choice/index.ts'
+import { DiscriminatedField } from '../../../field/discriminated/index.ts'
+import { FallbackField } from '../../../field/fallback/index.ts'
 import { ListField } from '../../../field/list/index.ts'
 import { MapField } from '../../../field/map/index.ts'
 import { NestedField } from '../../../field/nested/index.ts'
@@ -7,12 +9,14 @@ import { NumberField } from '../../../field/number/index.ts'
 import { OptionalField } from '../../../field/optional/index.ts'
 import { SetField } from '../../../field/set/index.ts'
 import { TextField } from '../../../field/text/index.ts'
+import { TransformField } from '../../../field/transform/index.ts'
 import { TupleField } from '../../../field/tuple/index.ts'
 import { UuidField } from '../../../field/uuid/index.ts'
 import type { JsonWriteContext } from '../context/index.ts'
 import type { WriteEmitter } from '../emitter/index.ts'
 import { JsonWriteNested } from '../nested/index.ts'
 import type { WritePlan } from '../plan/index.ts'
+import { JsonWriteVariants } from '../variants/index.ts'
 
 /**
  * Emits direct JSON byte sizer and writer plans for container fields
@@ -60,7 +64,6 @@ export class JsonWriteContainers {
         failReturn,
         context,
       )
-      if (inner === null) return null
 
       return {
         fixed: 0,
@@ -78,6 +81,41 @@ export class JsonWriteContainers {
       }
     }
 
+    if (FallbackField.is(field)) {
+      return emitValue(
+        field.inner,
+        value,
+        `${tag}_d`,
+        sizeVar,
+        failReturn,
+        context,
+      )
+    }
+
+    if (TransformField.is(field)) {
+      return JsonWriteContainers.emitTransform(
+        field,
+        value,
+        tag,
+        sizeVar,
+        failReturn,
+        context,
+        emitValue,
+      )
+    }
+
+    if (DiscriminatedField.is(field)) {
+      return JsonWriteVariants.emit(
+        field,
+        value,
+        tag,
+        sizeVar,
+        failReturn,
+        context,
+        emitValue,
+      )
+    }
+
     if (field instanceof ListField) {
       const itemVar = `li_${tag}`
       const inner = emitValue(
@@ -88,7 +126,6 @@ export class JsonWriteContainers {
         failReturn,
         context,
       )
-      if (inner === null) return null
 
       bindWriteField()
       const listChecks = [`!Array.isArray(${value})`]
@@ -136,7 +173,6 @@ export class JsonWriteContainers {
         failReturn,
         context,
       )
-      if (inner === null) return null
 
       bindWriteField()
       const setChecks = [`!(${value} instanceof Set)`]
@@ -195,7 +231,6 @@ export class JsonWriteContainers {
           failReturn,
           context,
         )
-        if (inner === null) return null
 
         tupleFixed += inner.fixed
         if (inner.bound.length > 0) {
@@ -249,6 +284,51 @@ export class JsonWriteContainers {
   }
 
   /**
+   * Statements encoding a value while sizing and writing its wire form
+   * @param field the transform field
+   * @param value local variable holding it
+   * @param tag suffix for helper variables
+   * @param sizeVar running size in the bound
+   * @param failReturn what a failed write returns
+   * @param context compilation state
+   * @param emitValue writes the wire value
+   */
+  private static emitTransform(
+    field: TransformField<unknown, unknown>,
+    value: string,
+    tag: string,
+    sizeVar: string,
+    failReturn: string,
+    context: JsonWriteContext,
+    emitValue: WriteEmitter,
+  ): WritePlan {
+    const wireVar = `tw_${tag}`
+    const owner = `tr_${tag}`
+    context.boundParameters.push(owner)
+    context.boundValues.push(field)
+    context.stashes = true
+
+    const inner = emitValue(
+      field.inner,
+      wireVar,
+      `${tag}_w`,
+      sizeVar,
+      failReturn,
+      context,
+    )
+    return {
+      fixed: inner.fixed,
+      bound: [
+        `let ${wireVar}`,
+        `try { ${wireVar} = ${owner}.encode(${value}) } catch { return -1 }`,
+        `stash.push(${wireVar})`,
+        ...inner.bound,
+      ],
+      write: [`const ${wireVar} = stash[taken++]`, ...inner.write],
+    }
+  }
+
+  /**
    * Bound and write plan for a JSON object map field, or null
    * @param field the map field
    * @param value local variable holding the map
@@ -298,7 +378,6 @@ export class JsonWriteContainers {
       failReturn,
       context,
     )
-    if (keyPlan === null || valPlan === null) return null
 
     context.writeParameters.push(fieldName)
     context.writeValues.push(field)

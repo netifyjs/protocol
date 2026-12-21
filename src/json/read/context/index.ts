@@ -1,3 +1,5 @@
+import type { TreeFields } from '../../../tree/index.ts'
+
 /**
  * Shared state while compiling a JSON byte reader
  */
@@ -26,4 +28,9 @@ export type JsonReadContext = {
    * Counter for unique helper names
    */
   nextHelper: number
+
+  /**
+   * Plain readers for values with no byte reader
+   */
+  readonly fields: TreeFields
 }

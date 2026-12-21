@@ -1,24 +1,14 @@
 import type { FieldType } from '../../../../../field/base/index.ts'
 import { ListField } from '../../../../../field/list/index.ts'
 import { MapField } from '../../../../../field/map/index.ts'
-import { OptionalField } from '../../../../../field/optional/index.ts'
 import { SetField } from '../../../../../field/set/index.ts'
 import { TupleField } from '../../../../../field/tuple/index.ts'
 import { XmlScanner } from '../../../scanner/index.ts'
+import { XmlFrame } from '../../frame/index.ts'
+import { XmlWriteElement } from '../element/index.ts'
+import type { XmlWriteEmitter } from '../emitter/index.ts'
 import type { XmlWritePlan } from '../plan/index.ts'
 import type { XmlWriteState } from '../state/index.ts'
-
-/**
- * Emits a write plan for a child field value
- */
-type ValueEmitter = (
-  field: FieldType<unknown>,
-  value: string,
-  tag: string,
-  sizeVar: string,
-  failReturn: string,
-  state: XmlWriteState,
-) => XmlWritePlan | null
 
 /**
  * Emits compiled XML byte-sizing and byte-writing plans for collection fields
@@ -40,7 +30,7 @@ export class XmlWriteCollections {
    * @param sizeVar accumulator variable name for bound steps
    * @param failReturn expression returned on escape fallback
    * @param state compilation state
-   * @param emitChild recursive value emitter
+   * @param emitContent recursive value emitter
    */
   public static emit(
     field: FieldType<unknown>,
@@ -49,23 +39,22 @@ export class XmlWriteCollections {
     sizeVar: string,
     failReturn: string,
     state: XmlWriteState,
-    emitChild: ValueEmitter,
+    emitContent: XmlWriteEmitter,
   ): XmlWritePlan | null {
     const fieldName = `f_${tag}`
 
     if (field instanceof ListField) {
-      if (field.item instanceof OptionalField) return null
-
       const itemVar = `li_${tag}`
-      const inner = emitChild(
+      const inner = XmlWriteElement.emit(
+        XmlFrame.item,
         field.item,
         itemVar,
         `${tag}_l`,
         sizeVar,
         failReturn,
         state,
+        emitContent,
       )
-      if (inner === null) return null
 
       state.bindWrite(fieldName, field)
       const listChecks = [`!Array.isArray(${value})`]
@@ -77,14 +66,11 @@ export class XmlWriteCollections {
         listChecks.push(`${value}.length > ${String(field.max)}`)
       }
 
-      const itemOpen = XmlScanner.textEncoder.encode('<item>')
-      const itemClose = XmlScanner.textEncoder.encode('</item>')
-      const itemOverhead = itemOpen.length + itemClose.length + inner.fixed
       const boundLoop =
         inner.bound.length === 0
-          ? [`${sizeVar} += ${value}.length * ${String(itemOverhead)}`]
+          ? [`${sizeVar} += ${value}.length * ${String(inner.fixed)}`]
           : [
-              `${sizeVar} += ${value}.length * ${String(itemOverhead)}`,
+              `${sizeVar} += ${value}.length * ${String(inner.fixed)}`,
               `for (let bi_${tag} = 0; bi_${tag} < ${value}.length; bi_${tag}++) {`,
               `const ${itemVar} = ${value}[bi_${tag}]`,
               ...inner.bound,
@@ -97,27 +83,24 @@ export class XmlWriteCollections {
           `if (${listChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'List is invalid')`,
           `for (let idx_${tag} = 0; idx_${tag} < ${value}.length; idx_${tag}++) {`,
           `const ${itemVar} = ${value}[idx_${tag}]`,
-          ...state.emitStaticLiteral(itemOpen),
           ...inner.write,
-          ...state.emitStaticLiteral(itemClose),
           '}',
         ],
       }
     }
 
     if (field instanceof SetField) {
-      if (field.item instanceof OptionalField) return null
-
       const itemVar = `si_${tag}`
-      const inner = emitChild(
+      const inner = XmlWriteElement.emit(
+        XmlFrame.item,
         field.item,
         itemVar,
         `${tag}_s`,
         sizeVar,
         failReturn,
         state,
+        emitContent,
       )
-      if (inner === null) return null
 
       state.bindWrite(fieldName, field)
       const setChecks = [`!(${value} instanceof Set)`]
@@ -129,14 +112,11 @@ export class XmlWriteCollections {
         setChecks.push(`${value}.size > ${String(field.max)}`)
       }
 
-      const itemOpen = XmlScanner.textEncoder.encode('<item>')
-      const itemClose = XmlScanner.textEncoder.encode('</item>')
-      const itemOverhead = itemOpen.length + itemClose.length + inner.fixed
       const boundLoop =
         inner.bound.length === 0
-          ? [`${sizeVar} += ${value}.size * ${String(itemOverhead)}`]
+          ? [`${sizeVar} += ${value}.size * ${String(inner.fixed)}`]
           : [
-              `${sizeVar} += ${value}.size * ${String(itemOverhead)}`,
+              `${sizeVar} += ${value}.size * ${String(inner.fixed)}`,
               `for (const ${itemVar} of ${value}) {`,
               ...inner.bound,
               '}',
@@ -147,17 +127,13 @@ export class XmlWriteCollections {
         write: [
           `if (${setChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Set is invalid')`,
           `for (const ${itemVar} of ${value}) {`,
-          ...state.emitStaticLiteral(itemOpen),
           ...inner.write,
-          ...state.emitStaticLiteral(itemClose),
           '}',
         ],
       }
     }
 
     if (TupleField.is(field)) {
-      const itemOpen = XmlScanner.textEncoder.encode('<item>')
-      const itemClose = XmlScanner.textEncoder.encode('</item>')
       const boundSteps: string[] = [
         `if (!Array.isArray(${value}) || ${value}.length !== ${String(field.items.length)}) return -1`,
       ]
@@ -167,22 +143,21 @@ export class XmlWriteCollections {
       let tupleFixed = 0
       for (let index = 0; index < field.items.length; index++) {
         const itemField = field.items[index]
-        if (itemField === undefined || itemField instanceof OptionalField) {
-          return null
-        }
+        if (itemField === undefined) continue
 
         const itemVar = `ti_${tag}_${String(index)}`
-        const inner = emitChild(
+        const inner = XmlWriteElement.emit(
+          XmlFrame.item,
           itemField,
           itemVar,
           `${tag}_t${String(index)}`,
           sizeVar,
           failReturn,
           state,
+          emitContent,
         )
-        if (inner === null) return null
 
-        tupleFixed += itemOpen.length + itemClose.length + inner.fixed
+        tupleFixed += inner.fixed
         if (inner.bound.length > 0) {
           boundSteps.push(
             `const ${itemVar} = ${value}[${String(index)}]`,
@@ -192,9 +167,7 @@ export class XmlWriteCollections {
 
         writeSteps.push(
           `const ${itemVar} = ${value}[${String(index)}]`,
-          ...state.emitStaticLiteral(itemOpen),
           ...inner.write,
-          ...state.emitStaticLiteral(itemClose),
         )
       }
 
@@ -206,11 +179,9 @@ export class XmlWriteCollections {
     }
 
     if (field instanceof MapField) {
-      if (field.value instanceof OptionalField) return null
-
       const keyVar = `mk_${tag}`
       const valVar = `mv_${tag}`
-      const keyPlan = emitChild(
+      const keyPlan = emitContent(
         field.key,
         keyVar,
         `${tag}_mk`,
@@ -218,15 +189,16 @@ export class XmlWriteCollections {
         failReturn,
         state,
       )
-      const valPlan = emitChild(
+      const valPlan = XmlWriteElement.emit(
+        XmlFrame.pair,
         field.value,
         valVar,
         `${tag}_mv`,
         sizeVar,
         failReturn,
         state,
+        emitContent,
       )
-      if (keyPlan === null || valPlan === null) return null
 
       state.bindWrite(fieldName, field)
       const mapChecks = [`!(${value} instanceof Map)`]
@@ -236,14 +208,7 @@ export class XmlWriteCollections {
       }
 
       const entryOpen = XmlScanner.textEncoder.encode('<item><item>')
-      const entryMid = XmlScanner.textEncoder.encode('</item><item>')
-      const entryClose = XmlScanner.textEncoder.encode('</item></item>')
-      const entryFixed =
-        entryOpen.length +
-        entryMid.length +
-        entryClose.length +
-        keyPlan.fixed +
-        valPlan.fixed
+      const entryFixed = entryOpen.length + keyPlan.fixed + valPlan.fixed
       const entryBound =
         keyPlan.bound.length === 0 && valPlan.bound.length === 0
           ? [`${sizeVar} += ${value}.size * ${String(entryFixed)}`]
@@ -263,9 +228,7 @@ export class XmlWriteCollections {
           `if (${keyVar} === '__proto__') throw new Failure('Key is invalid')`,
           ...state.emitStaticLiteral(entryOpen),
           ...keyPlan.write,
-          ...state.emitStaticLiteral(entryMid),
           ...valPlan.write,
-          ...state.emitStaticLiteral(entryClose),
           '}',
         ],
       }

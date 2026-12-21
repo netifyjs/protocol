@@ -23,7 +23,6 @@ import { RpcReply, RpcRequest } from '../../../rpc/packets/index.ts'
 import type { SchemaType } from '../../../schema/index.ts'
 import { BinaryCodec } from '../../codec/index.ts'
 import { BinaryFrameCodec } from '../../frames/index.ts'
-import { PacketReader } from '../../reader/index.ts'
 import { BinaryShape } from '../../shape/layout/index.ts'
 import { PacketWriter } from '../../writer/index.ts'
 import { BinaryLayoutCheck } from '../check/index.ts'
@@ -109,11 +108,6 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
   private readonly shapes: Map<unknown, BinaryShape<unknown>>
 
   /**
-   * Shared by every connection's decode
-   */
-  private readonly reader: PacketReader
-
-  /**
    * Shared by every encode
    */
   private readonly writer: PacketWriter
@@ -142,11 +136,6 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
    * The packet the last measure found, or null
    */
   private measured: BinaryEntry | null
-
-  /**
-   * Room the last measure asked for
-   */
-  private room: number
 
   /**
    * Compressed frame handler, or null
@@ -191,7 +180,6 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
     this.types = new Map<unknown, BinaryEntry>()
     this.registered = []
     this.shapes = new Map<unknown, BinaryShape<unknown>>()
-    this.reader = new PacketReader(endian)
     this.writer = new PacketWriter(writerLimit, endian)
     this.scratch = new Uint8Array(
       Math.min(options.length + maxFrameLength, 512),
@@ -200,7 +188,6 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
     this.lastType = null
     this.lastEntry = null
     this.measured = null
-    this.room = 0
     this.compressed =
       compression === null
         ? null
@@ -211,7 +198,6 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
             this.maxFrameLength,
             this.little,
             this.opcodes,
-            this.reader,
             this.writer,
             (policy: InvalidOptions): void => {
               this.markFailurePolicy(policy)
@@ -260,7 +246,7 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
       this.clash(opcode, type, reads, writes) ?? BinaryShape.refusal(type)
     if (reason !== null) throw new Error(reason)
 
-    const shape = BinaryShape.of<P>(type, this.shapes)
+    const shape = BinaryShape.of<P>(type, this.shapes, this.endian)
     let fixedRoom = -1
     if (shape.fixedOnly) {
       const raw = this.opcodeSize + shape.fixed
@@ -276,10 +262,9 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
       type,
       shape,
       invalid: type.schema.invalid,
-      fastRead: reads ? shape.compileFastRead(this.endian) : null,
+      fastRead: reads ? shape.compileFastRead() : null,
       fastWrite: writes
         ? shape.compileFastWrite(
-            this.endian,
             this.lengthSize,
             this.opcodeSize,
             opcode,
@@ -374,134 +359,32 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
     const entry = this.entryOf(packet)
     if (entry === null) return null
 
+    const room = this.roomFor(entry, packet as object)
+    const body = room - this.lengthSize
     const compressed = this.compressed
-    if (compressed !== null) {
-      const config = compressed.config
-      const fast = entry.fastWrite
-      if (fast !== null) {
-        if (entry.fixedRoom >= 0) {
-          const room = entry.fixedRoom
-          const rawBound = room - this.lengthSize - 1
-          if (entry.shape.exact) {
-            if (
-              rawBound <= config.maxDecompressedBytes &&
-              1 + rawBound <= this.maxFrameLength
-            ) {
-              const bytes = new Uint8Array(room)
-              fast(packet as object, bytes, 0)
-              return bytes
-            }
-          } else if (room <= this.lengthSize + 3 * this.maxFrameLength) {
-            const scratch = this.ensureScratch(room)
-            const total = fast(packet as object, scratch, 0)
-            return BinaryShape.copySlice(scratch, 0, total)
-          }
-        } else {
-          const hasCaches = entry.shape.hasCaches
-          if (hasCaches) entry.shape.clearCaches()
-
-          const rawBound = this.opcodeSize + entry.shape.bound(packet as object)
-          if (Number.isFinite(rawBound) && rawBound < config.threshold) {
-            const room = this.lengthSize + 1 + rawBound
-            if (entry.shape.exact) {
-              if (
-                rawBound <= config.maxDecompressedBytes &&
-                1 + rawBound <= this.maxFrameLength
-              ) {
-                const bytes = new Uint8Array(room)
-                if (!hasCaches) {
-                  fast(packet as object, bytes, 0)
-                  return bytes
-                }
-
-                try {
-                  fast(packet as object, bytes, 0)
-                  return bytes
-                } finally {
-                  entry.shape.clearCaches()
-                }
-              }
-            } else if (room <= this.lengthSize + 3 * this.maxFrameLength) {
-              const scratch = this.ensureScratch(room)
-              if (!hasCaches) {
-                const total = fast(packet as object, scratch, 0)
-                return BinaryShape.copySlice(scratch, 0, total)
-              }
-
-              try {
-                const total = fast(packet as object, scratch, 0)
-                return BinaryShape.copySlice(scratch, 0, total)
-              } finally {
-                entry.shape.clearCaches()
-              }
-            }
-          }
-
-          if (hasCaches) entry.shape.clearCaches()
-        }
-      }
-
-      return compressed.encode(entry, packet as object)
-    }
-
     const fast = entry.fastWrite
-    if (fast !== null) {
-      if (entry.fixedRoom >= 0) {
-        const room = entry.fixedRoom
-        if (entry.shape.exact) {
-          if (room - this.lengthSize <= this.maxFrameLength) {
-            const bytes = new Uint8Array(room)
-            fast(packet as object, bytes, 0)
-            return bytes
-          }
-        } else if (room <= this.lengthSize + 3 * this.maxFrameLength) {
+    if (fast !== null && room >= 0) {
+      if (compressed?.squeezes(body) === true) {
+        if (body <= this.maxFrameLength) {
           const scratch = this.ensureScratch(room)
           const total = fast(packet as object, scratch, 0)
-          return BinaryShape.copySlice(scratch, 0, total)
+          return compressed.pack(scratch, total)
         }
-      } else {
-        const hasCaches = entry.shape.hasCaches
-        if (hasCaches) entry.shape.clearCaches()
-
-        const room =
-          this.lengthSize +
-          this.opcodeSize +
-          entry.shape.bound(packet as object)
-        if (Number.isFinite(room)) {
-          if (entry.shape.exact) {
-            if (room - this.lengthSize <= this.maxFrameLength) {
-              const bytes = new Uint8Array(room)
-              if (!hasCaches) {
-                fast(packet as object, bytes, 0)
-                return bytes
-              }
-
-              try {
-                fast(packet as object, bytes, 0)
-                return bytes
-              } finally {
-                entry.shape.clearCaches()
-              }
-            }
-          } else if (room <= this.lengthSize + 3 * this.maxFrameLength) {
-            const scratch = this.ensureScratch(room)
-            if (!hasCaches) {
-              const total = fast(packet as object, scratch, 0)
-              return BinaryShape.copySlice(scratch, 0, total)
-            }
-
-            try {
-              const total = fast(packet as object, scratch, 0)
-              return BinaryShape.copySlice(scratch, 0, total)
-            } finally {
-              entry.shape.clearCaches()
-            }
-          }
+      } else if (entry.shape.exact) {
+        if (body <= this.maxFrameLength) {
+          const bytes = new Uint8Array(room)
+          fast(packet as object, bytes, 0)
+          return bytes
         }
-
-        if (hasCaches) entry.shape.clearCaches()
+      } else if (body <= 3 * this.maxFrameLength) {
+        const scratch = this.ensureScratch(room)
+        const total = fast(packet as object, scratch, 0)
+        return BinaryShape.copySlice(scratch, 0, total)
       }
     }
+
+    entry.shape.forget()
+    if (compressed !== null) return compressed.encode(entry, packet as object)
 
     return this.fillEntry(entry, packet as object) < 0
       ? null
@@ -536,42 +419,17 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
     const entry = this.entryOf(packet)
     if (entry === null) return -1
 
-    if (entry.fixedRoom >= 0) {
-      this.measured = entry
-      this.room = entry.fixedRoom
-      return entry.fixedRoom
-    }
-
-    let bodyBound: number
-    try {
-      bodyBound = entry.shape.bound(packet as object)
-    } catch (error) {
-      entry.shape.clearCaches()
-      throw error
-    }
-
-    if (!Number.isFinite(bodyBound)) {
-      entry.shape.clearCaches()
+    const room = this.roomFor(entry, packet as object)
+    if (
+      room < 0 ||
+      (entry.fixedRoom < 0 &&
+        this.compressed?.squeezes(room - this.lengthSize) === true)
+    ) {
+      entry.shape.forget()
       return -1
     }
 
-    const rawBound = this.opcodeSize + bodyBound
-    const compressed = this.compressed
-    if (compressed !== null) {
-      if (rawBound >= compressed.config.threshold) {
-        entry.shape.clearCaches()
-        return -1
-      }
-
-      const room = this.lengthSize + 1 + rawBound
-      this.measured = entry
-      this.room = room
-      return room
-    }
-
-    const room = this.lengthSize + rawBound
     this.measured = entry
-    this.room = room
     return room
   }
 
@@ -582,33 +440,11 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
    * @param offset where it starts in the target
    */
   public write(packet: unknown, target: Uint8Array, offset: number): number {
-    const entry = this.measured
-    if (entry === null) return -1
+    const fast = this.measured?.fastWrite ?? null
+    if (fast === null) return -1
 
     this.measured = null
-    const fast = entry.fastWrite
-    if (fast !== null) {
-      if (!entry.shape.hasCaches) return fast(packet as object, target, offset)
-
-      try {
-        return fast(packet as object, target, offset)
-      } finally {
-        entry.shape.clearCaches()
-      }
-    }
-
-    const compressed = this.compressed
-    const prefixSize =
-      compressed === null ? this.lengthSize : this.lengthSize + 1
-    try {
-      this.writer.into(target, offset, this.room, prefixSize + this.opcodeSize)
-      return compressed === null
-        ? this.body(entry, packet as object)
-        : compressed.writeUncompressed(entry, packet as object)
-    } finally {
-      this.writer.release()
-      entry.shape.clearCaches()
-    }
+    return fast(packet as object, target, offset)
   }
 
   /**
@@ -700,37 +536,11 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
           ? (bytes[opcodeOffset] ?? 0) | ((bytes[opcodeOffset + 1] ?? 0) << 8)
           : ((bytes[opcodeOffset] ?? 0) << 8) | (bytes[opcodeOffset + 1] ?? 0)
     const end = readerIndex + lengthSize + size
-    const entry = this.opcodes[opcode] ?? null
-    if (entry === null) {
-      input.readerIndex = end
-      throw new DecoderError('Packet is unknown')
-    }
+    const fast = this.opcodes[opcode]?.fastRead ?? null
+    input.readerIndex = end
+    if (fast === null) throw new DecoderError('Packet is unknown')
 
-    const fast = entry.fastRead
-    if (fast !== null) {
-      input.readerIndex = end
-      return fast(bytes, opcodeOffset + this.opcodeSize, base + end)
-    }
-
-    const reader = this.reader
-    reader.begin(input, end)
-    reader.size(lengthSize)
-    if (this.opcodeSize === 1) reader.uint8()
-    else reader.uint16()
-
-    let packet: object
-    let finished: boolean
-    try {
-      packet = entry.shape.read(reader)
-      finished = reader.position === end
-    } finally {
-      reader.reset()
-      input.readerIndex = end
-    }
-
-    if (!finished) throw new DecoderError('Packet has bytes left over')
-
-    return packet
+    return fast(bytes, opcodeOffset + this.opcodeSize, base + end)
   }
 
   /**
@@ -838,12 +648,25 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
   }
 
   /**
+   * Most bytes a framed packet can take, or -1
+   * @param entry packet's compiled metadata
+   * @param packet instance to size
+   */
+  private roomFor(entry: BinaryEntry, packet: object): number {
+    if (entry.fixedRoom >= 0) return entry.fixedRoom
+
+    const header =
+      this.lengthSize + this.opcodeSize + (this.compressed === null ? 0 : 1)
+    const room = header + entry.shape.bound(packet)
+    return Number.isFinite(room) ? room : -1
+  }
+
+  /**
    * Encodes a packet into the shared writer's own buffer and says how long it is
    * @param entry packet registration
    * @param packet instance being sent
    */
   private fillEntry(entry: BinaryEntry, packet: object): number {
-    entry.shape.clearCaches()
     this.writer.start(this.lengthSize + this.opcodeSize)
     return this.body(entry, packet)
   }

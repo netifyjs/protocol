@@ -31,6 +31,7 @@ export type BinaryUnit<P> = {
   /**
    * Most bytes a packet's fields can take
    * @param packet instance to size
+   * @param stash collects what sizing works out
    */
-  bound(packet: object): number
+  size(packet: object, stash: unknown[]): number
 }

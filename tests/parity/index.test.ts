@@ -91,7 +91,7 @@ const cases: readonly (readonly [string, FieldType<unknown>, unknown[]])[] = [
     [null, 1.5, '<&>', [], { a: [1, { b: null }], c: 'd' }],
   ],
   ['custom', custom, [0, 41]],
-  ['list', Field.list(Field.string()), [[], ['a', '\ufeff', '&']]],
+  ['list', Field.list(Field.string()), [['a', '\ufeff', '&'], [], ['a']]],
   ['set', Field.set(Field.uint8()), [new Set(), new Set([1, 2])]],
   ['tuple', Field.tuple([Field.uint8(), Field.string()]), [[1, 'a']]],
   [
@@ -247,6 +247,11 @@ test.each(cases)(
         const packet = Sample.of({ before: 1, it: value, after: 2 })
         agree(routes, packet, `${name} in ${encoding}`)
       }
+    }
+
+    for (const route of ParityRoutes.compiled(Sample)) {
+      const packet = Sample.of({ before: 1, it: values.at(-1), after: 2 })
+      agree([route], packet, `${name} compiled`)
     }
   },
 )

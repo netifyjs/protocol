@@ -20,12 +20,17 @@ import { OptionalField } from '../../../field/optional/index.ts'
 import { QuantizedField } from '../../../field/quantized/index.ts'
 import { SetField } from '../../../field/set/index.ts'
 import { TextField } from '../../../field/text/index.ts'
+import { TransformField } from '../../../field/transform/index.ts'
 import { TupleField } from '../../../field/tuple/index.ts'
 import { UuidField } from '../../../field/uuid/index.ts'
 import type { SchemaType } from '../../../schema/index.ts'
+import type { Stash } from '../../../stash/index.ts'
+import type { TreeFields } from '../../../tree/index.ts'
 import { MessagePackWriter } from '../../writer/index.ts'
 import { ShapeBytes } from '../bytes/index.ts'
+import { MessagePackIsland } from '../island/index.ts'
 import { ShapePlan } from '../plan/index.ts'
+import { ShapeWriters } from '../writers/index.ts'
 
 /**
  * Most bytes a packet's MessagePack body takes, or -1
@@ -62,13 +67,15 @@ export class BoundCompiler {
     head: Uint8Array,
     keyBytes: readonly Uint8Array[],
     type: SchemaType<P>,
-  ): Bound | number | null {
+    fields: TreeFields,
+    stash: Stash,
+  ): Bound | number {
     let fixed = head.length
     for (let index = 1; index < keyBytes.length; index++) {
       fixed += keyBytes[index]?.length ?? 0
     }
 
-    const plan = new ShapePlan()
+    const plan = new ShapePlan(fields)
     const steps: string[] = []
     const entries = type.schema.entries
 
@@ -84,8 +91,6 @@ export class BoundCompiler {
         'size',
         plan,
       )
-      if (step === null) return null
-
       fixed += step.fixed
       if (step.steps.length > 0) {
         steps.push(`const ${valueName} = packet[${Compiled.key(entry.name)}]`)
@@ -99,6 +104,12 @@ export class BoundCompiler {
       plan.helpers.length > 0
         ? [`let size = ${String(fixed)}`, 'let depth = 0', ...plan.helpers]
         : [`let size = ${String(fixed)}`]
+    if (plan.stashes) {
+      plan.bind('held', stash)
+      preamble.push('const stash = []')
+      steps.push('held.keep(packet, stash)')
+    }
+
     return Compiled.build<Bound>(
       plan.parameters,
       plan.values,
@@ -121,6 +132,30 @@ export class BoundCompiler {
    * @param plan compilation state
    */
   private static emitValue(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    sizeVar: string,
+    plan: ShapePlan,
+  ): BoundStep {
+    const step = BoundCompiler.emitBody(field, value, tag, sizeVar, plan)
+    if (step !== null) return step
+
+    return {
+      fixed: 0,
+      steps: MessagePackIsland.emitBound(field, value, tag, sizeVar, plan),
+    }
+  }
+
+  /**
+   * Statements bounding one MessagePack field value, or null
+   * @param field what it holds
+   * @param value local variable holding the value
+   * @param tag suffix for helper variables
+   * @param sizeVar accumulator variable name
+   * @param plan compilation state
+   */
+  private static emitBody(
     field: FieldType<unknown>,
     value: string,
     tag: string,
@@ -194,8 +229,6 @@ export class BoundCompiler {
         sizeVar,
         plan,
       )
-      if (inner === null) return null
-
       return {
         fixed: 0,
         steps: [
@@ -216,8 +249,6 @@ export class BoundCompiler {
         sizeVar,
         plan,
       )
-      if (inner === null) return null
-
       const loop =
         inner.steps.length === 0
           ? [`${sizeVar} += ${value}.length * ${String(inner.fixed)}`]
@@ -243,8 +274,6 @@ export class BoundCompiler {
         sizeVar,
         plan,
       )
-      if (inner === null) return null
-
       const loop =
         inner.steps.length === 0
           ? [`${sizeVar} += ${value}.size * ${String(inner.fixed)}`]
@@ -277,8 +306,6 @@ export class BoundCompiler {
           sizeVar,
           plan,
         )
-        if (inner === null) return null
-
         fixed += inner.fixed
         if (inner.steps.length > 0) {
           steps.push(
@@ -291,18 +318,15 @@ export class BoundCompiler {
       return { fixed, steps }
     }
 
+    if (TransformField.is(field)) {
+      return BoundCompiler.emitTransform(field, value, tag, sizeVar, plan)
+    }
+
     if (field instanceof MapField) {
+      if (!ShapeWriters.keyed(field.key)) return null
+
       const keyVar = `mk_${tag}`
       const itemVar = `mv_${tag}`
-      const keyStep = BoundCompiler.emitValue(
-        field.key,
-        keyVar,
-        `${tag}_mk`,
-        sizeVar,
-        plan,
-      )
-      if (keyStep === null) return null
-
       const valStep = BoundCompiler.emitValue(
         field.value,
         itemVar,
@@ -310,8 +334,6 @@ export class BoundCompiler {
         sizeVar,
         plan,
       )
-      if (valStep === null) return null
-
       return {
         fixed: 5,
         steps: [
@@ -333,6 +355,44 @@ export class BoundCompiler {
     }
 
     return null
+  }
+
+  /**
+   * Steps encoding a value and adding up its wire form
+   * @param field the transform field
+   * @param value local variable holding it
+   * @param tag suffix for helper variables
+   * @param sizeVar running size in the bound
+   * @param plan compilation state
+   */
+  private static emitTransform(
+    field: TransformField<unknown, unknown>,
+    value: string,
+    tag: string,
+    sizeVar: string,
+    plan: ShapePlan,
+  ): BoundStep {
+    const wire = `tw_${tag}`
+    const owner = `tr_${tag}`
+    plan.bind(owner, field)
+    plan.stashes = true
+
+    const inner = BoundCompiler.emitValue(
+      field.inner,
+      wire,
+      `${tag}_w`,
+      sizeVar,
+      plan,
+    )
+    return {
+      fixed: inner.fixed,
+      steps: [
+        `let ${wire}`,
+        `try { ${wire} = ${owner}.encode(${value}) } catch { return -1 }`,
+        `stash.push(${wire})`,
+        ...inner.steps,
+      ],
+    }
   }
 
   /**
@@ -369,9 +429,7 @@ export class BoundCompiler {
         const entry = nestedSchema.entries[index]
         if (entry === undefined) continue
 
-        const encodedKey = ShapeBytes.encodeKey(entry.name)
-        if (encodedKey === null) return null
-
+        const encodedKey = ShapeBytes.encodeName(entry.name)
         nestedFixed += encodedKey.length
         const subVar = `nv_${String(helperId)}_${String(index)}`
         const step = BoundCompiler.emitValue(
@@ -381,8 +439,6 @@ export class BoundCompiler {
           'local',
           plan,
         )
-        if (step === null) return null
-
         nestedFixed += step.fixed
         if (step.steps.length > 0) {
           nestedSteps.push(
@@ -426,6 +482,8 @@ export class BoundCompiler {
   ): BoundStep | null {
     let helper = plan.helperOf(field)
     if (helper === undefined) {
+      if (!ShapeBytes.tagged(field)) return null
+
       const tagBytes = ShapeBytes.encodeKey(field.tag)
       if (tagBytes === null) return null
 
@@ -463,9 +521,7 @@ export class BoundCompiler {
           const entry = variantEntries[index]
           if (entry === undefined) continue
 
-          const encodedKey = ShapeBytes.encodeKey(entry.name)
-          if (encodedKey === null) return null
-
+          const encodedKey = ShapeBytes.encodeName(entry.name)
           variantFixed += encodedKey.length
           const subVar = `dv_${String(helperId)}_${String(variantIndex)}_${String(index)}`
           const step = BoundCompiler.emitValue(
@@ -475,8 +531,6 @@ export class BoundCompiler {
             'local',
             plan,
           )
-          if (step === null) return null
-
           variantFixed += step.fixed
           if (step.steps.length > 0) {
             variantSteps.push(

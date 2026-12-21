@@ -2,19 +2,23 @@ import { ByteBuf, EncoderError, type Endian } from '@netifyjs/netify'
 
 import { Compiled } from '../../../../compiled/index.ts'
 import type { FieldType } from '../../../../field/base/index.ts'
+import { CustomField } from '../../../../field/custom/index.ts'
 import { DiscriminatedField } from '../../../../field/discriminated/index.ts'
 import { FallbackField } from '../../../../field/fallback/index.ts'
+import { JsonField } from '../../../../field/json/index.ts'
 import { ListField } from '../../../../field/list/index.ts'
 import { MapField } from '../../../../field/map/index.ts'
 import { NestedField } from '../../../../field/nested/index.ts'
 import { OptionalField } from '../../../../field/optional/index.ts'
 import { SetField } from '../../../../field/set/index.ts'
+import { TextField } from '../../../../field/text/index.ts'
 import { TransformField } from '../../../../field/transform/index.ts'
 import { TupleField } from '../../../../field/tuple/index.ts'
 import { UnionField } from '../../../../field/union/index.ts'
 import { UuidField } from '../../../../field/uuid/index.ts'
 import type { SchemaType } from '../../../../schema/index.ts'
-import type { WireCache } from '../../cache/index.ts'
+import type { Stash } from '../../../../stash/index.ts'
+import { BinaryFieldInspector } from '../../inspect/index.ts'
 import { DirectBits } from '../bits/index.ts'
 import type { DirectContext } from '../context/index.ts'
 import { DirectWriteLeaves } from '../leaves/index.ts'
@@ -41,7 +45,7 @@ export class DirectWriteCompiler {
    * @param opcode packet opcode on the wire
    * @param maxFrameLength largest frame body allowed
    * @param maxDecompressedBytes largest uncompressed payload allowed for compressed framing, or null
-   * @param caches per-entry transform wire caches shared with bound, or null
+   * @param stash carries values from sizing, or null
    */
   public static compile(
     type: SchemaType<unknown>,
@@ -51,8 +55,8 @@ export class DirectWriteCompiler {
     opcode: number,
     maxFrameLength: number,
     maxDecompressedBytes: number | null = null,
-    caches: ReadonlyMap<number, WireCache> | null = null,
-  ): DirectWrite | null {
+    stash: Stash | null = null,
+  ): DirectWrite {
     const schema = type.schema
     const little = endian === 'little'
     const compressed = maxDecompressedBytes !== null
@@ -115,10 +119,7 @@ export class DirectWriteCompiler {
         valueName,
         tag,
         context,
-        caches?.get(index) ?? null,
       )
-      if (step === null) return null
-
       steps.push(`const ${valueName} = packet[${key}]`)
       if (step.length > 0) steps.push(step)
     }
@@ -162,6 +163,16 @@ export class DirectWriteCompiler {
             ...context.helpers,
           ]
         : [`let at = offset + ${String(header)}`]
+    if (stash !== null) {
+      parameters.push('held')
+      values.push(stash)
+      preamble.push(
+        'const stash = held.take(packet)',
+        "if (stash === null) throw new Failure('Packet has no size yet')",
+        'let taken = 0',
+      )
+    }
+
     return Compiled.build<DirectWrite>(
       parameters,
       values,
@@ -180,15 +191,13 @@ export class DirectWriteCompiler {
    * @param value local variable holding the value
    * @param tag suffix for helper variables
    * @param context compilation state
-   * @param cache wire value slot shared with bound, or null
    */
   private static emitField(
     field: FieldType<unknown>,
     value: string,
     tag: string,
     context: DirectContext,
-    cache: WireCache | null = null,
-  ): string | null {
+  ): string {
     const leaf = DirectWriteLeaves.emit(field, value, tag, context)
     if (leaf !== null) return leaf
 
@@ -230,8 +239,6 @@ export class DirectWriteCompiler {
         `${tag}_d`,
         context,
       )
-      if (inner === null) return null
-
       return fuse(inner, '')
     }
 
@@ -242,8 +249,6 @@ export class DirectWriteCompiler {
         `${tag}_o`,
         context,
       )
-      if (inner === null) return null
-
       return fuse(
         `if (${value} === null) { target[at++] = 0 } else {\ntarget[at++] = 1\n${inner}\n}`,
         '',
@@ -258,8 +263,6 @@ export class DirectWriteCompiler {
         `${tag}_l`,
         context,
       )
-      if (inner === null) return null
-
       const listChecks = [`!Array.isArray(${value})`]
       if (field.min > 0) {
         listChecks.push(`${value}.length < ${String(field.min)}`)
@@ -299,8 +302,6 @@ export class DirectWriteCompiler {
         `${tag}_s`,
         context,
       )
-      if (inner === null) return null
-
       const setChecks = [`!(${value} instanceof Set)`]
       if (field.min > 0) setChecks.push(`${value}.size < ${String(field.min)}`)
       if (field.max !== null) {
@@ -342,8 +343,6 @@ export class DirectWriteCompiler {
           `${tag}_t${String(index)}`,
           context,
         )
-        if (inner === null) return null
-
         lines.push(`const ${itemVar} = ${value}[${String(index)}]`)
         if (inner.length > 0) lines.push(inner)
       }
@@ -360,16 +359,12 @@ export class DirectWriteCompiler {
         `${tag}_mk`,
         context,
       )
-      if (keyInner === null) return null
-
       const valInner = DirectWriteCompiler.emitField(
         field.value,
         itemVar,
         `${tag}_mv`,
         context,
       )
-      if (valInner === null) return null
-
       const mapChecks = [`!(${value} instanceof Map)`]
       if (field.min > 0) mapChecks.push(`${value}.size < ${String(field.min)}`)
       if (field.max !== null) {
@@ -401,8 +396,6 @@ export class DirectWriteCompiler {
 
     if (field instanceof NestedField) {
       const helper = DirectWriteCompiler.emitNestedHelper(field.type, context)
-      if (helper === null) return null
-
       const lines: string[] = []
       if (field.rules.length > 0) {
         bindField()
@@ -421,8 +414,6 @@ export class DirectWriteCompiler {
       const cases: string[] = []
       for (const entry of field.entries) {
         const helper = DirectWriteCompiler.emitNestedHelper(entry.type, context)
-        if (helper === null) return null
-
         cases.push(`case ${String(entry.index)}: ${helper}(${value}); break`)
       }
 
@@ -451,8 +442,6 @@ export class DirectWriteCompiler {
           `${tag}_u${String(index)}`,
           context,
         )
-        if (memberCode === null) return null
-
         cases.push(`case ${String(index)}: {\n${memberCode}\nbreak\n}`)
       }
 
@@ -460,8 +449,12 @@ export class DirectWriteCompiler {
       const idxVar = `ui_${tag}`
       const lines: string[] = [...ruleLines()]
       lines.push(
-        `const ${idxVar} = ${owner}.pick(${value})`,
-        `if (${idxVar} < 0) throw new Failure('Value matches no member')`,
+        ...(BinaryFieldInspector.carried(field)
+          ? [`const ${idxVar} = stash[taken++]`]
+          : [
+              `const ${idxVar} = ${owner}.candidate(${value})`,
+              `if (${idxVar} < 0) throw new Failure('Value matches no member')`,
+            ]),
         `target[at++] = ${idxVar}`,
         `switch (${idxVar}) {`,
         ...cases,
@@ -478,47 +471,46 @@ export class DirectWriteCompiler {
         `${tag}_tr`,
         context,
       )
-      if (innerCode === null) return null
-
       bindField()
-      const lines: string[] = [`let ${wireVar}`]
-      if (cache !== null) {
-        const cacheVar = `wc_${tag}`
-        parameters.push(cacheVar)
-        values.push(cache)
-        lines.push(
-          `if (${cacheVar}.has && Object.is(${cacheVar}.input, ${value})) {`,
-          `${wireVar} = ${cacheVar}.wire`,
-          `${cacheVar}.has = false`,
-          `${cacheVar}.input = undefined`,
-          `${cacheVar}.wire = undefined`,
-          '} else {',
-          `${cacheVar}.has = false`,
-          `${cacheVar}.input = undefined`,
-          `${cacheVar}.wire = undefined`,
-          'try {',
-          `${wireVar} = ${owner}.encode(${value})`,
-          '} catch {',
-          "throw new Failure('Value is invalid')",
-          '}',
-          '}',
-        )
-      } else {
-        lines.push(
-          'try {',
-          `${wireVar} = ${owner}.encode(${value})`,
-          '} catch {',
-          "throw new Failure('Value is invalid')",
-          '}',
-        )
-      }
+      const lines: string[] = BinaryFieldInspector.carried(field)
+        ? [`const ${wireVar} = stash[taken++]`]
+        : [
+            `let ${wireVar}`,
+            'try {',
+            `${wireVar} = ${owner}.encode(${value})`,
+            '} catch {',
+            "throw new Failure('Value is invalid')",
+            '}',
+          ]
 
       if (innerCode.length > 0) lines.push(innerCode)
       lines.push(...ruleLines())
       return lines.join('\n')
     }
 
-    return null
+    if (field instanceof JsonField) {
+      const textVar = `jt_${tag}`
+      return [
+        `const ${textVar} = stash[taken++]`,
+        DirectWriteLeaves.emit(
+          new TextField({ prefix: field.prefix }),
+          textVar,
+          `${tag}_j`,
+          context,
+        ) ?? '',
+      ].join('\n')
+    }
+
+    if (field instanceof CustomField) {
+      const bytesVar = `cb_${tag}`
+      return [
+        `const ${bytesVar} = stash[taken++]`,
+        `target.set(${bytesVar}, at)`,
+        `at += ${bytesVar}.length`,
+      ].join('\n')
+    }
+
+    throw new Error('Field has no binary form')
   }
 
   /**
@@ -529,7 +521,7 @@ export class DirectWriteCompiler {
   private static emitNestedHelper(
     type: SchemaType<unknown>,
     context: DirectContext,
-  ): string | null {
+  ): string {
     const existing = context.helperNames.get(type)
     if (existing !== undefined) return existing
 
@@ -568,8 +560,6 @@ export class DirectWriteCompiler {
         `n${String(helperId)}_${String(index)}`,
         context,
       )
-      if (step === null) return null
-
       nestedSteps.push(`const ${fieldVar} = packet[${key}]`)
       if (step.length > 0) nestedSteps.push(step)
     }

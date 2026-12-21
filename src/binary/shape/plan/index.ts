@@ -5,23 +5,15 @@ import type { FieldType } from '../../../field/base/index.ts'
 import { BigIntField } from '../../../field/bigint/index.ts'
 import { BooleanField } from '../../../field/boolean/index.ts'
 import { BytesField } from '../../../field/bytes/index.ts'
-import { ChoiceField } from '../../../field/choice/index.ts'
-import { DateField } from '../../../field/date/index.ts'
 import { FallbackField } from '../../../field/fallback/index.ts'
-import { FlagsField } from '../../../field/flags/index.ts'
 import { ListField } from '../../../field/list/index.ts'
-import { LiteralField } from '../../../field/literal/index.ts'
 import { MapField } from '../../../field/map/index.ts'
 import { NestedField } from '../../../field/nested/index.ts'
 import { NumberField } from '../../../field/number/index.ts'
 import { OptionalField } from '../../../field/optional/index.ts'
-import { QuantizedField } from '../../../field/quantized/index.ts'
 import { SetField } from '../../../field/set/index.ts'
 import { TextField } from '../../../field/text/index.ts'
-import { TransformField } from '../../../field/transform/index.ts'
 import { TupleField } from '../../../field/tuple/index.ts'
-import { UnionField } from '../../../field/union/index.ts'
-import { UuidField } from '../../../field/uuid/index.ts'
 import { Packet } from '../../../packet/index.ts'
 import type { SchemaType } from '../../../schema/index.ts'
 import type { Bound } from '../bound/index.ts'
@@ -30,7 +22,6 @@ import { DirectBits } from '../direct/bits/index.ts'
 import type { Encode } from '../encode/index.ts'
 import { BinaryFieldInspector } from '../inspect/index.ts'
 import type { Read } from '../read/index.ts'
-import type { ShapeResolver } from '../resolver/index.ts'
 import type { Size } from '../size/index.ts'
 import type { BoundWalk } from '../walk/index.ts'
 import type { Write } from '../write/index.ts'
@@ -170,14 +161,14 @@ export class BinaryShapePlan {
    * @param varied names of variable-width fields
    * @param variedFields variable-width field descriptors
    * @param sizes sizers for variable-width fields
-   * @param resolve nested shape compiler
+   * @param carries whether sizing works values out for the writer
    */
   public static compileBound(
     fixed: number,
     varied: readonly string[],
     variedFields: readonly FieldType<unknown>[],
     sizes: readonly Size[],
-    resolve: ShapeResolver,
+    carries: boolean,
   ): Bound {
     if (varied.length === 0) {
       return Compiled.build<Bound>(
@@ -190,7 +181,7 @@ export class BinaryShapePlan {
     const parameters: string[] = ['fixed']
     const values: unknown[] = [fixed]
     const steps: string[] = ['let total = fixed']
-    const walk: BoundWalk = { resolve, seen: new Set<unknown>(), fields: 0 }
+    const walk: BoundWalk = { seen: new Set<unknown>(), fields: 0 }
 
     for (let index = 0; index < varied.length; index++) {
       const name = varied[index] ?? ''
@@ -215,15 +206,18 @@ export class BinaryShapePlan {
       const label = `s${String(index)}`
       parameters.push(label)
       values.push(sizes[index])
-      steps.push(`total += ${label}(${expression})`)
+      steps.push(`total += ${label}(${expression}${carries ? ', stash' : ''})`)
     }
 
     return Compiled.build<Bound>(
       parameters,
       values,
-      ['return function bound(packet) {', ...steps, 'return total', '}'].join(
-        '\n',
-      ),
+      [
+        `return function bound(${carries ? 'packet, stash' : 'packet'}) {`,
+        ...steps,
+        'return total',
+        '}',
+      ].join('\n'),
     )
   }
 
@@ -308,67 +302,6 @@ export class BinaryShapePlan {
   }
 
   /**
-   * Static upper byte width of a fixed-size field, or null
-   * @param field field descriptor
-   * @param resolve nested shape compiler
-   * @param seen nested packet classes already on the current walk
-   */
-  private static fixedBytes(
-    field: FieldType<unknown>,
-    resolve: ShapeResolver,
-    seen: Set<unknown>,
-  ): number | null {
-    if (field instanceof NumberField) {
-      return BinaryFieldInspector.widths[field.kind]
-    }
-
-    if (field instanceof QuantizedField) return field.width
-    if (field instanceof BigIntField) return 8
-    if (field instanceof BooleanField) return 1
-    if (field instanceof UuidField) return UuidField.byteLength
-    if (FlagsField.is(field)) return field.width
-    if (field instanceof DateField) return 8
-    if (ChoiceField.is(field)) return field.width
-    if (field instanceof LiteralField) return 0
-    if (field instanceof BytesField) return field.fixed
-    if (FallbackField.is(field) || TransformField.is(field)) {
-      return BinaryShapePlan.fixedBytes(field.inner, resolve, seen)
-    }
-
-    if (TupleField.is(field)) {
-      let total = 0
-      for (const item of field.items) {
-        const size = BinaryShapePlan.fixedBytes(item, resolve, seen)
-        if (size === null) return null
-
-        total += size
-      }
-
-      return total
-    }
-
-    if (field instanceof UnionField) {
-      let widest = 0
-      for (const member of field.members) {
-        const size = BinaryShapePlan.fixedBytes(member, resolve, seen)
-        if (size === null) return null
-        if (size > widest) widest = size
-      }
-
-      return 1 + widest
-    }
-
-    if (field instanceof NestedField) {
-      if (seen.has(field.type)) return null
-
-      const shape = resolve(field.type)
-      return shape.fixedOnly ? shape.fixed : null
-    }
-
-    return null
-  }
-
-  /**
    * Inline bound statements for a field, or null
    * @param field field descriptor
    * @param value local variable holding the value
@@ -393,7 +326,7 @@ export class BinaryShapePlan {
       )
     }
 
-    const fixed = BinaryShapePlan.fixedBytes(field, walk.resolve, walk.seen)
+    const fixed = BinaryFieldInspector.most(field)
     if (fixed !== null) {
       return fixed === 0 ? [] : [`total += ${String(fixed)}`]
     }
@@ -411,11 +344,7 @@ export class BinaryShapePlan {
     }
 
     if (field instanceof OptionalField) {
-      const innerFixed = BinaryShapePlan.fixedBytes(
-        field.inner,
-        walk.resolve,
-        walk.seen,
-      )
+      const innerFixed = BinaryFieldInspector.most(field.inner)
       if (innerFixed !== null) {
         return [`total += ${value} === null ? 1 : ${String(1 + innerFixed)}`]
       }
@@ -433,11 +362,7 @@ export class BinaryShapePlan {
     }
 
     if (field instanceof ListField) {
-      const itemFixed = BinaryShapePlan.fixedBytes(
-        field.item,
-        walk.resolve,
-        walk.seen,
-      )
+      const itemFixed = BinaryFieldInspector.most(field.item)
       if (itemFixed !== null) {
         return [
           `total += ${String(field.prefix)} + (Array.isArray(${value}) ? ${value}.length * ${String(itemFixed)} : 0)`,
@@ -466,11 +391,7 @@ export class BinaryShapePlan {
     }
 
     if (field instanceof SetField) {
-      const itemFixed = BinaryShapePlan.fixedBytes(
-        field.item,
-        walk.resolve,
-        walk.seen,
-      )
+      const itemFixed = BinaryFieldInspector.most(field.item)
       if (itemFixed !== null) {
         return [
           `total += ${String(field.prefix)} + (${value} instanceof Set ? ${value}.size * ${String(itemFixed)} : 0)`,
@@ -498,16 +419,8 @@ export class BinaryShapePlan {
     }
 
     if (field instanceof MapField) {
-      const keyFixed = BinaryShapePlan.fixedBytes(
-        field.key,
-        walk.resolve,
-        walk.seen,
-      )
-      const valFixed = BinaryShapePlan.fixedBytes(
-        field.value,
-        walk.resolve,
-        walk.seen,
-      )
+      const keyFixed = BinaryFieldInspector.most(field.key)
+      const valFixed = BinaryFieldInspector.most(field.value)
       if (keyFixed !== null && valFixed !== null) {
         return [
           `total += ${String(field.prefix)} + (${value} instanceof Map ? ${value}.size * ${String(keyFixed + valFixed)} : 0)`,
@@ -562,11 +475,7 @@ export class BinaryShapePlan {
         const item = field.items[index]
         if (item === undefined) continue
 
-        const itemFixed = BinaryShapePlan.fixedBytes(
-          item,
-          walk.resolve,
-          walk.seen,
-        )
+        const itemFixed = BinaryFieldInspector.most(item)
         if (itemFixed !== null) {
           fixedTotal += itemFixed
           continue
@@ -615,11 +524,7 @@ export class BinaryShapePlan {
         const entry = field.type.schema.entries[index]
         if (entry === undefined) continue
 
-        const entryFixed = BinaryShapePlan.fixedBytes(
-          entry.field,
-          walk.resolve,
-          walk.seen,
-        )
+        const entryFixed = BinaryFieldInspector.most(entry.field)
         if (entryFixed !== null) {
           fixedTotal += entryFixed
           continue

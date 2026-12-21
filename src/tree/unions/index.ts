@@ -6,28 +6,12 @@ import { ChoiceField } from '../../field/choice/index.ts'
 import { LiteralField } from '../../field/literal/index.ts'
 import { NestedField } from '../../field/nested/index.ts'
 import { TransformField } from '../../field/transform/index.ts'
-import type { UnionField } from '../../field/union/index.ts'
-import type { SchemaEntry } from '../../schema/index.ts'
+import { type UnionField, UnionTag } from '../../field/union/index.ts'
 import { TreeLeaves } from '../leaves/index.ts'
 import type { TreeRead } from '../read/index.ts'
 import type { TreeStyle } from '../style/index.ts'
 import { TreeTag } from '../tag/index.ts'
 import type { TreeWrite } from '../write/index.ts'
-
-/**
- * The literal field that tells a union's packets apart
- */
-type Discriminator = {
-  /**
-   * Its name in every packet
-   */
-  readonly key: string
-
-  /**
-   * Each packet by its value
-   */
-  readonly members: ReadonlyMap<unknown, NestedField<unknown>>
-}
 
 /**
  * Tries a plain value as one union member, giving its value or a miss
@@ -301,50 +285,18 @@ export class TreeUnions {
     )
     if (nested.length !== members.length) throw new Error('Union is ambiguous')
 
-    const tag = TreeUnions.discriminator(nested)
+    const tag = UnionTag.of(nested)
     if (tag === null) throw new Error('Union is ambiguous')
 
-    const readers = new Map<unknown, TreeRead>()
-    for (const [value, member] of tag.members) {
-      readers.set(value, buildRead(member, style))
-    }
+    const readers = nested.map((member: NestedField<unknown>): TreeRead =>
+      buildRead(member, style),
+    )
 
     return (raw: unknown): unknown => {
-      const read = readers.get((raw as Record<string, unknown>)[tag.key])
+      const read = readers[tag.index(raw as object)]
       if (read === undefined) throw new DecoderError('Value matches no member')
 
       return read(raw)
     }
-  }
-
-  /**
-   * A literal field every packet has under one name with its own value, or null
-   * @param members packets a union can be
-   */
-  private static discriminator(
-    members: readonly NestedField<unknown>[],
-  ): Discriminator | null {
-    const first = members[0]
-    if (first === undefined) return null
-
-    for (const entry of first.type.schema.entries) {
-      if (!(entry.field instanceof LiteralField)) continue
-
-      const found = new Map<unknown, NestedField<unknown>>()
-      for (const member of members) {
-        const field = member.type.schema.entries.find(
-          (each: SchemaEntry): boolean => each.name === entry.name,
-        )?.field
-        if (!(field instanceof LiteralField)) break
-
-        found.set(field.value, member)
-      }
-
-      if (found.size === members.length) {
-        return { key: entry.name, members: found }
-      }
-    }
-
-    return null
   }
 }

@@ -10,7 +10,6 @@ import type { BinaryUnit } from '../../binary/shape/unit/index.ts'
 import type { Write } from '../../binary/shape/write/index.ts'
 import { BinaryFieldWriters } from '../../binary/shape/writers/index.ts'
 import { PacketWriter } from '../../binary/writer/index.ts'
-import { Compiled } from '../../compiled/index.ts'
 import { TransformField } from '../../field/transform/index.ts'
 import { Packet } from '../../packet/index.ts'
 import type { SchemaEntry, SchemaType } from '../../schema/index.ts'
@@ -175,7 +174,7 @@ export class DeltaCodec<P extends object> {
     const merger =
       maker === null ? null : DeltaPlan.merger<P>(type.schema.entries, maker)
     const differ = DeltaPlan.differ<P>(type.schema.entries, comparators, writes)
-    const fastRead = Compiled.supported() ? shape.compileFastRead('big') : null
+    const fastRead = shape.compileFastRead()
 
     this.type = type
     this.isClass = typeof type === 'function'
@@ -276,12 +275,7 @@ export class DeltaCodec<P extends object> {
   public encodeFull(state: P): Uint8Array {
     this.writer.start(1)
     this.writer.put(0, 1, DeltaCodec.fullMode)
-    try {
-      this.shape.write(state, this.writer)
-    } finally {
-      this.shape.clearCaches()
-    }
-
+    this.shape.write(state, this.writer)
     return this.writer.copy()
   }
 

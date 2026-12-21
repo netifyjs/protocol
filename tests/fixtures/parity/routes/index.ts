@@ -20,9 +20,16 @@ import {
   XmlProtocol,
   type SchemaType,
 } from '../../../../src/index.ts'
+import { JsonByteReader } from '../../../../src/json/read/compiler/index.ts'
+import { JsonByteWriter } from '../../../../src/json/write/compiler/index.ts'
 import { MessagePackReader } from '../../../../src/msgpack/reader/index.ts'
+import { MessagePackShape } from '../../../../src/msgpack/shape/index.ts'
 import { MessagePackWriter } from '../../../../src/msgpack/writer/index.ts'
-import { TreeShape } from '../../../../src/tree/index.ts'
+import { TreeFields, TreeShape } from '../../../../src/tree/index.ts'
+import {
+  XmlReadCompiler,
+  XmlWriteCompiler,
+} from '../../../../src/xml/protocol/bytes/index.ts'
 import { XmlShape } from '../../../../src/xml/shape/index.ts'
 import { type ParityRoute } from '../route/index.ts'
 
@@ -194,6 +201,92 @@ export class ParityRoutes {
         },
       },
     ]
+  }
+
+  /**
+   * Paths that only run compiled code
+   * @param type packet under test
+   */
+  public static compiled(type: SchemaType<object>): readonly ParityRoute[] {
+    const bytes = Runtime.current.bytes
+    const json = new TreeFields({ text: false, bigints: false, bytes: false })
+    const xml = new TreeFields({ text: true, bigints: false, bytes: false })
+    const pack = MessagePackShape.of<object>(
+      'type',
+      'it',
+      type,
+      new TreeFields({ text: false, bigints: true, bytes: true }),
+    )
+    if (pack === null) throw new Error('Nothing was compiled')
+
+    const shape = BinaryShape.of<object>(type)
+    const write = shape.compileFastWrite(2, 1, 1, 65_535)
+    const read = shape.compileFastRead()
+
+    return [
+      {
+        name: 'binary',
+        encode: (packet: object): Uint8Array => {
+          const target = new Uint8Array(3 + shape.bound(packet))
+          return target.slice(0, write(packet, target, 0))
+        },
+        decode: (bytes: Uint8Array): unknown => read(bytes, 3, bytes.length),
+      },
+      ParityRoutes.direct(
+        'json',
+        '{"type":"it"'.length,
+        JsonByteReader.compile<object>(type, bytes, json),
+        JsonByteWriter.compile<object>('type', 'it', 0x0a, type, bytes, json),
+      ),
+      ParityRoutes.direct(
+        'xml',
+        '<it>'.length,
+        XmlReadCompiler.compile<object>('it', type, xml),
+        XmlWriteCompiler.compile<object>('it', 0x0a, type, xml),
+      ),
+      {
+        name: 'msgpack',
+        encode: (packet: object): Uint8Array => {
+          const target = new Uint8Array(
+            Math.max(pack.fixedBound, pack.bound(packet)),
+          )
+          return target.slice(0, pack.write(packet, target, 0))
+        },
+        decode: (body: Uint8Array): unknown =>
+          pack.read(body, '#-type-it'.length, body.length),
+      },
+    ]
+  }
+
+  /**
+   * A compiled text reader and writer as a route
+   * @param name what to call it
+   * @param start length of the opening
+   * @param read reads what's after the opening
+   * @param pair sizes and writes a packet
+   */
+  private static direct(
+    name: string,
+    start: number,
+    read: (bytes: Uint8Array, start: number, end: number) => object | null,
+    pair: {
+      readonly bound: (packet: object) => number
+      readonly write: (
+        packet: object,
+        target: Uint8Array,
+        offset: number,
+      ) => number
+    },
+  ): ParityRoute {
+    return {
+      name,
+      encode: (packet: object): Uint8Array => {
+        const target = new Uint8Array(pair.bound(packet))
+        return target.slice(0, pair.write(packet, target, 0))
+      },
+      decode: (bytes: Uint8Array): unknown =>
+        read(bytes, start, bytes.length - 1),
+    }
   }
 
   /**

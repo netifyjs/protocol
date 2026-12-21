@@ -15,6 +15,7 @@ import {
   PacketDispatcher,
   Schema,
   type BinaryFrameCodec,
+  type NestedField,
   type SchemaType,
 } from '../../src/index.ts'
 import {
@@ -617,4 +618,73 @@ test('keeps compiled source small for deep trees of packets', (): void => {
   const bytes = binary.encode(value) ?? new Uint8Array(0)
   expect<object | null>(binary.decode(ByteBuf.wrap(bytes))).toEqual(value)
   expect<number>(Math.max(...sizes)).toBeLessThan(100_000)
+})
+
+test('turns each value into its wire form once', (): void => {
+  let encoded = 0
+  let checked = 0
+  const word = Field.transform<string, string>(Field.string(), {
+    decode: (wire: string): string => wire.toLowerCase(),
+    encode: (value: string): string => {
+      encoded += 1
+      return value.toUpperCase()
+    },
+  })
+
+  /**
+   * One side of a union
+   * @class
+   */
+  class Walk extends Packet.of({
+    kind: Field.literal('walk'),
+    note: Field.string().check((note: string): string | null => {
+      checked += 1
+      return note === 'bad' ? 'Note is invalid' : null
+    }),
+  }) {}
+
+  /**
+   * Other side of a union
+   * @class
+   */
+  class Stop extends Packet.of({
+    kind: Field.literal('stop'),
+    note: Field.string(),
+  }) {}
+
+  /**
+   * Packet of values worked out before writing
+   * @class
+   */
+  class Work extends Packet.of({
+    words: Field.list<string>(word),
+    maybe: Field.optional<string>(word),
+    move: Field.union<[NestedField<Stop>, NestedField<Walk>]>([
+      Field.packet<Stop>(Stop),
+      Field.packet<Walk>(Walk),
+    ]),
+  }) {}
+
+  const protocol = BinaryProtocol.of({ length: 2, opcode: 1 }).add<Work>(
+    1,
+    Work,
+  )
+  const work = (note: string): Work =>
+    Work.of({
+      words: ['a', 'b', 'c'],
+      maybe: 'd',
+      move: Walk.of({ kind: 'walk', note }),
+    })
+  const packet = work('hi')
+  checked = 0
+  const bytes = protocol.encode(packet)
+
+  expect<number>(encoded).toBe(4)
+  expect<number>(checked).toBe(1)
+  if (bytes === null) throw new Error('Expected bytes')
+
+  expect<unknown>(protocol.decode(ByteBuf.wrap(bytes))).toEqual(packet)
+  expect<() => unknown>((): unknown => protocol.encode(work('bad'))).toThrow(
+    'Note is invalid',
+  )
 })

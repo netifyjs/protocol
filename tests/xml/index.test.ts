@@ -3,6 +3,7 @@ import { expect, test } from 'bun:test'
 import { ByteBuf, EmbeddedChannel } from '@netifyjs/netify'
 
 import { Field, Packet, Schema, Session, XmlProtocol } from '../../src/index.ts'
+import { TreeFields } from '../../src/tree/index.ts'
 import { XmlReadCompiler } from '../../src/xml/protocol/bytes/reader/compiler/index.ts'
 import { XmlShape } from '../../src/xml/shape/index.ts'
 import {
@@ -382,8 +383,8 @@ test('decodes 16-digit safe integers on the XML byte reader fast path', (): void
   const fastReader = XmlReadCompiler.compile<SafeIntegerPacket>(
     'safe',
     SafeIntegerPacket,
+    new TreeFields({ text: true, bigints: false, bytes: false }),
   )
-  if (fastReader === null) throw new Error('Expected compiled XML byte reader')
 
   const encoder = new TextEncoder()
   const maxSafe = 9_007_199_254_740_991

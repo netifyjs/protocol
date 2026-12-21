@@ -26,19 +26,17 @@ export class BinaryFieldWriters {
    * @param field field descriptor
    * @param resolve nested shape compiler
    * @param cache wire value slot shared with the sizer, or null
-   * @param plain prebuilt unchecked writer, or null
    */
   public static compile(
     field: FieldType<unknown>,
     resolve: ShapeResolver,
     cache: WireCache | null = null,
-    plain: Write | null = null,
   ): Write {
     if (TransformField.is(field)) {
       return BinaryFieldWriters.transform(field, resolve, cache)
     }
 
-    const write = plain ?? BinaryFieldEncoders.plain(field, resolve)
+    const write = BinaryFieldEncoders.plain(field, resolve)
     if (field.kind === 'nested') {
       return (value: unknown, writer: PacketWriter): void => {
         if (typeof value !== 'object' || value === null) {

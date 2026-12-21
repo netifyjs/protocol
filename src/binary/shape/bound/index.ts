@@ -1,4 +1,4 @@
 /**
- * Most bytes a whole packet's fields take
+ * Most bytes a packet's fields take
  */
-export type Bound = (packet: object) => number
+export type Bound = (packet: object, stash: unknown[]) => number

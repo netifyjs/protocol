@@ -1,4 +1,6 @@
-import type { SchemaType } from '../../../schema/index.ts'
+import type { SchemaEntry, SchemaType } from '../../../schema/index.ts'
+import { Stash } from '../../../stash/index.ts'
+import type { TreeFields } from '../../../tree/index.ts'
 import { BoundCompiler } from '../bound/index.ts'
 import { ShapeBytes } from '../bytes/index.ts'
 import { DecodeCompiler } from '../decoder/index.ts'
@@ -57,7 +59,7 @@ export class MessagePackShape<P = object> {
   /**
    * Reads the remaining map fields straight into a packet, or null
    */
-  private readonly decoder: Decode<P> | null
+  private readonly decoder: Decode<P>
 
   /**
    * @param entries total entries in the wire map
@@ -65,7 +67,7 @@ export class MessagePackShape<P = object> {
    * @param fixedBound constant upper bound in bytes, or -1
    * @param measurer computes an upper bound on the body size, or null
    * @param encoder writes the body straight into a target array
-   * @param decoder direct byte decoder, or null
+   * @param decoder direct byte decoder
    */
   private constructor(
     entries: number,
@@ -73,7 +75,7 @@ export class MessagePackShape<P = object> {
     fixedBound: number,
     measurer: Bound | null,
     encoder: Encode,
-    decoder: Decode<P> | null,
+    decoder: Decode<P>,
   ) {
     this.entries = entries
     this.fewest = fewest
@@ -93,6 +95,7 @@ export class MessagePackShape<P = object> {
     tag: string,
     name: string,
     type: SchemaType<P>,
+    treeFields: TreeFields,
   ): MessagePackShape<P> | null {
     const schema = type.schema
     const fields = schema.entries
@@ -103,13 +106,9 @@ export class MessagePackShape<P = object> {
     const nameBytes = ShapeBytes.encodeKey(name)
     if (tagBytes === null || nameBytes === null) return null
 
-    const keyBytes: Uint8Array[] = []
-    for (const entry of fields) {
-      const encoded = ShapeBytes.encodeKey(entry.name)
-      if (encoded === null) return null
-
-      keyBytes.push(encoded)
-    }
+    const keyBytes = fields.map((entry: SchemaEntry): Uint8Array =>
+      ShapeBytes.encodeName(entry.name),
+    )
 
     const mapHeader =
       total <= 15
@@ -120,15 +119,26 @@ export class MessagePackShape<P = object> {
     if (firstKey !== undefined) headParts.push(firstKey)
 
     const head = ShapeBytes.join(headParts)
-    const measured = BoundCompiler.compile<P>(head, keyBytes, type)
-    if (measured === null) return null
+    const stash = new Stash()
+    const measured = BoundCompiler.compile<P>(
+      head,
+      keyBytes,
+      type,
+      treeFields,
+      stash,
+    )
 
     const fixedBound = typeof measured === 'number' ? measured : -1
     const measurer = typeof measured === 'number' ? null : measured
-    const encoder = EncodeCompiler.compile<P>(head, keyBytes, type)
-    if (encoder === null) return null
+    const encoder = EncodeCompiler.compile<P>(
+      head,
+      keyBytes,
+      type,
+      treeFields,
+      stash,
+    )
 
-    const decoder = DecodeCompiler.compile<P>(keyBytes, type)
+    const decoder = DecodeCompiler.compile<P>(keyBytes, type, treeFields)
     return new MessagePackShape<P>(
       total,
       total - DecodeCompiler.gaps(schema),
@@ -220,6 +230,6 @@ export class MessagePackShape<P = object> {
     end: number,
     count: number = this.entries,
   ): P | null {
-    return this.decoder === null ? null : this.decoder(bytes, start, end, count)
+    return this.decoder(bytes, start, end, count)
   }
 }

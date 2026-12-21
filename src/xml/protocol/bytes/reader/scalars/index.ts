@@ -8,10 +8,12 @@ import { BytesField } from '../../../../../field/bytes/index.ts'
 import { ChoiceField } from '../../../../../field/choice/index.ts'
 import { DateField } from '../../../../../field/date/index.ts'
 import { FlagsField } from '../../../../../field/flags/index.ts'
+import { LiteralField } from '../../../../../field/literal/index.ts'
 import { NumberField } from '../../../../../field/number/index.ts'
 import { QuantizedField } from '../../../../../field/quantized/index.ts'
 import { TextField } from '../../../../../field/text/index.ts'
 import { UuidField } from '../../../../../field/uuid/index.ts'
+import { XmlShape } from '../../../../shape/index.ts'
 import { XmlScanner } from '../../../scanner/index.ts'
 import type { XmlReadState } from '../state/index.ts'
 
@@ -57,6 +59,17 @@ export class XmlReadScalars {
         `qr_${tag} = qr_${tag} < 0 ? 0 : qr_${tag} > ${steps} ? ${steps} : qr_${tag}`,
         `const qv_${tag} = ${min} + qr_${tag} * ${step}`,
         `${value} = qv_${tag} < ${min} ? ${min} : qv_${tag} > ${max} ? ${max} : qv_${tag}`,
+      ].join('\n')
+    }
+
+    if (field instanceof LiteralField) {
+      const literal = `lv_${tag}`
+      state.bind(literal, field.value)
+      return [
+        XmlReadScalars.emitByteMatch(
+          XmlScanner.textEncoder.encode(XmlShape.escape(String(field.value))),
+        ),
+        `${value} = ${literal}`,
       ].join('\n')
     }
 
@@ -404,7 +417,7 @@ export class XmlReadScalars {
    * @param value local variable to receive it
    * @param tag suffix for helper variables
    */
-  private static emitReadText(
+  public static emitReadText(
     field: TextField,
     value: string,
     tag: string,

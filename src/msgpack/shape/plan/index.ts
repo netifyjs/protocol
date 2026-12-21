@@ -1,3 +1,5 @@
+import type { TreeFields } from '../../../tree/index.ts'
+
 /**
  * Mutable compilation state shared across generated MessagePack helpers
  * @class
@@ -34,10 +36,27 @@ export class ShapePlan {
   private nextConst: number
 
   /**
+   * Plain readers and writers for values with no compiled code
+   */
+  public readonly fields: TreeFields
+
+  /**
+   * Whether any field uses the stash
+   */
+  public stashes: boolean
+
+  /**
+   * @param fields plain readers and writers for values with no compiled code
    * @param parameters initial closure parameter names
    * @param values initial closure parameter values
    */
-  public constructor(parameters: string[] = [], values: unknown[] = []) {
+  public constructor(
+    fields: TreeFields,
+    parameters: string[] = [],
+    values: unknown[] = [],
+  ) {
+    this.fields = fields
+    this.stashes = false
     this.parameters = parameters
     this.values = values
     this.helpers = []

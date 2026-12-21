@@ -6,6 +6,7 @@ import { BytesField } from '../../../../../field/bytes/index.ts'
 import { ChoiceField } from '../../../../../field/choice/index.ts'
 import { DateField } from '../../../../../field/date/index.ts'
 import { FlagsField } from '../../../../../field/flags/index.ts'
+import { LiteralField } from '../../../../../field/literal/index.ts'
 import { NumberField } from '../../../../../field/number/index.ts'
 import { QuantizedField } from '../../../../../field/quantized/index.ts'
 import { TextField } from '../../../../../field/text/index.ts'
@@ -100,6 +101,21 @@ export class XmlWriteScalars {
           `qv_${tag} = qv_${tag} < ${min} ? ${min} : qv_${tag} > ${max} ? ${max} : qv_${tag}`,
           `const fs_${tag} = String(qv_${tag})`,
           `for (let fi_${tag} = 0; fi_${tag} < fs_${tag}.length; fi_${tag}++) target[at++] = fs_${tag}.charCodeAt(fi_${tag})`,
+        ],
+      }
+    }
+
+    if (field instanceof LiteralField) {
+      const text = XmlScanner.textEncoder.encode(
+        XmlShape.escape(String(field.value)),
+      )
+      state.bindWrite(fieldName, field)
+      return {
+        fixed: text.length,
+        bound: [],
+        write: [
+          `if (${value} !== ${fieldName}.value) throw new Failure(${fieldName}.refusal(${value}) ?? 'Value is unexpected')`,
+          ...state.emitStaticLiteral(text),
         ],
       }
     }

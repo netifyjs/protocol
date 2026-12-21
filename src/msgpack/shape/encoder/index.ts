@@ -12,10 +12,14 @@ import { MapField } from '../../../field/map/index.ts'
 import { NestedField } from '../../../field/nested/index.ts'
 import { OptionalField } from '../../../field/optional/index.ts'
 import { SetField } from '../../../field/set/index.ts'
+import { TransformField } from '../../../field/transform/index.ts'
 import { TupleField } from '../../../field/tuple/index.ts'
 import { UuidField } from '../../../field/uuid/index.ts'
 import type { SchemaType } from '../../../schema/index.ts'
+import type { Stash } from '../../../stash/index.ts'
+import type { TreeFields } from '../../../tree/index.ts'
 import { ShapeBytes } from '../bytes/index.ts'
+import { MessagePackIsland } from '../island/index.ts'
 import { ShapePlan } from '../plan/index.ts'
 import { ShapeWriters } from '../writers/index.ts'
 
@@ -39,10 +43,13 @@ export class EncodeCompiler {
     head: Uint8Array,
     keyBytes: readonly Uint8Array[],
     type: SchemaType<P>,
-  ): Encode | null {
+    fields: TreeFields,
+    stash: Stash,
+  ): Encode {
     const schema = type.schema
     const entries = schema.entries
     const plan = new ShapePlan(
+      fields,
       [
         'schema',
         'Failure',
@@ -89,13 +96,11 @@ export class EncodeCompiler {
         String(index),
         plan,
       )
-      if (step === null) return null
-
       if (index > 0) {
         const keyBuffer = keyBytes[index]
-        if (keyBuffer === undefined) return null
-
-        steps.push(...ShapeWriters.emitCopy(keyBuffer, plan))
+        if (keyBuffer !== undefined) {
+          steps.push(...ShapeWriters.emitCopy(keyBuffer, plan))
+        }
       }
 
       steps.push(`const ${valueName} = packet[${Compiled.key(entry.name)}]`)
@@ -108,6 +113,15 @@ export class EncodeCompiler {
       plan.helpers.length > 0
         ? ['let at = offset', 'let depth = 0', ...plan.helpers]
         : ['let at = offset']
+    if (plan.stashes) {
+      plan.bind('held', stash)
+      preamble.push(
+        'const stash = held.take(packet)',
+        "if (stash === null) throw new Failure('Packet has no size yet')",
+        'let taken = 0',
+      )
+    }
+
     return Compiled.build<Encode>(
       plan.parameters,
       plan.values,
@@ -132,9 +146,14 @@ export class EncodeCompiler {
     value: string,
     tag: string,
     plan: ShapePlan,
-  ): string | null {
+  ): string {
     const code = EncodeCompiler.emitValueBody(field, value, tag, plan)
-    if (code === null || field.rules.length === 0) return code
+    if (code === null) {
+      plan.stashes = true
+      return MessagePackIsland.emitWrite(tag)
+    }
+
+    if (field.rules.length === 0) return code
 
     const ruleParam = `rf_${tag}`
     plan.bind(ruleParam, field)
@@ -168,8 +187,6 @@ export class EncodeCompiler {
         `${tag}_o`,
         plan,
       )
-      if (inner === null) return null
-
       return `if (${value} === null) { target[at++] = 0xc0 } else {\n${inner}\n}`
     }
 
@@ -181,8 +198,6 @@ export class EncodeCompiler {
         `${tag}_l`,
         plan,
       )
-      if (inner === null) return null
-
       const fieldName = `f_${tag}`
       plan.bind(fieldName, field)
       const listChecks = [`!Array.isArray(${value})`]
@@ -215,8 +230,6 @@ export class EncodeCompiler {
         `${tag}_s`,
         plan,
       )
-      if (inner === null) return null
-
       const fieldName = `f_${tag}`
       plan.bind(fieldName, field)
       const setChecks = [`!(${value} instanceof Set)`]
@@ -260,15 +273,24 @@ export class EncodeCompiler {
           `${tag}_t${String(index)}`,
           plan,
         )
-        if (inner === null) return null
-
         lines.push(`const ${itemVar} = ${value}[${String(index)}]`, inner)
       }
 
       return lines.join('\n')
     }
 
+    if (TransformField.is(field)) {
+      const wire = `tw_${tag}`
+      plan.stashes = true
+      return [
+        `const ${wire} = stash[taken++]`,
+        EncodeCompiler.emitValue(field.inner, wire, `${tag}_w`, plan),
+      ].join('\n')
+    }
+
     if (field instanceof MapField) {
+      if (!ShapeWriters.keyed(field.key)) return null
+
       const keyVar = `mk_${tag}`
       const itemVar = `mv_${tag}`
       const keyCheck = ShapeWriters.emitCheckMapKey(
@@ -277,16 +299,12 @@ export class EncodeCompiler {
         `${tag}_mk`,
         plan,
       )
-      if (keyCheck === null) return null
-
       const valStep = EncodeCompiler.emitValue(
         field.value,
         itemVar,
         `${tag}_mv`,
         plan,
       )
-      if (valStep === null) return null
-
       const fieldName = `f_${tag}`
       plan.bind(fieldName, field)
       const mapChecks = [`!(${value} instanceof Map)`]
@@ -374,9 +392,7 @@ export class EncodeCompiler {
         const entry = nestedSchema.entries[index]
         if (entry === undefined) continue
 
-        const encodedKey = ShapeBytes.encodeKey(entry.name)
-        if (encodedKey === null) return null
-
+        const encodedKey = ShapeBytes.encodeName(entry.name)
         const subKey = Compiled.key(entry.name)
         const subVar = `nv_${String(helperId)}_${String(index)}`
         const step = EncodeCompiler.emitValue(
@@ -385,8 +401,6 @@ export class EncodeCompiler {
           `n${String(helperId)}_${String(index)}`,
           plan,
         )
-        if (step === null) return null
-
         nestedSteps.push(
           `const ${subVar} = packet[${subKey}]`,
           ...ShapeWriters.emitCopy(encodedKey, plan),
@@ -416,6 +430,8 @@ export class EncodeCompiler {
   ): string | null {
     let helper = plan.helperOf(field)
     if (helper === undefined) {
+      if (!ShapeBytes.tagged(field)) return null
+
       const tagBytes = ShapeBytes.encodeKey(field.tag)
       if (tagBytes === null) return null
 
@@ -466,9 +482,7 @@ export class EncodeCompiler {
           const entry = variantEntries[index]
           if (entry === undefined) continue
 
-          const encodedKey = ShapeBytes.encodeKey(entry.name)
-          if (encodedKey === null) return null
-
+          const encodedKey = ShapeBytes.encodeName(entry.name)
           const subKey = Compiled.key(entry.name)
           const subVar = `dv_${String(helperId)}_${String(variantIndex)}_${String(index)}`
           const step = EncodeCompiler.emitValue(
@@ -477,8 +491,6 @@ export class EncodeCompiler {
             `d${String(helperId)}_${String(variantIndex)}_${String(index)}`,
             plan,
           )
-          if (step === null) return null
-
           variantSteps.push(
             `const ${subVar} = packet[${subKey}]`,
             ...ShapeWriters.emitCopy(encodedKey, plan),

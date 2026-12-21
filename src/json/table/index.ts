@@ -4,7 +4,7 @@ import type { RegisteredPacket } from '../../describe/index.ts'
 import type { InvalidOptions } from '../../invalid/index.ts'
 import type { Role } from '../../protocol/index.ts'
 import type { SchemaType } from '../../schema/index.ts'
-import { TreeShape, type TreeStyle } from '../../tree/index.ts'
+import { TreeFields, TreeShape, type TreeStyle } from '../../tree/index.ts'
 import type { JsonEntry } from '../entry/index.ts'
 import { JsonFormatter } from '../format/compiler/index.ts'
 import { JsonByteReader } from '../read/compiler/index.ts'
@@ -67,6 +67,11 @@ export class JsonTable {
   private readonly shapes: Map<unknown, TreeShape<unknown>>
 
   /**
+   * Plain readers and writers for single fields
+   */
+  private readonly treeFields: TreeFields
+
+  /**
    * Last packet name parsed, or null
    */
   private lastName: string | null
@@ -123,6 +128,7 @@ export class JsonTable {
     this.types = new Map<unknown, JsonEntry>()
     this.registered = []
     this.shapes = new Map<unknown, TreeShape<unknown>>()
+    this.treeFields = new TreeFields(treeStyle, this.shapes)
     this.lastName = null
     this.lastNamed = null
     this.lastTagBytes = null
@@ -160,7 +166,7 @@ export class JsonTable {
       ),
       shape,
       fastRead: reads
-        ? JsonByteReader.compile<P>(type, this.runtimeBytes)
+        ? JsonByteReader.compile<P>(type, this.runtimeBytes, this.treeFields)
         : null,
       fastBytes: writes
         ? JsonByteWriter.compile<P>(
@@ -169,6 +175,7 @@ export class JsonTable {
             this.delimiter,
             type,
             this.runtimeBytes,
+            this.treeFields,
           )
         : null,
       write: writes

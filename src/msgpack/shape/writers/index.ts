@@ -213,6 +213,20 @@ export class ShapeWriters {
   }
 
   /**
+   * Whether a field can be written as a map key
+   * @param field what the keys hold
+   */
+  public static keyed(field: FieldType<unknown>): boolean {
+    return (
+      field instanceof NumberField ||
+      field instanceof LiteralField ||
+      field instanceof UuidField ||
+      field instanceof TextField ||
+      ChoiceField.is(field)
+    )
+  }
+
+  /**
    * Statements validating a MessagePack map key before stringifying it, or null
    * @param field key field
    * @param value local variable holding the key
@@ -224,9 +238,10 @@ export class ShapeWriters {
     value: string,
     tag: string,
     plan: ShapePlan,
-  ): string | null {
+  ): string {
     const code = ShapeWriters.emitCheckMapKeyBody(field, value, tag, plan)
-    if (code === null || field.rules.length === 0) return code
+    if (code === null) return ''
+    if (field.rules.length === 0) return code
 
     const ruleParam = `rkf_${tag}`
     plan.bind(ruleParam, field)

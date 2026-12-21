@@ -1,12 +1,11 @@
 import type { Endian } from '@netifyjs/netify'
 
 import type { FieldType } from '../../../field/base/index.ts'
-import { TransformField } from '../../../field/transform/index.ts'
 import type { SchemaEntry, SchemaType } from '../../../schema/index.ts'
+import { Stash } from '../../../stash/index.ts'
 import type { PacketReader } from '../../reader/index.ts'
 import type { PacketWriter } from '../../writer/index.ts'
 import type { Bound } from '../bound/index.ts'
-import type { WireCache } from '../cache/index.ts'
 import type { Decode } from '../decode/index.ts'
 import { DirectBits } from '../direct/bits/index.ts'
 import type { DirectRead } from '../direct/read/index.ts'
@@ -14,7 +13,6 @@ import { DirectReadCompiler } from '../direct/reader/index.ts'
 import type { DirectWrite } from '../direct/write/index.ts'
 import { DirectWriteCompiler } from '../direct/writer/index.ts'
 import type { Encode } from '../encode/index.ts'
-import { BinaryFieldEncoders } from '../encoders/index.ts'
 import { BinaryFieldInspector } from '../inspect/index.ts'
 import { BinaryShapePlan } from '../plan/index.ts'
 import type { Read } from '../read/index.ts'
@@ -31,6 +29,11 @@ import { BinaryFieldWriters } from '../writers/index.ts'
  * @class
  */
 export class BinaryShape<P> implements BinaryUnit<P> {
+  /**
+   * Handed to packets with nothing to carry
+   */
+  private static readonly unused: unknown[] = []
+
   /**
    * Stands in for the compiled steps while a packet that holds itself is built
    */
@@ -57,11 +60,6 @@ export class BinaryShape<P> implements BinaryUnit<P> {
    * How each field is written, in wire order
    */
   private readonly writes: Write[]
-
-  /**
-   * How each validated field is written without re-running field checks
-   */
-  private readonly trustedWrites: Write[]
 
   /**
    * Bytes the fields of a fixed width take together
@@ -109,29 +107,29 @@ export class BinaryShape<P> implements BinaryUnit<P> {
   public exact: boolean
 
   /**
-   * Whether any top-level transform field caches wire values across bound and write
+   * Whether sizing works anything out for the writer
    */
-  public hasCaches: boolean
+  private readonly carries: boolean
 
   /**
-   * Per-transform caches populated during bound and cleared after writing
+   * Carries values from sizing to writing
    */
-  private readonly caches: WireCache[]
+  private readonly stash: Stash
 
   /**
-   * Transform wire caches keyed by schema entry index
+   * Byte order of every number
    */
-  private readonly entryCaches: Map<number, WireCache>
+  private readonly endian: Endian
 
   /**
    * @param type packet class it builds
+   * @param endian byte order of every number
    */
-  private constructor(type: SchemaType<P>) {
+  private constructor(type: SchemaType<P>, endian: Endian) {
     this.type = type
     this.names = []
     this.reads = []
     this.writes = []
-    this.trustedWrites = []
     this.fixed = 0
     this.fixedOnly = false
     this.varied = []
@@ -141,26 +139,23 @@ export class BinaryShape<P> implements BinaryUnit<P> {
     this.encoder = BinaryShape.unready
     this.measurer = BinaryShape.unready
     this.exact = true
-    this.hasCaches = false
-    this.caches = []
-    this.entryCaches = new Map<number, WireCache>()
+    this.carries = BinaryFieldInspector.carries(type)
+    this.stash = new Stash()
+    this.endian = endian
   }
 
   /**
-   * Clears cached transform wire values
+   * Lets go of anything kept for the writer
    */
-  public clearCaches(): void {
-    for (const cache of this.caches) {
-      cache.has = false
-      cache.input = undefined
-      cache.wire = undefined
-    }
+  public forget(): void {
+    if (this.carries) this.stash.forget()
   }
 
   /**
    * Compiles a packet class and every packet nested in it
    * @param type packet class
    * @param known shapes compiled so far
+   * @param endian byte order of every number
    */
   public static of<P>(
     type: SchemaType<P>,
@@ -168,32 +163,45 @@ export class BinaryShape<P> implements BinaryUnit<P> {
       unknown,
       BinaryShape<unknown>
     >(),
+    endian: Endian = 'big',
   ): BinaryShape<P> {
     const found = known.get(type)
     if (found !== undefined) return found as BinaryShape<P>
 
-    const shape = new BinaryShape<P>(type)
+    const shape = new BinaryShape<P>(type, endian)
     known.set(type, shape)
 
     const resolve: ShapeResolver = (
       nested: SchemaType<unknown>,
-    ): BinaryUnit<unknown> => BinaryShape.of<unknown>(nested, known)
+    ): BinaryUnit<unknown> => BinaryShape.of<unknown>(nested, known, endian)
 
-    for (let index = 0; index < type.schema.entries.length; index++) {
-      const entry = type.schema.entries[index]
-      if (entry !== undefined) shape.compile(index, entry, resolve)
-    }
+    for (const entry of type.schema.entries) shape.compile(entry, resolve)
 
-    shape.seal(resolve)
+    shape.seal()
     return shape
   }
 
   /**
-   * Most bytes a packet's fields can take, Infinity if a custom field can't say
+   * Most bytes a packet's fields can take, or Infinity
    * @param packet instance being sent
    */
   public bound(packet: object): number {
-    return this.measurer(packet)
+    if (!this.carries) return this.measurer(packet, BinaryShape.unused)
+
+    const stash: unknown[] = []
+    const size = this.measurer(packet, stash)
+    if (Number.isFinite(size)) this.stash.keep(packet, stash)
+
+    return size
+  }
+
+  /**
+   * Most bytes a nested packet's fields can take
+   * @param packet instance being sent
+   * @param stash collects what sizing works out
+   */
+  public size(packet: object, stash: unknown[]): number {
+    return this.measurer(packet, stash)
   }
 
   /**
@@ -222,48 +230,6 @@ export class BinaryShape<P> implements BinaryUnit<P> {
   }
 
   /**
-   * Reads a single field by schema index, checking its rules
-   * @param index field position in schema order
-   * @param reader positioned at the field bytes
-   */
-  public readField(index: number, reader: PacketReader): unknown {
-    const read = this.reads[index]
-    if (read === undefined) throw new RangeError('Field index is out of range')
-
-    return read(reader)
-  }
-
-  /**
-   * Writes a single field by schema index, checking its rules
-   * @param index field position in schema order
-   * @param value field value to encode
-   * @param writer where the bytes go
-   */
-  public writeField(index: number, value: unknown, writer: PacketWriter): void {
-    const write = this.writes[index]
-    if (write === undefined) throw new RangeError('Field index is out of range')
-
-    write(value, writer)
-  }
-
-  /**
-   * Writes a single validated field by schema index without re-running field checks
-   * @param index field position in schema order
-   * @param value validated field value to encode
-   * @param writer where the bytes go
-   */
-  public writeFieldTrusted(
-    index: number,
-    value: unknown,
-    writer: PacketWriter,
-  ): void {
-    const write = this.trustedWrites[index]
-    if (write === undefined) throw new RangeError('Field index is out of range')
-
-    write(value, writer)
-  }
-
-  /**
    * Copies raw bytes out of an incoming frame
    * @param bytes backing array
    * @param start first byte
@@ -278,16 +244,14 @@ export class BinaryShape<P> implements BinaryUnit<P> {
   }
 
   /**
-   * Compiles a direct byte reader for supported schemas, or null
-   * @param endian byte order of every number
+   * Compiles a direct byte reader
    */
-  public compileFastRead(endian: Endian): DirectRead<P> | null {
-    return DirectReadCompiler.compile<P>(this.type, endian)
+  public compileFastRead(): DirectRead<P> {
+    return DirectReadCompiler.compile<P>(this.type, this.endian)
   }
 
   /**
-   * Compiles a direct framed byte writer for supported schemas, or null
-   * @param endian byte order of every number
+   * Compiles a direct framed byte writer
    * @param lengthSize bytes in the frame length prefix
    * @param opcodeSize bytes in the opcode
    * @param opcode packet opcode on the wire
@@ -295,62 +259,38 @@ export class BinaryShape<P> implements BinaryUnit<P> {
    * @param maxDecompressedBytes largest uncompressed payload allowed for compressed framing, or null
    */
   public compileFastWrite(
-    endian: Endian,
     lengthSize: 1 | 2 | 4,
     opcodeSize: 1 | 2,
     opcode: number,
     maxFrameLength: number,
     maxDecompressedBytes: number | null = null,
-  ): DirectWrite | null {
+  ): DirectWrite {
     return DirectWriteCompiler.compile(
       this.type,
-      endian,
+      this.endian,
       lengthSize,
       opcodeSize,
       opcode,
       maxFrameLength,
       maxDecompressedBytes,
-      this.entryCaches,
+      this.carries ? this.stash : null,
     )
   }
 
   /**
-   * Adds one field's steps
-   * @param index field position in schema order
-   * @param entry field and its name
+   * Compiles one field
+   * @param entry the field and its name
    * @param resolve nested shape compiler
    */
-  private compile(
-    index: number,
-    entry: SchemaEntry,
-    resolve: ShapeResolver,
-  ): void {
-    const cache: WireCache | null = TransformField.is(entry.field)
-      ? { has: false, input: undefined, wire: undefined }
-      : null
-    const size = BinaryFieldSizers.compile(entry.field, resolve, cache)
-    const activeCache =
-      cache !== null && typeof size !== 'number' ? cache : null
-    if (activeCache !== null) {
-      this.caches.push(activeCache)
-      this.entryCaches.set(index, activeCache)
-      this.hasCaches = true
-    }
-
-    const plain = BinaryFieldEncoders.plain(entry.field, resolve)
+  private compile(entry: SchemaEntry, resolve: ShapeResolver): void {
+    const size = BinaryFieldSizers.compile(entry.field, resolve, this.endian)
     this.names.push(entry.name)
     this.reads.push(BinaryFieldReaders.compile(entry.field, resolve))
-    this.writes.push(
-      BinaryFieldWriters.compile(entry.field, resolve, activeCache, plain),
+    this.writes.push(BinaryFieldWriters.compile(entry.field, resolve))
+    this.exact &&= BinaryFieldInspector.exact(
+      entry.field,
+      new Set<unknown>([this.type]),
     )
-    this.trustedWrites.push(plain)
-
-    if (
-      this.exact &&
-      !BinaryFieldInspector.exact(entry.field, new Set<unknown>([this.type]))
-    ) {
-      this.exact = false
-    }
 
     if (typeof size === 'number') {
       this.fixed += size
@@ -364,9 +304,8 @@ export class BinaryShape<P> implements BinaryUnit<P> {
 
   /**
    * Compiles the read, write and size steps into one function each
-   * @param resolve nested shape compiler
    */
-  private seal(resolve: ShapeResolver): void {
+  private seal(): void {
     this.fixedOnly = this.varied.length === 0 && Number.isFinite(this.fixed)
     this.decoder = BinaryShapePlan.compileDecode<P>(
       this.type,
@@ -383,7 +322,7 @@ export class BinaryShape<P> implements BinaryUnit<P> {
       this.varied,
       this.variedFields,
       this.sizes,
-      resolve,
+      this.carries,
     )
   }
 }
