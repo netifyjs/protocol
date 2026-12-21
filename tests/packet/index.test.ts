@@ -104,3 +104,26 @@ test('validates raw inputs and builds packets with validate and tryOf', (): void
     reason: 'Text is invalid',
   })
 })
+
+test('shares one compiled constructor between protocols', (): void => {
+  /**
+   * Plain packet with nothing in its body
+   * @class
+   */
+  class Point extends Packet.of({ x: Field.uint8(), y: Field.uint8() }) {}
+
+  /**
+   * Packet with a member of its own
+   * @class
+   */
+  class Named extends Packet.of({ x: Field.uint8() }) {
+    /**
+     * Label for logs
+     */
+    public readonly label: string = 'named'
+  }
+
+  expect<unknown>(Packet.maker(Point)).toBeFunction()
+  expect<unknown>(Packet.maker(Point)).toBe(Packet.maker(Point))
+  expect<unknown>(Packet.maker(Named)).toBeNull()
+})

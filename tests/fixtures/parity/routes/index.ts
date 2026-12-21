@@ -14,6 +14,7 @@ import {
   BinaryProtocol,
   JsonProtocol,
   MessagePackProtocol,
+  Packet,
   PacketReader,
   PacketWriter,
   XmlProtocol,
@@ -219,11 +220,13 @@ export class ParityRoutes {
    * @param make the thing to build
    */
   private static withoutCodegen<T>(make: () => T): T {
-    const spy = spyOn(Compiled, 'tryBuild').mockReturnValue(null)
+    const build = spyOn(Compiled, 'tryBuild').mockReturnValue(null)
+    const maker = spyOn(Packet, 'maker').mockReturnValue(null)
     try {
       return make()
     } finally {
-      spy.mockRestore()
+      build.mockRestore()
+      maker.mockRestore()
     }
   }
 
