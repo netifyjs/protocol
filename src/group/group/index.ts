@@ -1,11 +1,11 @@
-import { EncoderError, SlowConsumerGuard } from '@netifyjs/netify'
+import { SlowConsumerGuard } from '@netifyjs/netify'
 
 import type { Session } from '../../dispatch/session/index.ts'
 import type { Protocol } from '../../protocol/index.ts'
-import { DirectSender } from '../direct/index.ts'
-import { FramedSender } from '../framed/index.ts'
 import { GroupMembers } from '../members/index.ts'
 import type { PacketGroupOptions } from '../options/index.ts'
+import { MessageSender } from '../messages/index.ts'
+import { GroupPayload } from '../payload/index.ts'
 import { PeerSender } from '../peers/index.ts'
 import { StreamSender } from '../streams/index.ts'
 
@@ -30,14 +30,9 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
   private readonly streams: StreamSender<U>
 
   /**
-   * Encodes once for framed-only groups with direct codec framing
+   * Delivers to members that take whole messages
    */
-  private readonly direct: DirectSender<U>
-
-  /**
-   * Delivers pre-encoded bytes to framed message members
-   */
-  private readonly framed: FramedSender<U>
+  private readonly messages: MessageSender<U>
 
   /**
    * Relays packets to reliable UDP peers
@@ -51,9 +46,8 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
   private constructor(protocol: Protocol, slow: SlowConsumerGuard | null) {
     this.protocol = protocol
     this.members = new GroupMembers<U>(protocol, slow)
-    this.streams = new StreamSender<U>(protocol, this.members)
-    this.direct = new DirectSender<U>(protocol, this.members)
-    this.framed = new FramedSender<U>(protocol, this.members)
+    this.streams = new StreamSender<U>(this.members)
+    this.messages = new MessageSender<U>(this.members)
     this.peers = new PeerSender<U>(protocol, this.members)
   }
 
@@ -129,38 +123,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
    * @param except a member to leave out, or null
    */
   public send(packet: object, except: Session<U> | null = null): number {
-    const total = this.members.size
-    if (total === 0) return 0
-    if (total === 1 && except !== null && this.members.has(except)) return 0
-
-    const streamCount = this.members.streamCount
-    const messageCount = this.members.messageCount
-    const peerCount = this.members.peerCount
-
-    if (streamCount === 0 && peerCount === 0) {
-      return this.direct.sendPacket(packet, except)
-    }
-
-    if (messageCount === 0 && peerCount === 0) {
-      return this.streams.sendPacket(packet, except)
-    }
-
-    const bytes = this.encodePacket(packet)
-    let count = 0
-
-    if (streamCount > 0) {
-      count += this.streams.sendBytes(bytes, except)
-    }
-
-    if (messageCount > 0) {
-      count += this.framed.sendBytes(bytes, except)
-    }
-
-    if (peerCount > 0) {
-      count += this.peers.sendPacket(packet, bytes, except)
-    }
-
-    return count
+    return this.deliver(new GroupPayload(this.protocol, packet, null), except)
   }
 
   /**
@@ -174,25 +137,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
     bytes: Uint8Array,
     except: Session<U> | null = null,
   ): number {
-    const total = this.members.size
-    if (total === 0) return 0
-    if (total === 1 && except !== null && this.members.has(except)) return 0
-
-    let count = 0
-
-    if (this.members.streamCount > 0) {
-      count += this.streams.sendBytes(bytes, except)
-    }
-
-    if (this.members.messageCount > 0) {
-      count += this.framed.sendBytes(bytes, except)
-    }
-
-    if (this.members.peerCount > 0) {
-      count += this.peers.sendPacket(packet, bytes, except)
-    }
-
-    return count
+    return this.deliver(new GroupPayload(this.protocol, packet, bytes), except)
   }
 
   /**
@@ -204,25 +149,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
     bytes: Uint8Array,
     except: Session<U> | null = null,
   ): number {
-    const total = this.members.size
-    if (total === 0) return 0
-    if (total === 1 && except !== null && this.members.has(except)) return 0
-
-    let count = 0
-
-    if (this.members.streamCount > 0) {
-      count += this.streams.sendBytes(bytes, except)
-    }
-
-    if (this.members.messageCount > 0) {
-      count += this.framed.sendBytes(bytes, except)
-    }
-
-    if (this.members.peerCount > 0) {
-      count += this.peers.sendEncoded(bytes, except)
-    }
-
-    return count
+    return this.deliver(new GroupPayload(this.protocol, null, bytes), except)
   }
 
   /**
@@ -234,38 +161,29 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
     packet: object,
     predicate: (session: Session<U>) => boolean,
   ): void {
-    const streamCount = this.members.streamCount
-    const messageCount = this.members.messageCount
-    const peerCount = this.members.peerCount
-
-    if (streamCount === 0 && peerCount === 0) {
-      if (messageCount > 0) this.direct.sendPacketWhere(packet, predicate)
-      return
+    const payload = new GroupPayload(this.protocol, packet, null)
+    if (this.members.streamCount > 0) this.streams.sendWhere(payload, predicate)
+    if (this.members.messageCount > 0) {
+      this.messages.sendWhere(payload, predicate)
     }
 
-    let bytes: Uint8Array | null = null
-
-    if (streamCount > 0) {
-      bytes = this.streams.sendWhere(packet, bytes, predicate)
-    }
-
-    if (messageCount > 0) {
-      bytes = this.framed.sendBytesWhere(packet, bytes, predicate)
-    }
-
-    if (peerCount > 0) {
-      this.peers.sendWhere(packet, bytes, predicate)
-    }
+    if (this.members.peerCount > 0) this.peers.sendWhere(payload, predicate)
   }
 
   /**
-   * Encodes a packet with the group protocol
-   * @param packet what's being sent
+   * Hands a payload to every kind of member and counts who got it
+   * @param payload what everyone hears
+   * @param except a member to leave out, or null
    */
-  private encodePacket(packet: object): Uint8Array {
-    const bytes = this.protocol.encode(packet)
-    if (bytes === null) throw new EncoderError('Packet is unknown')
+  private deliver(payload: GroupPayload, except: Session<U> | null): number {
+    const members = this.members
+    if (members.size === 1 && except !== null && members.has(except)) return 0
 
-    return bytes
+    let count = 0
+    if (members.streamCount > 0) count += this.streams.send(payload, except)
+    if (members.messageCount > 0) count += this.messages.send(payload, except)
+    if (members.peerCount > 0) count += this.peers.send(payload, except)
+
+    return count
   }
 }
