@@ -1,3 +1,5 @@
+import { SendQueueFullError } from '@netifyjs/netify'
+
 import type { Session } from '../../dispatch/session/index.ts'
 import type { Protocol } from '../../protocol/index.ts'
 import { ReliableCodec } from '../../reliable/index.ts'
@@ -115,12 +117,7 @@ export class PeerSender<U = unknown> {
     try {
       peer.send(lane, bytes)
     } catch (error) {
-      if (
-        !(error instanceof RangeError) ||
-        error.message !== 'Send queue is full'
-      ) {
-        throw error
-      }
+      if (!(error instanceof SendQueueFullError)) throw error
 
       void session.close()
       return false
