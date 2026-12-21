@@ -1,3 +1,5 @@
+import { EncoderError } from '@netifyjs/netify'
+
 import type { Session } from '../../../dispatch/session/index.ts'
 import type { PacketCodec } from '../../../protocol/codec/index.ts'
 import type { GroupMembers } from '../members/index.ts'
@@ -26,12 +28,6 @@ export class MessageSender<U = unknown> {
    * @param except a member to leave out, or null
    */
   public send(payload: GroupPayload, except: Session<U> | null): number {
-    const codec = this.members.messageCodecList()[0] ?? null
-    if (codec !== null && this.members.uniform && this.members.slow === null) {
-      const raw = payload.raw(codec)
-      if (raw !== null) return this.broadcast(payload, raw, codec, except)
-    }
-
     return this.deliver(payload, except, null)
   }
 
@@ -48,20 +44,24 @@ export class MessageSender<U = unknown> {
   }
 
   /**
-   * Sends one raw payload to members who all share a codec class
-   * @param payload what everyone hears
-   * @param raw payload as they get it
-   * @param codec any member's codec
+   * Encodes a packet once for members on the group's shared codec
+   * @param packet what everyone hears
+   * @param codec codec they share
    * @param except a member to leave out, or null
    */
-  private broadcast(
-    payload: GroupPayload,
-    raw: Uint8Array | string,
+  public broadcast(
+    packet: object,
     codec: PacketCodec,
     except: Session<U> | null,
   ): number {
     const list = this.members.messageSessions()
     const codecs = this.members.messageCodecList()
+    if (list.length === 1 && list[0] === except) return 0
+
+    const raw = codec.encodeRaw(packet)
+    if (raw === null) throw new EncoderError('Packet is unknown')
+
+    let frame: unknown = null
     let count = 0
 
     for (let index = 0; index < list.length; index++) {
@@ -73,7 +73,8 @@ export class MessageSender<U = unknown> {
         channel.queueOutbound(raw)
         channel.flushDirect()
       } else {
-        channel.writeAndFlush(payload.frame(codec))
+        frame ??= codec.frameRaw(raw)
+        channel.writeAndFlush(frame)
       }
 
       count += 1

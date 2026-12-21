@@ -65,6 +65,16 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
   private messageCodecs: (PacketCodec | null)[] | null
 
   /**
+   * Codec the whole group shares, or null
+   */
+  private common: PacketCodec | null
+
+  /**
+   * Whether the shared codec is up to date
+   */
+  private settled: boolean
+
+  /**
    * Cached flat snapshot of reliable UDP peer sessions, or null
    */
   private peerList: Session<U>[] | null
@@ -89,6 +99,8 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
     this.streamChannelList = null
     this.messageList = null
     this.messageCodecs = null
+    this.common = null
+    this.settled = false
     this.peerList = null
     this.byChannel = slow === null ? null : new Map<Channel, Session<U>>()
     this.detachChannel = (channel: Channel): void => {
@@ -126,6 +138,15 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
   }
 
   /**
+   * Codec every member can be sent to through, or null
+   */
+  public get shared(): PacketCodec | null {
+    if (!this.settled) this.settle()
+
+    return this.common
+  }
+
+  /**
    * Packets dropped for unwritable members
    */
   public get dropped(): number {
@@ -157,6 +178,8 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
     if (this.has(session)) return
     if (session.address !== null) throw new Error('Session has no connection')
 
+    this.settled = false
+
     if (session.peer !== null) {
       this.peers.add(session)
       this.peerList = null
@@ -184,6 +207,8 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
    * @param session who leaves
    */
   public remove(session: Session<U>): boolean {
+    this.settled = false
+
     if (session.peer !== null) {
       if (!this.peers.delete(session)) return false
 
@@ -284,6 +309,26 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
 
     this.peerList = Array.from<Session<U>>(this.peers)
     return this.peerList
+  }
+
+  /**
+   * Works out which codec the whole group shares
+   */
+  private settle(): void {
+    const others = this.streams.size + this.peers.size
+    const codecs = this.messageCodecList()
+    const first = codecs[0] ?? null
+    const shareable =
+      this.slow === null &&
+      others === 0 &&
+      this.uniform &&
+      codecs.every(
+        (codec: PacketCodec | null): boolean =>
+          codec?.directFrame() === true && codec.protocol === this.protocol,
+      )
+
+    this.common = shareable ? first : null
+    this.settled = true
   }
 
   /**

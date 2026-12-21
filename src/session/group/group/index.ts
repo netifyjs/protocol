@@ -132,6 +132,9 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
    * @param except a member to leave out, or null
    */
   public send(packet: object, except: Session<U> | null = null): number {
+    const codec = this.members.shared
+    if (codec !== null) return this.messages.broadcast(packet, codec, except)
+
     return this.deliver(new GroupPayload(this.protocol, packet, null), except)
   }
 
