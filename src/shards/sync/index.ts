@@ -1,4 +1,8 @@
-import type { RuntimeTimeout, ShardLink } from '@netifyjs/netify'
+import {
+  NoHandlerError,
+  type RuntimeTimeout,
+  type ShardLink,
+} from '@netifyjs/netify'
 
 import type { SyncTarget } from '../target/index.ts'
 
@@ -11,11 +15,6 @@ export class ShardSync<R> {
    * Pause before asking a shard again, in ms
    */
   private static readonly retryDelay: number = 1000
-
-  /**
-   * What a shard without the topic answers
-   */
-  private static readonly absent: string = 'Topic has no handler'
 
   /**
    * Shards whose state isn't known yet
@@ -159,7 +158,7 @@ export class ShardSync<R> {
       })
       .catch((error: unknown): void => {
         if (this.closed) return
-        if (error instanceof Error && error.message === ShardSync.absent) {
+        if (error instanceof NoHandlerError) {
           this.unsynced.delete(shard)
           return
         }
