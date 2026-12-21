@@ -28,6 +28,16 @@ import type { DirectRead } from '../read/index.ts'
  */
 export class DirectReadCompiler {
   /**
+   * Most characters a reader with every nested packet inlined can have
+   */
+  private static readonly largest: number = 65_536
+
+  /**
+   * Characters inlined in a reader that outgrows the largest
+   */
+  private static readonly roomy: number = 32_768
+
+  /**
    * Only static helpers
    */
   private constructor() {
@@ -42,6 +52,24 @@ export class DirectReadCompiler {
   public static compile<P>(
     type: SchemaType<P>,
     endian: Endian,
+  ): DirectRead<P> | null {
+    return DirectReadCompiler.attempt<P>(
+      type,
+      endian,
+      DirectReadCompiler.largest,
+    )
+  }
+
+  /**
+   * Compiles a reader within a budget, or null
+   * @param type packet class
+   * @param endian byte order of every number
+   * @param budget characters nested packets can fill inline
+   */
+  private static attempt<P>(
+    type: SchemaType<P>,
+    endian: Endian,
+    budget: number,
   ): DirectRead<P> | null {
     const schema = type.schema
     const entries = schema.entries
@@ -79,6 +107,8 @@ export class DirectReadCompiler {
       helpers: [],
       helperNames: new Map<unknown, string>(),
       nextHelper: 0,
+      written: 0,
+      budget,
     }
     const sequence: DirectReadItem[] = []
     const fields: string[] = []
@@ -96,6 +126,13 @@ export class DirectReadCompiler {
 
     const steps = DirectReadCompiler.emitSequence(sequence, context)
     if (steps === null) return null
+    if (budget > DirectReadCompiler.roomy && context.written >= budget) {
+      return DirectReadCompiler.attempt<P>(
+        type,
+        endian,
+        DirectReadCompiler.roomy,
+      )
+    }
 
     steps.push(
       "if (at !== end) throw new Failure('Packet has bytes left over')",
@@ -264,7 +301,10 @@ export class DirectReadCompiler {
       context,
       checked,
     )
-    if (primitive !== null) return primitive
+    if (primitive !== null) {
+      context.written += primitive.length
+      return primitive
+    }
 
     const little = context.little
     const parameters = context.parameters
@@ -508,6 +548,7 @@ export class DirectReadCompiler {
         : BinaryFieldInspector.staticDepth(field.type)
       if (
         !inHelper &&
+        context.written < context.budget &&
         nestedSchema.entries.length <= 16 &&
         subDepth !== null &&
         staticDepth + 1 + subDepth < DirectBits.deepest

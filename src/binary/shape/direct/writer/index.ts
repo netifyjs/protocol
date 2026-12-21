@@ -92,6 +92,8 @@ export class DirectWriteCompiler {
       helpers: [],
       helperNames: new Map<unknown, string>(),
       nextHelper: 0,
+      written: 0,
+      budget: Number.POSITIVE_INFINITY,
     }
     const steps: string[] =
       schema.rules.length > 0

@@ -32,6 +32,7 @@ import { BinaryFieldInspector } from '../inspect/index.ts'
 import type { Read } from '../read/index.ts'
 import type { ShapeResolver } from '../resolver/index.ts'
 import type { Size } from '../size/index.ts'
+import type { BoundWalk } from '../walk/index.ts'
 import type { Write } from '../write/index.ts'
 
 /**
@@ -39,6 +40,11 @@ import type { Write } from '../write/index.ts'
  * @class
  */
 export class BinaryShapePlan {
+  /**
+   * Nested fields a bound can hold inline
+   */
+  private static readonly mostFields: number = 256
+
   /**
    * Only static helpers
    */
@@ -184,6 +190,7 @@ export class BinaryShapePlan {
     const parameters: string[] = ['fixed']
     const values: unknown[] = [fixed]
     const steps: string[] = ['let total = fixed']
+    const walk: BoundWalk = { resolve, seen: new Set<unknown>(), fields: 0 }
 
     for (let index = 0; index < varied.length; index++) {
       const name = varied[index] ?? ''
@@ -197,8 +204,7 @@ export class BinaryShapePlan {
               field,
               valueName,
               String(index),
-              resolve,
-              new Set<unknown>(),
+              walk,
               0,
             )
       if (inline !== null) {
@@ -367,16 +373,14 @@ export class BinaryShapePlan {
    * @param field field descriptor
    * @param value local variable holding the value
    * @param tag suffix for generated variable names
-   * @param resolve nested shape compiler
-   * @param seen nested packet classes already on the current walk
+   * @param walk state shared by the whole packet
    * @param depth current inline nesting depth
    */
   private static inlineBound(
     field: FieldType<unknown>,
     value: string,
     tag: string,
-    resolve: ShapeResolver,
-    seen: Set<unknown>,
+    walk: BoundWalk,
     depth: number,
   ): string[] | null {
     if (FallbackField.is(field)) {
@@ -384,13 +388,12 @@ export class BinaryShapePlan {
         field.inner,
         value,
         `${tag}_d`,
-        resolve,
-        seen,
+        walk,
         depth,
       )
     }
 
-    const fixed = BinaryShapePlan.fixedBytes(field, resolve, seen)
+    const fixed = BinaryShapePlan.fixedBytes(field, walk.resolve, walk.seen)
     if (fixed !== null) {
       return fixed === 0 ? [] : [`total += ${String(fixed)}`]
     }
@@ -408,7 +411,11 @@ export class BinaryShapePlan {
     }
 
     if (field instanceof OptionalField) {
-      const innerFixed = BinaryShapePlan.fixedBytes(field.inner, resolve, seen)
+      const innerFixed = BinaryShapePlan.fixedBytes(
+        field.inner,
+        walk.resolve,
+        walk.seen,
+      )
       if (innerFixed !== null) {
         return [`total += ${value} === null ? 1 : ${String(1 + innerFixed)}`]
       }
@@ -417,8 +424,7 @@ export class BinaryShapePlan {
         field.inner,
         value,
         `${tag}_o`,
-        resolve,
-        seen,
+        walk,
         depth,
       )
       if (inner === null) return null
@@ -427,7 +433,11 @@ export class BinaryShapePlan {
     }
 
     if (field instanceof ListField) {
-      const itemFixed = BinaryShapePlan.fixedBytes(field.item, resolve, seen)
+      const itemFixed = BinaryShapePlan.fixedBytes(
+        field.item,
+        walk.resolve,
+        walk.seen,
+      )
       if (itemFixed !== null) {
         return [
           `total += ${String(field.prefix)} + (Array.isArray(${value}) ? ${value}.length * ${String(itemFixed)} : 0)`,
@@ -439,8 +449,7 @@ export class BinaryShapePlan {
         field.item,
         itemVar,
         `${tag}_l`,
-        resolve,
-        seen,
+        walk,
         depth,
       )
       if (inner === null) return null
@@ -457,7 +466,11 @@ export class BinaryShapePlan {
     }
 
     if (field instanceof SetField) {
-      const itemFixed = BinaryShapePlan.fixedBytes(field.item, resolve, seen)
+      const itemFixed = BinaryShapePlan.fixedBytes(
+        field.item,
+        walk.resolve,
+        walk.seen,
+      )
       if (itemFixed !== null) {
         return [
           `total += ${String(field.prefix)} + (${value} instanceof Set ? ${value}.size * ${String(itemFixed)} : 0)`,
@@ -469,8 +482,7 @@ export class BinaryShapePlan {
         field.item,
         itemVar,
         `${tag}_s`,
-        resolve,
-        seen,
+        walk,
         depth,
       )
       if (inner === null) return null
@@ -486,8 +498,16 @@ export class BinaryShapePlan {
     }
 
     if (field instanceof MapField) {
-      const keyFixed = BinaryShapePlan.fixedBytes(field.key, resolve, seen)
-      const valFixed = BinaryShapePlan.fixedBytes(field.value, resolve, seen)
+      const keyFixed = BinaryShapePlan.fixedBytes(
+        field.key,
+        walk.resolve,
+        walk.seen,
+      )
+      const valFixed = BinaryShapePlan.fixedBytes(
+        field.value,
+        walk.resolve,
+        walk.seen,
+      )
       if (keyFixed !== null && valFixed !== null) {
         return [
           `total += ${String(field.prefix)} + (${value} instanceof Map ? ${value}.size * ${String(keyFixed + valFixed)} : 0)`,
@@ -505,8 +525,7 @@ export class BinaryShapePlan {
               field.key,
               keyVar,
               `${tag}_mk`,
-              resolve,
-              seen,
+              walk,
               depth,
             )
       if (keyLines === null) return null
@@ -520,8 +539,7 @@ export class BinaryShapePlan {
               field.value,
               valVar,
               `${tag}_mv`,
-              resolve,
-              seen,
+              walk,
               depth,
             )
       if (valLines === null) return null
@@ -544,7 +562,11 @@ export class BinaryShapePlan {
         const item = field.items[index]
         if (item === undefined) continue
 
-        const itemFixed = BinaryShapePlan.fixedBytes(item, resolve, seen)
+        const itemFixed = BinaryShapePlan.fixedBytes(
+          item,
+          walk.resolve,
+          walk.seen,
+        )
         if (itemFixed !== null) {
           fixedTotal += itemFixed
           continue
@@ -555,8 +577,7 @@ export class BinaryShapePlan {
           item,
           itemVar,
           `${tag}_t${String(index)}`,
-          resolve,
-          seen,
+          walk,
           depth,
         )
         if (inner === null) return null
@@ -577,15 +598,17 @@ export class BinaryShapePlan {
     }
 
     if (field instanceof NestedField) {
-      if (depth >= 8 || seen.has(field.type)) return null
+      if (depth >= 8 || walk.seen.has(field.type)) return null
       if (field.type.schema.entries.length > 16) return null
+      if (walk.fields >= BinaryShapePlan.mostFields) return null
 
       const subDepth = BinaryFieldInspector.staticDepth(field.type)
       if (subDepth === null || depth + 1 + subDepth >= DirectBits.deepest) {
         return null
       }
 
-      seen.add(field.type)
+      walk.seen.add(field.type)
+      walk.fields += field.type.schema.entries.length
       let fixedTotal = 0
       const variedLines: string[] = []
       for (let index = 0; index < field.type.schema.entries.length; index++) {
@@ -594,8 +617,8 @@ export class BinaryShapePlan {
 
         const entryFixed = BinaryShapePlan.fixedBytes(
           entry.field,
-          resolve,
-          seen,
+          walk.resolve,
+          walk.seen,
         )
         if (entryFixed !== null) {
           fixedTotal += entryFixed
@@ -607,12 +630,11 @@ export class BinaryShapePlan {
           entry.field,
           entryVar,
           `${tag}_n${String(index)}`,
-          resolve,
-          seen,
+          walk,
           depth + 1,
         )
         if (inner === null) {
-          seen.delete(field.type)
+          walk.seen.delete(field.type)
           return null
         }
 
@@ -622,7 +644,7 @@ export class BinaryShapePlan {
         )
       }
 
-      seen.delete(field.type)
+      walk.seen.delete(field.type)
       const body: string[] = []
       if (fixedTotal > 0) body.push(`total += ${String(fixedTotal)}`)
       body.push(...variedLines)

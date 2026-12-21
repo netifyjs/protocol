@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 
 import {
   ByteBuf,
@@ -7,6 +7,7 @@ import {
   type WebSocketChannel,
 } from '@netifyjs/netify'
 
+import { Compiled } from '../../src/compiled/index.ts'
 import {
   BinaryProtocol,
   Field,
@@ -14,6 +15,7 @@ import {
   PacketDispatcher,
   Schema,
   type BinaryFrameCodec,
+  type SchemaType,
 } from '../../src/index.ts'
 import {
   Chat,
@@ -572,4 +574,47 @@ test('sends highly-compressible binary payloads uncompressed and stitches stradd
   expect<Chat | null>(channel.readInbound<Chat>()).toEqual(
     Chat.of({ room: 3, text: 'third-frame' }),
   )
+})
+
+test('keeps compiled source small for deep trees of packets', (): void => {
+  /**
+   * Bottom of the tree
+   * @class
+   */
+  class Leaf extends Packet.of({
+    name: Field.string(),
+    size: Field.varuint(),
+  }) {}
+
+  /**
+   * Four of whatever is below
+   * @param inner packet one level down
+   */
+  const four = (inner: SchemaType<object>): SchemaType<object> =>
+    class extends Packet.of({
+      a: Field.packet<object>(inner),
+      b: Field.packet<object>(inner),
+      c: Field.packet<object>(inner),
+      d: Field.packet<object>(inner),
+    }) {}
+
+  const build = spyOn(Compiled, 'build')
+  let type: SchemaType<object> = Leaf
+  let value: object = Leaf.of({ name: 'leaf', size: 300 })
+  for (let level = 0; level < 5; level++) {
+    type = four(type)
+    value = type.from({ a: value, b: value, c: value, d: value })
+  }
+
+  const binary = BinaryProtocol.of({
+    length: 4,
+    opcode: 1,
+    maxFrameLength: 100_000,
+  }).add<object>(1, type)
+  const sizes = build.mock.calls.map((call): number => call[2].length)
+  build.mockRestore()
+
+  const bytes = binary.encode(value) ?? new Uint8Array(0)
+  expect<object | null>(binary.decode(ByteBuf.wrap(bytes))).toEqual(value)
+  expect<number>(Math.max(...sizes)).toBeLessThan(100_000)
 })
