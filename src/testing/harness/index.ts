@@ -9,15 +9,44 @@ import {
   type WebSocketFrame,
 } from '@netifyjs/netify'
 
-import type { PacketCodec } from '../../codec/index.ts'
+import type { PacketCodec } from '../../protocol/codec/index.ts'
 import { Session } from '../../dispatch/session/index.ts'
-import { MessagePackProtocol } from '../../msgpack/protocol/index.ts'
+import { MessagePackProtocol } from '../../format/msgpack/protocol/index.ts'
 import type { Protocol } from '../../protocol/index.ts'
-import { TextProtocol } from '../../text/protocol/index.ts'
-import type { WebSocketCapable } from '../capable/index.ts'
-import type { ProtocolTestOptions } from '../options/index.ts'
+import { TextProtocol } from '../../format/text/protocol/index.ts'
 import { FrameSink } from '../sink/index.ts'
 import type { ProtocolTestTransport } from '../transport/index.ts'
+import type { PacketDispatcher } from '../../dispatch/dispatcher/index.ts'
+
+/**
+ * Protocol capable of creating a WebSocket frame codec
+ */
+export type WebSocketCapable = Protocol & {
+  /**
+   * Builds a WebSocket frame codec for one connection
+   */
+  readonly websocket?: () => PacketCodec
+}
+
+/**
+ * Configuration for opening an embedded protocol test harness
+ */
+export type ProtocolTestOptions<U = unknown> = {
+  /**
+   * Wire protocol under test
+   */
+  readonly protocol: Protocol
+
+  /**
+   * Dispatcher handling decoded packets
+   */
+  readonly dispatcher: PacketDispatcher<U>
+
+  /**
+   * Transport framing mode, stream by default
+   */
+  readonly transport?: ProtocolTestTransport
+}
 
 /**
  * In-memory harness for driving a protocol and dispatcher without real sockets

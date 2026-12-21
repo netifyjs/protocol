@@ -1,5 +1,4 @@
-export type { SchemaDescriberHooks } from './describer/index.ts'
-export type { SchemaEntry } from './entry/index.ts'
+export type { SchemaDescriberHooks, SchemaEntry } from './layout/index.ts'
 export type { Fields } from './fields/index.ts'
 export type { Input } from './input/index.ts'
 export { Schema } from './layout/index.ts'

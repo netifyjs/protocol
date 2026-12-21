@@ -1,5 +1,4 @@
 import { expect, test } from 'bun:test'
-
 import { ByteBuf, Channel } from '@netifyjs/netify'
 
 import {

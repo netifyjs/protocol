@@ -1,8 +1,12 @@
 import type { SchemaType } from '../../../schema/index.ts'
-import type { BrowserFormat } from '../format/index.ts'
 import type { BrowserHandshakeOptions } from '../handshake/index.ts'
 import type { BrowserRole } from '../role/index.ts'
 import type { BrowserRpcOptions } from '../rpc/index.ts'
+
+/**
+ * Wire format spoken by a browser protocol
+ */
+export type BrowserFormat = 'json' | 'binary' | 'msgpack'
 
 /**
  * Wire protocol contract used by ProtocolClient

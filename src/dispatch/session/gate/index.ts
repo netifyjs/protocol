@@ -1,6 +1,6 @@
-import type { Move } from '../../../handoff/packets/index.ts'
-import type { Handoff } from '../../../handoff/terms/index.ts'
-import type { Handshake } from '../../../handshake/terms/index.ts'
+import type { Move } from '../../../shards/handoff/packets/index.ts'
+import type { Handoff } from '../../../shards/handoff/terms/index.ts'
+import type { Handshake } from '../../../session/handshake/terms/index.ts'
 import type { Session } from '../client/index.ts'
 
 /**

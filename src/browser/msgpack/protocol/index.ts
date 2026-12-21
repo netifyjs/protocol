@@ -1,2 +1,2 @@
-export type { BrowserMessagePackOptions } from './options/index.ts'
+export type { BrowserMessagePackOptions } from './wire/index.ts'
 export { BrowserMessagePackProtocol } from './wire/index.ts'

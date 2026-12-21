@@ -1,6 +1,6 @@
 import type { Channel } from '@netifyjs/netify'
 
-import { PacketCodec } from '../../../codec/index.ts'
+import { PacketCodec } from '../../../protocol/codec/index.ts'
 import type { Session } from '../client/index.ts'
 import type { SessionLink } from '../link/index.ts'
 

@@ -1,5 +1,4 @@
 import { expect, test } from 'bun:test'
-
 import {
   ByteBuf,
   ShardLink,
@@ -1727,8 +1726,10 @@ test('works under strict CSP, without native base64, and handles nested containe
 
   const browserEntry = new URL('../../src/browser/index.ts', import.meta.url)
     .pathname
-  const compiledEntry = new URL('../../src/compiled/index.ts', import.meta.url)
-    .pathname
+  const compiledEntry = new URL(
+    '../../src/format/compiled/index.ts',
+    import.meta.url,
+  ).pathname
   const script = [
     "Object.defineProperty(Uint8Array, 'fromBase64', { value: undefined, configurable: true })",
     "Object.defineProperty(Uint8Array.prototype, 'toBase64', { value: undefined, configurable: true })",
@@ -1893,8 +1894,10 @@ test('guards custom shard resolvers, repeated unsubscribes, flags and trusted ty
     ),
   ).toThrow('Flags are invalid')
 
-  const compiledEntry = new URL('../../src/compiled/index.ts', import.meta.url)
-    .pathname
+  const compiledEntry = new URL(
+    '../../src/format/compiled/index.ts',
+    import.meta.url,
+  ).pathname
   const trustedScript = [
     'Object.defineProperty(globalThis, "trustedTypes", { value: {}, configurable: true })',
     'const Blocked = function () { throw new TypeError("Requires TrustedScript") }',

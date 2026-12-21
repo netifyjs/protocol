@@ -1,7 +1,10 @@
 import { ByteBuf, DecoderError, type HandlerContext } from '@netifyjs/netify'
 
 import type { Protocol } from '../../../protocol/index.ts'
-import { RpcReply, type RpcRequest } from '../../../rpc/packets/index.ts'
+import {
+  RpcReply,
+  type RpcRequest,
+} from '../../../session/rpc/packets/index.ts'
 import { Blocked, Invalid } from '../../event/index.ts'
 import { ReservedPackets } from '../../reserved/index.ts'
 import type { Session } from '../../session/client/index.ts'

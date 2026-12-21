@@ -1,9 +1,33 @@
-import type { SchemaEntry } from '../../../schema/index.ts'
+import type { SchemaEntry, SchemaType } from '../../../schema/index.ts'
 import { FieldType } from '../../base/type/index.ts'
 import type { Rule } from '../../rule/type/index.ts'
-import type { DiscriminatedEntry } from '../entry/index.ts'
-import type { DiscriminatedValue } from '../value/index.ts'
 import type { DiscriminatedVariants } from '../variants/index.ts'
+
+/**
+ * One resolved variant of a discriminated field
+ */
+export type DiscriminatedEntry = {
+  /**
+   * Wire tag name on text and MessagePack wires
+   */
+  readonly name: string
+
+  /**
+   * Wire index on binary wires
+   */
+  readonly index: number
+
+  /**
+   * Packet class for this variant
+   */
+  readonly type: SchemaType<object>
+}
+
+/**
+ * Packet instance union for a discriminated field's variants
+ */
+export type DiscriminatedValue<V extends DiscriminatedVariants> =
+  V[keyof V] extends SchemaType<infer P> ? P : never
 
 /**
  * Tagged union of packet classes with O(1) dispatch on every wire format

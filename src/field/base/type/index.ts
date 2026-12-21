@@ -2,9 +2,48 @@ import type { FallbackField } from '../../fallback/index.ts'
 import type { OptionalField } from '../../optional/index.ts'
 import { Rules } from '../../rule/runner/index.ts'
 import type { Rule } from '../../rule/type/index.ts'
-import type { TransformField } from '../../transform/field/index.ts'
-import type { TransformOptions } from '../../transform/options/index.ts'
-import type { FieldKind } from '../kind/index.ts'
+import type {
+  TransformField,
+  TransformOptions,
+} from '../../transform/field/index.ts'
+
+/**
+ * Every kind of field a schema can hold
+ */
+export type FieldKind =
+  | 'int8'
+  | 'uint8'
+  | 'int16'
+  | 'uint16'
+  | 'int32'
+  | 'uint32'
+  | 'float32'
+  | 'float64'
+  | 'quantized'
+  | 'varint'
+  | 'varuint'
+  | 'int64'
+  | 'uint64'
+  | 'boolean'
+  | 'string'
+  | 'bytes'
+  | 'uuid'
+  | 'flags'
+  | 'date'
+  | 'choice'
+  | 'literal'
+  | 'list'
+  | 'set'
+  | 'tuple'
+  | 'map'
+  | 'union'
+  | 'discriminated'
+  | 'optional'
+  | 'nested'
+  | 'json'
+  | 'transform'
+  | 'default'
+  | 'custom'
 
 /**
  * Factory hooks registered by wrapper field modules for fluent modifiers

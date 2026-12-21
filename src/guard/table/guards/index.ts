@@ -6,8 +6,12 @@ import { Requirement } from '../../requires/requirement/index.ts'
 import type { GuardCheck } from '../check/index.ts'
 import type { GuardDecorator } from '../decorator/index.ts'
 import type { Guard } from '../guard/index.ts'
-import type { GuardPlan } from '../plan/index.ts'
 import { GuardScope } from '../scope/index.ts'
+
+/**
+ * Builds a guard for one handler
+ */
+export type GuardPlan = (label: string, slot?: number, owner?: object) => Guard
 
 /**
  * Remembers which guards sit in front of which methods and classes

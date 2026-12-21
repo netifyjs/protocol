@@ -1,8 +1,7 @@
 import './register/index.ts'
 
 export { SchemaDescriber } from './describer/index.ts'
-export type { MapEntryDescription } from './entry/index.ts'
-export type { FieldDescription } from './field/index.ts'
+export type { MapEntryDescription, FieldDescription } from './field/index.ts'
 export type { ProtocolFormat } from './format/index.ts'
 export type { JsonSchema } from './json/index.ts'
 export type { JsonSchemaObject } from './object/index.ts'

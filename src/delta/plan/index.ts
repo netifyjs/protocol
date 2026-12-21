@@ -1,8 +1,8 @@
 import { DecoderError, EncoderError } from '@netifyjs/netify'
 
-import type { Read } from '../../bytes/read/index.ts'
-import type { Write } from '../../bytes/write/index.ts'
-import { Compiled } from '../../compiled/index.ts'
+import type { Read } from '../../format/bytes/read/index.ts'
+import type { Write } from '../../format/bytes/write/index.ts'
+import { Compiled } from '../../format/compiled/index.ts'
 import type { SchemaEntry } from '../../schema/index.ts'
 import type { DeltaApplier } from '../applier/index.ts'
 import type { FieldEqual } from '../comparator/index.ts'

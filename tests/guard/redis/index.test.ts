@@ -1,5 +1,4 @@
 import { afterAll, describe, expect, test } from 'bun:test'
-
 import { RedisClient } from 'bun'
 
 import { RedisLimitStore } from '../../../src/index.ts'

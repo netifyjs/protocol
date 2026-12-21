@@ -1,5 +1,9 @@
 import type { Session } from '../../../dispatch/session/client/index.ts'
-import type { GuardTarget } from '../target/index.ts'
+
+/**
+ * Constructor of any handler class
+ */
+export type GuardTarget = abstract new (...args: never[]) => object
 
 /**
  * Decorator that puts a guard in front of a handler method or class

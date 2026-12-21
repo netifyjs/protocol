@@ -1,4 +1,7 @@
-import { Hello, type Welcome } from '../../../handshake/packets/index.ts'
+import {
+  Hello,
+  type Welcome,
+} from '../../../session/handshake/packets/index.ts'
 import type { BrowserHandshakeOptions } from '../../terms/handshake/index.ts'
 
 /**

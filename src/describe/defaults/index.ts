@@ -1,4 +1,4 @@
-import { TreeShape } from '../../tree/index.ts'
+import { TreeShape } from '../../format/tree/index.ts'
 
 /**
  * Converts schema default values into JSON-safe representations

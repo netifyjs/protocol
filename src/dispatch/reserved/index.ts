@@ -1,6 +1,10 @@
-import { Arrive, Move } from '../../handoff/packets/index.ts'
-import { Hello, Refused, Welcome } from '../../handshake/packets/index.ts'
-import { RpcReply, RpcRequest } from '../../rpc/packets/index.ts'
+import { Arrive, Move } from '../../shards/handoff/packets/index.ts'
+import {
+  Hello,
+  Refused,
+  Welcome,
+} from '../../session/handshake/packets/index.ts'
+import { RpcReply, RpcRequest } from '../../session/rpc/packets/index.ts'
 
 /**
  * Packets the protocol keeps for itself

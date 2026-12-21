@@ -100,7 +100,7 @@ export default defineConfig(
     /**
      * The one module that turns schema-made source into functions
      */
-    files: ['src/compiled/index.ts'],
+    files: ['src/format/compiled/index.ts'],
     /**
      * Generated code is its whole job
      */

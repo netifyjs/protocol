@@ -1,7 +1,21 @@
 import type { FieldKind } from '../../field/base/index.ts'
 import type { LiteralValue } from '../../field/literal/index.ts'
-import type { MapEntryDescription } from '../entry/index.ts'
 import type { SchemaDescription } from '../schema/index.ts'
+
+/**
+ * Key and value descriptions for a map field
+ */
+export type MapEntryDescription = {
+  /**
+   * Key field shape
+   */
+  readonly key: FieldDescription
+
+  /**
+   * Value field shape
+   */
+  readonly value: FieldDescription
+}
 
 /**
  * Introspection metadata for one field in a schema

@@ -1,8 +1,8 @@
 import { ReconnectingClient, type HandlerContext } from '@netifyjs/netify'
 
-import type { Landing } from '../../../handoff/landing/index.ts'
-import { Arrive, Move } from '../../../handoff/packets/index.ts'
-import { Handoff } from '../../../handoff/terms/index.ts'
+import type { Landing } from '../../../shards/handoff/landing/index.ts'
+import { Arrive, Move } from '../../../shards/handoff/packets/index.ts'
+import { Handoff } from '../../../shards/handoff/terms/index.ts'
 import { Closed, Moved, Opened } from '../../event/index.ts'
 import type { Session } from '../../session/client/index.ts'
 import { EventDispatch } from '../events/index.ts'

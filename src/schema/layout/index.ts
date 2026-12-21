@@ -4,13 +4,43 @@ import type {
 } from '../../describe/index.ts'
 import type { FieldType } from '../../field/base/index.ts'
 import { Rules, type Rule } from '../../field/rule/index.ts'
-import type { InvalidOptions } from '../../invalid/index.ts'
+import type { InvalidOptions } from '../../protocol/invalid/index.ts'
 import type { SchemaCheck } from '../check/index.ts'
 import { SchemaCompiler } from '../compiler/index.ts'
-import type { SchemaDescriberHooks } from '../describer/index.ts'
-import type { SchemaEntry } from '../entry/index.ts'
 import type { Fields } from '../fields/index.ts'
 import type { SchemaFill } from '../fill/index.ts'
+
+/**
+ * Introspection hooks registered by the describe module
+ */
+export type SchemaDescriberHooks = {
+  /**
+   * Produces a structured description of a schema
+   * @param schema schema to inspect
+   */
+  describeSchema(schema: Schema): SchemaDescription
+
+  /**
+   * Produces a JSON Schema object for a schema
+   * @param schema schema to convert
+   */
+  toJsonSchema(schema: Schema): JsonSchemaObject
+}
+
+/**
+ * One named field of a schema
+ */
+export type SchemaEntry = {
+  /**
+   * Property it lives under
+   */
+  readonly name: string
+
+  /**
+   * Field definition
+   */
+  readonly field: FieldType<unknown>
+}
 
 /**
  * The fields of one packet, in wire order

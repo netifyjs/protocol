@@ -1,5 +1,4 @@
 import { expect, test } from 'bun:test'
-
 import { EmbeddedChannel } from '@netifyjs/netify'
 
 import {

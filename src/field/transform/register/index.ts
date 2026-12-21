@@ -1,6 +1,5 @@
 import { FieldType } from '../../base/type/index.ts'
-import { TransformField } from '../field/index.ts'
-import type { TransformOptions } from '../options/index.ts'
+import { TransformField, type TransformOptions } from '../field/index.ts'
 
 FieldType.registerWrappers({
   /**

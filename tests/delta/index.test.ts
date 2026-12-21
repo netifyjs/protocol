@@ -1,5 +1,4 @@
 import { expect, test } from 'bun:test'
-
 import { DecoderError, EncoderError } from '@netifyjs/netify'
 
 import {

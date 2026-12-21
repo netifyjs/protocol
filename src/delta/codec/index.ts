@@ -1,14 +1,17 @@
 import { ByteBuf, DecoderError, EncoderError } from '@netifyjs/netify'
 
-import { PacketReader } from '../../binary/reader/index.ts'
-import { BinaryShape, type DirectRead } from '../../binary/shape/index.ts'
-import { PacketWriter } from '../../binary/writer/index.ts'
-import type { Read } from '../../bytes/read/index.ts'
-import { BinaryFieldReaders } from '../../bytes/readers/index.ts'
-import type { BinaryResolver } from '../../bytes/resolver/index.ts'
-import type { BinaryUnit } from '../../bytes/unit/index.ts'
-import type { Write } from '../../bytes/write/index.ts'
-import { BinaryFieldWriters } from '../../bytes/writers/index.ts'
+import { PacketReader } from '../../format/binary/reader/index.ts'
+import {
+  BinaryShape,
+  type DirectRead,
+} from '../../format/binary/shape/index.ts'
+import { PacketWriter } from '../../format/binary/writer/index.ts'
+import type { Read } from '../../format/bytes/read/index.ts'
+import { BinaryFieldReaders } from '../../format/bytes/readers/index.ts'
+import type { BinaryResolver } from '../../format/bytes/resolver/index.ts'
+import type { BinaryUnit } from '../../format/bytes/unit/index.ts'
+import type { Write } from '../../format/bytes/write/index.ts'
+import { BinaryFieldWriters } from '../../format/bytes/writers/index.ts'
 import { TransformField } from '../../field/transform/index.ts'
 import { Packet } from '../../packet/index.ts'
 import type { SchemaEntry, SchemaType } from '../../schema/index.ts'

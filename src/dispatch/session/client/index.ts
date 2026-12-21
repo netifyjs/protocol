@@ -6,12 +6,12 @@ import {
   type ReliablePeer,
 } from '@netifyjs/netify'
 
-import { PacketCodec } from '../../../codec/index.ts'
-import type { Handoff } from '../../../handoff/terms/index.ts'
-import type { Handshake } from '../../../handshake/terms/index.ts'
+import { PacketCodec } from '../../../protocol/codec/index.ts'
+import type { Handoff } from '../../../shards/handoff/terms/index.ts'
+import type { Handshake } from '../../../session/handshake/terms/index.ts'
 import type { Protocol } from '../../../protocol/index.ts'
-import type { RpcReply } from '../../../rpc/packets/index.ts'
-import type { AskOptions } from '../../../rpc/terms/index.ts'
+import type { RpcReply } from '../../../session/rpc/packets/index.ts'
+import type { AskOptions } from '../../../session/rpc/terms/index.ts'
 import { SessionGate } from '../gate/index.ts'
 import { SessionGroups } from '../groups/index.ts'
 import type { HoldSlot } from '../hold/index.ts'

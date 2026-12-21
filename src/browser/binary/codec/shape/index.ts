@@ -1,18 +1,22 @@
 import { DecoderError, EncoderError } from '@netifyjs/netify/errors'
 
-import { BinaryFieldInspector } from '../../../../bytes/inspect/index.ts'
-import type { Read } from '../../../../bytes/read/index.ts'
-import { BinaryFieldReaders } from '../../../../bytes/readers/index.ts'
-import type { BinaryResolver } from '../../../../bytes/resolver/index.ts'
-import type { BinaryUnit } from '../../../../bytes/unit/index.ts'
-import type { Write } from '../../../../bytes/write/index.ts'
-import { BinaryFieldWriters } from '../../../../bytes/writers/index.ts'
-import { Compiled } from '../../../../compiled/index.ts'
+import { BinaryFieldInspector } from '../../../../format/bytes/inspect/index.ts'
+import type { Read } from '../../../../format/bytes/read/index.ts'
+import { BinaryFieldReaders } from '../../../../format/bytes/readers/index.ts'
+import type { BinaryResolver } from '../../../../format/bytes/resolver/index.ts'
+import type { BinaryUnit } from '../../../../format/bytes/unit/index.ts'
+import type { Write } from '../../../../format/bytes/write/index.ts'
+import { BinaryFieldWriters } from '../../../../format/bytes/writers/index.ts'
+import { Compiled } from '../../../../format/compiled/index.ts'
 import { Packet } from '../../../../packet/index.ts'
 import type { SchemaType } from '../../../../schema/index.ts'
-import type { PacketMaker } from '../maker/index.ts'
 import type { BrowserBinaryReader } from '../reader/index.ts'
 import type { BrowserBinaryWriter } from '../writer/index.ts'
+
+/**
+ * Positional constructor for a plain Packet.of subclass
+ */
+export type PacketMaker<P> = new (...values: unknown[]) => P
 
 /**
  * Compiles packet schemas into pure-Web binary readers and writers

@@ -6,7 +6,21 @@ import {
 } from '../../../guard/table/index.ts'
 import type { Route } from '../../route/index.ts'
 import type { Session } from '../../session/client/index.ts'
-import type { ClassGuardPlan } from '../plan/index.ts'
+
+/**
+ * One class-level guard plan paired with its owner label
+ */
+export type ClassGuardPlan = {
+  /**
+   * Class name used as the base rate limit label
+   */
+  readonly label: string
+
+  /**
+   * Factory building the guard instance
+   */
+  readonly plan: GuardPlan
+}
 
 /**
  * Instantiates class and method guards with unique labels and meter slots

@@ -1,6 +1,6 @@
 import type { BrowserSocketConstructor } from '../constructor/index.ts'
 import { HandshakeTerms } from '../handshake/index.ts'
-import type { ProtocolClientOptions } from '../options/index.ts'
+import type { ProtocolClientOptions } from '../connection/index.ts'
 import { ReconnectBackoff } from '../retry/index.ts'
 import { ClientRpc } from '../rpc/index.ts'
 

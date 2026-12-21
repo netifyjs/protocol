@@ -1,18 +1,19 @@
-import { Arrive, Move } from '../../../handoff/packets/index.ts'
-import { Hello, Refused, Welcome } from '../../../handshake/packets/index.ts'
-import { RpcReply } from '../../../rpc/packets/index.ts'
+import { Arrive, Move } from '../../../shards/handoff/packets/index.ts'
+import {
+  Hello,
+  Refused,
+  Welcome,
+} from '../../../session/handshake/packets/index.ts'
+import { RpcReply } from '../../../session/rpc/packets/index.ts'
 import type { SchemaType } from '../../../schema/index.ts'
 import type { BrowserWire } from '../../terms/wire/index.ts'
 import type { BrowserAskOptions } from '../ask/index.ts'
-import type { BrowserCloseEvent } from '../close/index.ts'
 import type { CloseListener } from '../closed/index.ts'
 import { ClientConfig } from '../config/index.ts'
 import type { BrowserSocketConstructor } from '../constructor/index.ts'
 import { ClientEvents } from '../events/index.ts'
 import type { HandshakeListener } from '../greeted/index.ts'
 import type { HandshakeTerms } from '../handshake/index.ts'
-import type { BrowserMessageEvent } from '../message/index.ts'
-import type { ProtocolClientOptions } from '../options/index.ts'
 import { PayloadDecoder } from '../payload/index.ts'
 import { ReadyGate } from '../ready/index.ts'
 import type { ReconnectBackoff } from '../retry/index.ts'
@@ -20,6 +21,90 @@ import { ClientRpc } from '../rpc/index.ts'
 import { ClientSession } from '../session/index.ts'
 import { ShardTarget } from '../shard/index.ts'
 import type { BrowserSocket } from '../socket/index.ts'
+import type { BrowserHandshakeOptions } from '../../terms/handshake/index.ts'
+import type { BrowserReconnectOptions } from '../reconnect/index.ts'
+
+/**
+ * Minimal close event shape received from a WebSocket
+ */
+export type BrowserCloseEvent = {
+  /**
+   * WebSocket close status code
+   */
+  readonly code?: number
+
+  /**
+   * WebSocket close reason text
+   */
+  readonly reason?: string
+}
+
+/**
+ * Minimal message event shape received from a WebSocket
+ */
+export type BrowserMessageEvent = {
+  /**
+   * Inbound message payload
+   */
+  readonly data: unknown
+}
+
+/**
+ * Configuration for ProtocolClient.connect
+ */
+export type ProtocolClientOptions = {
+  /**
+   * Browser wire protocol encoding and decoding frames
+   */
+  readonly protocol: BrowserWire
+
+  /**
+   * Optional WebSocket subprotocols passed to the constructor
+   */
+  readonly protocols?: string | string[]
+
+  /**
+   * Reconnect behaviour after unexpected disconnects
+   */
+  readonly reconnect?: BrowserReconnectOptions | boolean
+
+  /**
+   * Optional handshake versions and features negotiated on open
+   */
+  readonly handshake?: BrowserHandshakeOptions
+
+  /**
+   * Default RPC timeout in ms, 5000 by default
+   */
+  readonly rpcTimeout?: number
+
+  /**
+   * Maximum concurrent in-flight RPC requests, 1024 by default
+   */
+  readonly maxPendingRpc?: number
+
+  /**
+   * Maps a shard handoff host and port into a WebSocket URL
+   * @param host target host from Move
+   * @param port target port from Move
+   */
+  readonly resolveShardUrl?: (host: string, port: number) => string
+
+  /**
+   * Allows default shard handoff to a different host, false by default
+   */
+  readonly allowCrossHostMove?: boolean
+
+  /**
+   * Allows shard handoff from wss to ws, false by default
+   */
+  readonly allowDowngrade?: boolean
+
+  /**
+   * Custom WebSocket constructor, globalThis.WebSocket by default
+   */
+  readonly webSocket?: BrowserSocketConstructor
+}
 
 /**
  * Zero-dependency browser WebSocket client speaking Netify protocols

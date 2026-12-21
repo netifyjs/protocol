@@ -4,9 +4,13 @@ import {
   type HandlerContext,
 } from '@netifyjs/netify'
 
-import { PacketCodec } from '../../../codec/index.ts'
-import { Hello, Refused, Welcome } from '../../../handshake/packets/index.ts'
-import type { Handshake } from '../../../handshake/terms/index.ts'
+import { PacketCodec } from '../../../protocol/codec/index.ts'
+import {
+  Hello,
+  Refused,
+  Welcome,
+} from '../../../session/handshake/packets/index.ts'
+import type { Handshake } from '../../../session/handshake/terms/index.ts'
 import { Opened } from '../../event/index.ts'
 import type { Session } from '../../session/client/index.ts'
 import { EventDispatch } from '../events/index.ts'

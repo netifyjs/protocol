@@ -1,16 +1,22 @@
 import type { ByteBuf, ChannelHandler } from '@netifyjs/netify'
 
-import { DatagramCodec } from '../../datagram/index.ts'
+import { DatagramCodec } from '../datagram/index.ts'
 import type { ProtocolDescription } from '../../describe/index.ts'
-import { PacketGroup, type PacketGroupOptions } from '../../group/index.ts'
-import { Handoff, type HandoffOptions } from '../../handoff/terms/index.ts'
+import {
+  PacketGroup,
+  type PacketGroupOptions,
+} from '../../session/group/index.ts'
+import {
+  Handoff,
+  type HandoffOptions,
+} from '../../shards/handoff/terms/index.ts'
 import {
   Handshake,
   type HandshakeOptions,
-} from '../../handshake/terms/index.ts'
-import { InvalidPolicy, type InvalidOptions } from '../../invalid/index.ts'
-import { ReliableCodec, type PacketLanes } from '../../reliable/index.ts'
-import { Rpc, type RpcOptions } from '../../rpc/terms/index.ts'
+} from '../../session/handshake/terms/index.ts'
+import { InvalidPolicy, type InvalidOptions } from '../invalid/index.ts'
+import { ReliableCodec, type PacketLanes } from '../reliable/index.ts'
+import { Rpc, type RpcOptions } from '../../session/rpc/terms/index.ts'
 import type { DirectWriter } from '../direct/index.ts'
 import type { Role } from '../role/index.ts'
 

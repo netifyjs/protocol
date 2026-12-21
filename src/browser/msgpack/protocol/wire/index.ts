@@ -1,14 +1,18 @@
 import { DecoderError, EncoderError } from '@netifyjs/netify/errors'
 
-import { Arrive, Move } from '../../../../handoff/packets/index.ts'
-import { Hello, Refused, Welcome } from '../../../../handshake/packets/index.ts'
-import { RpcReply, RpcRequest } from '../../../../rpc/packets/index.ts'
+import { Arrive, Move } from '../../../../shards/handoff/packets/index.ts'
+import {
+  Hello,
+  Refused,
+  Welcome,
+} from '../../../../session/handshake/packets/index.ts'
+import { RpcReply, RpcRequest } from '../../../../session/rpc/packets/index.ts'
 import type { SchemaType } from '../../../../schema/index.ts'
 import {
   TreeShape,
   type TreeStyle,
   type UnknownFields,
-} from '../../../../tree/index.ts'
+} from '../../../../format/tree/index.ts'
 import { BrowserRpcTerms } from '../../../terms/check/index.ts'
 import type { BrowserEndian } from '../../../terms/endian/index.ts'
 import type { BrowserHandshakeOptions } from '../../../terms/handshake/index.ts'
@@ -17,9 +21,57 @@ import type { BrowserRpcOptions } from '../../../terms/rpc/index.ts'
 import type { BrowserWire } from '../../../terms/wire/index.ts'
 import { BrowserMessagePackReader } from '../../codec/reader/index.ts'
 import { BrowserMessagePackWriter } from '../../codec/writer/index.ts'
-import type { MessagePackEntry } from '../entry/index.ts'
-import type { BrowserMessagePackOptions } from '../options/index.ts'
 import { LengthPrefix } from '../prefix/index.ts'
+
+/**
+ * One packet registered on a browser MessagePack protocol
+ */
+export type MessagePackEntry = {
+  /**
+   * Wire tag name
+   */
+  readonly name: string
+
+  /**
+   * Packet class
+   */
+  readonly type: SchemaType<object>
+
+  /**
+   * Compiled tree shape
+   */
+  readonly shape: TreeShape<object>
+}
+
+/**
+ * Options for a browser MessagePack protocol
+ */
+export type BrowserMessagePackOptions = {
+  /**
+   * Property naming each packet's type, type by default
+   */
+  readonly key?: string
+
+  /**
+   * Policy for undeclared fields during decode, reject by default
+   */
+  readonly unknownFields?: UnknownFields
+
+  /**
+   * Most bytes a packet may take, 64 KiB by default
+   */
+  readonly maxFrameLength?: number
+
+  /**
+   * Bytes in the length prefix inside RPC envelopes, 4 by default
+   */
+  readonly length?: 1 | 2 | 4
+
+  /**
+   * Byte order of the RPC envelope length prefix, big by default
+   */
+  readonly endian?: BrowserEndian
+}
 
 /**
  * Browser MessagePack protocol matching MessagePackProtocol.websocket()

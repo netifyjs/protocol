@@ -1,15 +1,14 @@
 import { spyOn } from 'bun:test'
-
 import { ByteBuf, Runtime } from '@netifyjs/netify'
 
-import { BinaryShape } from '../../../../src/binary/shape/index.ts'
+import { BinaryShape } from '../../../../src/format/binary/shape/index.ts'
 import {
   BrowserProtocol,
   type BrowserBinaryProtocol,
   type BrowserJsonProtocol,
   type BrowserMessagePackProtocol,
 } from '../../../../src/browser/index.ts'
-import { Compiled } from '../../../../src/compiled/index.ts'
+import { Compiled } from '../../../../src/format/compiled/index.ts'
 import {
   BinaryProtocol,
   JsonProtocol,
@@ -20,18 +19,18 @@ import {
   XmlProtocol,
   type SchemaType,
 } from '../../../../src/index.ts'
-import { JsonByteReader } from '../../../../src/json/read/compiler/index.ts'
-import { JsonByteWriter } from '../../../../src/json/write/compiler/index.ts'
-import { MessagePackReader } from '../../../../src/msgpack/reader/index.ts'
-import { MessagePackShape } from '../../../../src/msgpack/shape/index.ts'
-import { MessagePackWriter } from '../../../../src/msgpack/writer/index.ts'
-import { TreeFields, TreeShape } from '../../../../src/tree/index.ts'
+import { JsonByteReader } from '../../../../src/format/json/read/compiler/index.ts'
+import { JsonByteWriter } from '../../../../src/format/json/write/compiler/index.ts'
+import { MessagePackReader } from '../../../../src/format/msgpack/reader/index.ts'
+import { MessagePackShape } from '../../../../src/format/msgpack/shape/index.ts'
+import { MessagePackWriter } from '../../../../src/format/msgpack/writer/index.ts'
+import { TreeFields, TreeShape } from '../../../../src/format/tree/index.ts'
 import {
   XmlReadCompiler,
   XmlWriteCompiler,
-} from '../../../../src/xml/protocol/bytes/index.ts'
-import { XmlShape } from '../../../../src/xml/shape/index.ts'
-import { type ParityRoute } from '../route/index.ts'
+} from '../../../../src/format/xml/index.ts'
+import { XmlShape } from '../../../../src/format/xml/shape/index.ts'
+import type { ParityRoute } from '../route/index.ts'
 
 /**
  * Every path an encoding has through the library

@@ -4,12 +4,29 @@ export {
   BinaryProtocol,
   PacketReader,
   PacketWriter,
-} from './binary/index.ts'
+  JsonProtocol,
+  MessagePackFrameCodec,
+  MessagePackProtocol,
+  TextCodec,
+  TextFrameCodec,
+  TextProtocol,
+  TreeShape,
+  TreeTag,
+  XmlProtocol,
+  XmlShape,
+} from './format/index.ts'
 export type {
   BinaryCompressionOptions,
   BinaryOptions,
   FrameReader,
-} from './binary/index.ts'
+  JsonOptions,
+  MessagePackOptions,
+  Delimiter,
+  TextFraming,
+  TreeStyle,
+  UnknownFields,
+  XmlOptions,
+} from './format/index.ts'
 export {
   BrowserBinaryProtocol,
   BrowserBinaryReader,
@@ -41,8 +58,13 @@ export type {
   BrowserWire,
   ProtocolClientOptions,
 } from './browser/index.ts'
-export { PacketCodec } from './codec/index.ts'
-export { DatagramCodec } from './datagram/index.ts'
+export {
+  PacketCodec,
+  DatagramCodec,
+  InvalidPolicy,
+  ReliableCodec,
+  Protocol,
+} from './protocol/index.ts'
 export { DeltaCodec, DeltaTracker } from './delta/index.ts'
 export { SchemaDescriber } from './describe/index.ts'
 export type {
@@ -139,8 +161,30 @@ export type {
   TransformOptions,
   Wired,
 } from './field/index.ts'
-export { PacketGroup } from './group/index.ts'
-export type { PacketGroupOptions } from './group/index.ts'
+export {
+  PacketGroup,
+  Handshake,
+  Hello,
+  Refused,
+  Welcome,
+  PacketRooms,
+  SessionRegistry,
+  SessionResume,
+  Rpc,
+  RpcReply,
+  RpcRequest,
+} from './session/index.ts'
+export type {
+  PacketGroupOptions,
+  HandshakeOptions,
+  PacketRoomsOptions,
+  RoomSendOptions,
+  SessionRegistryOptions,
+  ResumeResult,
+  SessionResumeOptions,
+  AskOptions,
+  RpcOptions,
+} from './session/index.ts'
 export {
   GuardChain,
   GuardScope,
@@ -165,40 +209,26 @@ export type {
   RequiresOptions,
   Verdict,
 } from './guard/index.ts'
-export { Arrive, Handoff, Landing, Move } from './handoff/index.ts'
-export type { HandoffOptions } from './handoff/index.ts'
-export { Handshake, Hello, Refused, Welcome } from './handshake/index.ts'
-export type { HandshakeOptions } from './handshake/index.ts'
-export { InvalidPolicy } from './invalid/index.ts'
-export type { InvalidAction, InvalidOptions } from './invalid/index.ts'
-export { PacketRooms } from './rooms/index.ts'
-export type { PacketRoomsOptions, RoomSendOptions } from './rooms/index.ts'
-export { SessionRegistry } from './registry/index.ts'
-export type { SessionRegistryOptions } from './registry/index.ts'
-export { SessionResume } from './resume/index.ts'
-export type { ResumeResult, SessionResumeOptions } from './resume/index.ts'
-export { Rpc, RpcReply, RpcRequest } from './rpc/index.ts'
-export type { AskOptions, RpcOptions } from './rpc/index.ts'
+export { Arrive, Handoff, Landing, Move } from './shards/index.ts'
+export type { HandoffOptions } from './shards/index.ts'
+export type {
+  InvalidAction,
+  InvalidOptions,
+  PacketLanes,
+  DirectWriter,
+  Role,
+} from './protocol/index.ts'
 export { ProtocolTest } from './testing/index.ts'
 export type {
   ProtocolTestOptions,
   ProtocolTestTransport,
 } from './testing/index.ts'
-export { ReliableCodec } from './reliable/index.ts'
-export type { PacketLanes } from './reliable/index.ts'
-export { JsonProtocol } from './json/index.ts'
-export type { JsonOptions } from './json/index.ts'
-export { MessagePackFrameCodec, MessagePackProtocol } from './msgpack/index.ts'
-export type { MessagePackOptions } from './msgpack/index.ts'
-export { Packet } from './packet/index.ts'
+export { Packet, NameTable } from './packet/index.ts'
 export type {
   PacketAttempt,
   PacketClass,
   PacketOptions,
 } from './packet/index.ts'
-export { NameTable } from './names/index.ts'
-export { type DirectWriter, Protocol } from './protocol/index.ts'
-export type { Role } from './protocol/index.ts'
 export { Schema } from './schema/index.ts'
 export type {
   Fields,
@@ -208,9 +238,3 @@ export type {
   SchemaType,
   Values,
 } from './schema/index.ts'
-export { TextCodec, TextFrameCodec, TextProtocol } from './text/index.ts'
-export type { Delimiter, TextFraming } from './text/index.ts'
-export { TreeShape, TreeTag } from './tree/index.ts'
-export type { TreeStyle, UnknownFields } from './tree/index.ts'
-export { XmlProtocol, XmlShape } from './xml/index.ts'
-export type { XmlOptions } from './xml/index.ts'

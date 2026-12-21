@@ -1,4 +1,4 @@
-import type { PacketWriter } from '../../binary/writer/index.ts'
+import type { PacketWriter } from '../../format/binary/writer/index.ts'
 
 /**
  * Compiled unrolled diff encoder writing changed fields and returning their bitmask

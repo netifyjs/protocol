@@ -1,7 +1,11 @@
 import type { SchemaType } from '../../../schema/index.ts'
 import type { CloseListener } from '../closed/index.ts'
 import type { HandshakeListener } from '../greeted/index.ts'
-import type { PacketListener } from '../packet/index.ts'
+
+/**
+ * Packet listener callback
+ */
+export type PacketListener = (packet: object) => void
 
 /**
  * Listener sets for packet and lifecycle callbacks

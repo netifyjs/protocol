@@ -1,9 +1,36 @@
 import type { Handler } from '../../../guard/chain/index.ts'
 import { Guards, type Guard } from '../../../guard/table/index.ts'
 import { Routes, type Keyed, type Route } from '../../route/index.ts'
-import type { BoundRoute } from '../bound/index.ts'
-import type { DiscoveredRoute } from '../discovered/index.ts'
 import { RouteGuards } from '../guards/index.ts'
+
+/**
+ * Bound packet handler paired with its route name
+ */
+export type BoundRoute = {
+  /**
+   * Wrapped route handler
+   */
+  readonly handler: Handler
+  /**
+   * Route label for middleware context
+   */
+  readonly name: string
+}
+
+/**
+ * One discovered route method awaiting registration
+ */
+export type DiscoveredRoute = {
+  /**
+   * Method name on the handler instance
+   */
+  readonly name: string
+
+  /**
+   * Route metadata attached to the method
+   */
+  readonly route: Route
+}
 
 /**
  * Registers decorated routes and resolves packets with an inline cache

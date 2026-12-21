@@ -5,8 +5,8 @@ import {
   type HandlerContext,
 } from '@netifyjs/netify'
 
-import { Arrive, Move } from '../../../handoff/packets/index.ts'
-import { RpcReply, RpcRequest } from '../../../rpc/packets/index.ts'
+import { Arrive, Move } from '../../../shards/handoff/packets/index.ts'
+import { RpcReply, RpcRequest } from '../../../session/rpc/packets/index.ts'
 import { Arrival } from '../../arrival/index.ts'
 import { Closed, Invalid, Opened } from '../../event/index.ts'
 import type { PacketMiddleware } from '../../middleware/index.ts'

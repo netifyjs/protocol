@@ -1,11 +1,20 @@
-import { Compiled } from '../../../compiled/index.ts'
+import { Compiled } from '../../../format/compiled/index.ts'
 import type { Handler } from '../../../guard/chain/index.ts'
 import type {
   MiddlewareContext,
   PacketMiddleware,
 } from '../../middleware/index.ts'
 import type { Session } from '../../session/client/index.ts'
-import type { MiddlewareRunner } from '../runner/index.ts'
+
+/**
+ * Runs a pre-composed middleware chain around a matched route handler
+ */
+export type MiddlewareRunner = (
+  bound: Handler,
+  session: Session,
+  message: object,
+  route: string,
+) => unknown
 
 /**
  * Holds registered middleware layers and the runner built from them

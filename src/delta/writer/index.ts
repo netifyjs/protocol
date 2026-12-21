@@ -1,9 +1,9 @@
 import { EncoderError } from '@netifyjs/netify'
 
-import { BinaryFieldEncoders } from '../../bytes/encoders/index.ts'
-import type { BinaryResolver } from '../../bytes/resolver/index.ts'
-import type { Write } from '../../bytes/write/index.ts'
-import type { ByteWriter } from '../../bytes/writer/index.ts'
+import { BinaryFieldEncoders } from '../../format/bytes/encoders/index.ts'
+import type { BinaryResolver } from '../../format/bytes/resolver/index.ts'
+import type { Write } from '../../format/bytes/write/index.ts'
+import type { ByteWriter } from '../../format/bytes/writer/index.ts'
 import type { TransformField } from '../../field/transform/index.ts'
 import type { WireCache } from '../cache/index.ts'
 

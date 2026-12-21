@@ -1,9 +1,15 @@
-import type { BrowserBinaryOptions } from '../binary/protocol/options/index.ts'
-import { BrowserBinaryProtocol } from '../binary/protocol/wire/index.ts'
-import type { BrowserJsonOptions } from '../json/protocol/options/index.ts'
-import { BrowserJsonProtocol } from '../json/protocol/wire/index.ts'
-import type { BrowserMessagePackOptions } from '../msgpack/protocol/options/index.ts'
-import { BrowserMessagePackProtocol } from '../msgpack/protocol/wire/index.ts'
+import {
+  type BrowserBinaryOptions,
+  BrowserBinaryProtocol,
+} from '../binary/protocol/index.ts'
+import {
+  type BrowserJsonOptions,
+  BrowserJsonProtocol,
+} from '../json/protocol/wire/index.ts'
+import {
+  type BrowserMessagePackOptions,
+  BrowserMessagePackProtocol,
+} from '../msgpack/protocol/wire/index.ts'
 
 /**
  * Static builders for browser wire protocols

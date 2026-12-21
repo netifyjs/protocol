@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 
 import { Field, Packet, type FieldType } from '../../src/index.ts'
-import { type ParityRoute } from '../fixtures/parity/route/index.ts'
+import type { ParityRoute } from '../fixtures/parity/route/index.ts'
 import { ParityRoutes } from '../fixtures/parity/routes/index.ts'
 
 /**

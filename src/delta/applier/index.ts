@@ -1,4 +1,4 @@
-import type { PacketReader } from '../../binary/reader/index.ts'
+import type { PacketReader } from '../../format/binary/reader/index.ts'
 
 /**
  * Compiled sparse patch decoder constructing a packet directly

@@ -1,6 +1,8 @@
-export type { StandardIssue } from './issue/index.ts'
-export type { StandardResult } from './result/index.ts'
+export type {
+  StandardIssue,
+  StandardResult,
+  StandardSchema,
+  Rule,
+} from './type/index.ts'
 export { Rules } from './runner/index.ts'
-export type { StandardSchema } from './schema/index.ts'
 export type { RuleTest } from './test/index.ts'
-export type { Rule } from './type/index.ts'
