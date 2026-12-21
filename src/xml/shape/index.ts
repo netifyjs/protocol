@@ -6,6 +6,7 @@ import {
 } from '@netifyjs/netify'
 
 import type { FieldType } from '../../field/base/index.ts'
+import { CustomField } from '../../field/custom/index.ts'
 import { DiscriminatedField } from '../../field/discriminated/index.ts'
 import { FallbackField } from '../../field/fallback/index.ts'
 import { FlagsField } from '../../field/flags/index.ts'
@@ -173,14 +174,31 @@ export class XmlShape {
   }
 
   /**
+   * An element that stands for null
+   * @param name the element's name
+   */
+  public static nothing(name: string): string {
+    return `<${name} nil="true"></${name}>`
+  }
+
+  /**
    * A plain value tree as elements
    * @param name the element's name
-   * @param value a string, a list or a plain object
+   * @param value text, null, a number, a list or a plain object
    * @param depth current nesting level
    */
   public static write(name: string, value: unknown, depth = 0): string {
     if (typeof value === 'string') {
       return `<${name}>${XmlShape.escape(value)}</${name}>`
+    }
+
+    if (value === null || value === undefined) return XmlShape.nothing(name)
+    if (
+      typeof value === 'number' ||
+      typeof value === 'boolean' ||
+      typeof value === 'bigint'
+    ) {
+      return `<${name}>${String(value)}</${name}>`
     }
 
     if (depth >= XmlShape.deepest) {
@@ -254,6 +272,25 @@ export class XmlShape {
     }
 
     return value
+  }
+
+  /**
+   * Reads null elements as null
+   * @param convert handles the rest
+   */
+  private static nullable(convert: Convert): Convert {
+    return (value: RuntimeXmlValue): unknown =>
+      XmlShape.isNothing(value) ? null : convert(value)
+  }
+
+  /**
+   * Whether an element stands for null
+   * @param value the field's element
+   */
+  private static isNothing(value: RuntimeXmlValue): boolean {
+    if (typeof value === 'string' || XmlShape.isList(value)) return false
+
+    return value['@nil'] === 'true' && Object.keys(value).length === 1
   }
 
   /**
@@ -357,13 +394,15 @@ export class XmlShape {
       }
     }
 
-    if (
-      field instanceof OptionalField ||
-      FallbackField.is(field) ||
-      TransformField.is(field)
-    ) {
+    if (FallbackField.is(field) || TransformField.is(field)) {
       return XmlShape.converter(field.inner, known)
     }
+
+    if (field instanceof OptionalField) {
+      return XmlShape.nullable(XmlShape.converter(field.inner, known))
+    }
+
+    if (field instanceof CustomField) return XmlShape.nullable(XmlShape.text)
 
     if (TupleField.is(field)) {
       const items = field.items.map((item: FieldType<unknown>): Convert =>

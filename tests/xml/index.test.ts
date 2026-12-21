@@ -423,3 +423,37 @@ test('decodes 16-digit safe integers on the XML byte reader fast path', (): void
     ).toThrow()
   }
 })
+
+test('marks null inside containers and keeps user text apart from it', (): void => {
+  /**
+   * Nulls in every place that needs the marker
+   * @class
+   */
+  class Gaps extends Packet.of({
+    names: Field.list(Field.optional<string>(Field.string())),
+    lives: Field.default<number | null>(Field.optional(Field.uint8()), 3),
+    title: Field.optional<string>(Field.string()),
+  }) {}
+
+  const xml = XmlProtocol.of().add('gaps', Gaps)
+  const packet = Gaps.of({
+    names: [null, '', 'nil="true"'],
+    lives: null,
+    title: null,
+  })
+  const text =
+    '<gaps><names><item nil="true"></item><item></item><item>nil="true"</item></names><lives nil="true"></lives></gaps>\0'
+  const read = (document: string): object | null =>
+    xml.decode(ByteBuf.wrap(new TextEncoder().encode(document)))
+
+  expect<string>(
+    new TextDecoder().decode(xml.encode(packet) ?? undefined),
+  ).toBe(text)
+  expect<unknown>(read(text)).toEqual(packet)
+  expect((): object | null =>
+    read('<gaps><names nil="true"></names></gaps>\0'),
+  ).toThrow('Attribute is unknown')
+  expect((): object | null =>
+    read('<gaps><names><item nil="no"></item></names></gaps>\0'),
+  ).toThrow('Attribute is unknown')
+})

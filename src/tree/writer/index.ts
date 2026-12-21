@@ -81,8 +81,7 @@ export class TreeWriter {
           if (reason !== null) throw new EncoderError(reason)
         }
 
-        if (value === null) return style.text ? undefined : null
-        return inner(value)
+        return value === null ? null : inner(value)
       }
     }
 
@@ -216,8 +215,7 @@ export class TreeWriter {
 
     if (field instanceof OptionalField) {
       const inner = TreeWriter.plain(field.inner, style, resolve)
-      return (value: unknown): unknown =>
-        value === null ? (style.text ? undefined : null) : inner(value)
+      return (value: unknown): unknown => (value === null ? null : inner(value))
     }
 
     if (field instanceof NestedField) {
