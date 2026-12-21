@@ -4,6 +4,11 @@
  */
 export class Stash {
   /**
+   * Nothing held
+   */
+  private static readonly none: readonly unknown[] = []
+
+  /**
    * Whose values these are, or null
    */
   private packet: unknown
@@ -18,7 +23,7 @@ export class Stash {
    */
   public constructor() {
     this.packet = null
-    this.values = []
+    this.values = Stash.none
   }
 
   /**
@@ -40,7 +45,7 @@ export class Stash {
 
     const values = this.values
     this.packet = null
-    this.values = []
+    this.values = Stash.none
     return values
   }
 
@@ -49,6 +54,6 @@ export class Stash {
    */
   public forget(): void {
     this.packet = null
-    this.values = []
+    this.values = Stash.none
   }
 }
