@@ -1,4 +1,5 @@
 import type { Session } from '../../../dispatch/session/index.ts'
+import type { PacketCodec } from '../../../protocol/codec/index.ts'
 import type { GroupMembers } from '../members/index.ts'
 import type { GroupPayload } from '../payload/index.ts'
 
@@ -25,6 +26,12 @@ export class MessageSender<U = unknown> {
    * @param except a member to leave out, or null
    */
   public send(payload: GroupPayload, except: Session<U> | null): number {
+    const codec = this.members.messageCodecList()[0] ?? null
+    if (codec !== null && this.members.uniform && this.members.slow === null) {
+      const raw = payload.raw(codec)
+      if (raw !== null) return this.broadcast(payload, raw, codec, except)
+    }
+
     return this.deliver(payload, except, null)
   }
 
@@ -38,6 +45,41 @@ export class MessageSender<U = unknown> {
     predicate: (session: Session<U>) => boolean,
   ): void {
     this.deliver(payload, null, predicate)
+  }
+
+  /**
+   * Sends one raw payload to members who all share a codec class
+   * @param payload what everyone hears
+   * @param raw payload as they get it
+   * @param codec any member's codec
+   * @param except a member to leave out, or null
+   */
+  private broadcast(
+    payload: GroupPayload,
+    raw: Uint8Array | string,
+    codec: PacketCodec,
+    except: Session<U> | null,
+  ): number {
+    const list = this.members.messageSessions()
+    const codecs = this.members.messageCodecList()
+    let count = 0
+
+    for (let index = 0; index < list.length; index++) {
+      const session = list[index]
+      if (session === undefined || session === except) continue
+
+      const channel = session.channel
+      if (session.directOutbound === codecs[index]) {
+        channel.queueOutbound(raw)
+        channel.flushDirect()
+      } else {
+        channel.writeAndFlush(payload.frame(codec))
+      }
+
+      count += 1
+    }
+
+    return count
   }
 
   /**
