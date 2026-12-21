@@ -73,6 +73,11 @@ export class RateLimit {
   private readonly slot: number
 
   /**
+   * Whoever numbered the slot
+   */
+  private readonly owner: object
+
+  /**
    * Turns a packet into what's counted, or null for the session
    */
   private readonly key: Keyer | null
@@ -98,6 +103,7 @@ export class RateLimit {
    * @param options what's counted and where
    * @param label names the handler it guards
    * @param slot session meter index
+   * @param owner whoever numbered the slot, or null
    */
   private constructor(
     count: number,
@@ -105,12 +111,14 @@ export class RateLimit {
     options: LimitOptions<unknown>,
     label: string,
     slot: number,
+    owner: object | null,
   ) {
     this.count = count
     this.window = window
     this.interval = window / count
     this.tolerance = window - this.interval + Clock.slack
     this.slot = slot
+    this.owner = owner ?? this
     this.key = options.key ?? null
     this.weight = options.weight ?? null
     this.store = options.store ?? new MemoryLimitStore()
@@ -143,13 +151,14 @@ export class RateLimit {
     const reason = RateLimit.refusal(count, window, options)
     if (reason !== null) throw new Error(reason)
 
-    return (label: string, slot?: number): Guard =>
+    return (label: string, slot?: number, owner?: object): Guard =>
       new RateLimit(
         count,
         window,
         options as LimitOptions<unknown>,
         label,
         slot ?? 0,
+        owner ?? null,
       ).check
   }
 
@@ -169,7 +178,7 @@ export class RateLimit {
       )
     }
 
-    const meters = session.meters
+    const meters = session.metersOf(this.owner)
     const slot = this.slot
     while (meters.length <= slot) meters.push(0)
 
@@ -203,7 +212,7 @@ export class RateLimit {
       )
     }
 
-    const meters = session.meters
+    const meters = session.metersOf(this.owner)
     const slot = this.slot
     while (meters.length <= slot) meters.push(0)
 

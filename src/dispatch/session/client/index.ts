@@ -88,9 +88,19 @@ export class Session<U = unknown> {
   public holdSlot: HoldSlot | null
 
   /**
-   * Rate limit slots allocated on first access, or null
+   * First dispatcher to keep rate limit meters here, or null
+   */
+  private meterOwner: object | null
+
+  /**
+   * Its rate limit meters, or null
    */
   private meterSlots: number[] | null
+
+  /**
+   * Meters of any later dispatchers, or null
+   */
+  private otherMeters: Map<object, number[]> | null
 
   /**
    * Whether a peer session has ended
@@ -178,7 +188,9 @@ export class Session<U = unknown> {
       handshake !== null || handoff !== null
         ? new SessionGate(handshake, handoff)
         : null
+    this.meterOwner = null
     this.meterSlots = null
+    this.otherMeters = null
     this.user = null
     this.gated = handshake !== null
     this.gone = false
@@ -297,16 +309,28 @@ export class Session<U = unknown> {
   }
 
   /**
-   * Rate limit release timestamps on this session, in ms
+   * Rate limit meters of the first dispatcher that kept any
    */
   public get meters(): number[] {
-    let slots = this.meterSlots
-    if (slots === null) {
-      slots = []
-      this.meterSlots = slots
-    }
+    this.meterSlots ??= []
+    return this.meterSlots
+  }
 
-    return slots
+  /**
+   * Rate limit meters one dispatcher keeps on this session
+   * @param owner whoever numbers the meters
+   */
+  public metersOf(owner: object): number[] {
+    this.meterOwner ??= owner
+    if (this.meterOwner === owner) return this.meters
+
+    this.otherMeters ??= new Map<object, number[]>()
+    const known = this.otherMeters.get(owner)
+    if (known !== undefined) return known
+
+    const added: number[] = []
+    this.otherMeters.set(owner, added)
+    return added
   }
 
   /**
