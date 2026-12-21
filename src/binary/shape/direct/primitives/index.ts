@@ -42,7 +42,7 @@ export class DirectReadPrimitives {
     tag: string,
     context: DirectContext,
     checked: boolean,
-  ): string | null {
+  ): string {
     const little = context.little
     const parameters = context.parameters
     const values = context.values
@@ -224,7 +224,7 @@ export class DirectReadPrimitives {
         read = DirectBits.emitReadInteger(field.kind, value, little, checked)
       }
 
-      if (read === null) return null
+      if (read === null) throw new Error('Field has no leaf form')
       if (!field.ruled) return read
 
       bindField()
@@ -484,6 +484,6 @@ export class DirectReadPrimitives {
       return appendRule(lines.join('\n'))
     }
 
-    return null
+    throw new Error('Field has no leaf form')
   }
 }

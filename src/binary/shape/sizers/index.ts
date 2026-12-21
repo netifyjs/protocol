@@ -1,36 +1,30 @@
-import { EncoderError } from '@netifyjs/netify'
+import { EncoderError, type Endian } from '@netifyjs/netify'
 
+import { BinaryTraits } from '../../../bytes/traits/index.ts'
 import type { FieldType } from '../../../field/base/index.ts'
-import { BigIntField } from '../../../field/bigint/index.ts'
-import { BooleanField } from '../../../field/boolean/index.ts'
-import { BytesField } from '../../../field/bytes/index.ts'
-import { ChoiceField } from '../../../field/choice/index.ts'
-import { DateField } from '../../../field/date/index.ts'
-import {
+import type { BytesField } from '../../../field/bytes/index.ts'
+import type { CustomField } from '../../../field/custom/index.ts'
+import type {
   DiscriminatedField,
-  type DiscriminatedEntry,
-  type DiscriminatedVariants,
+  DiscriminatedEntry,
+  DiscriminatedVariants,
 } from '../../../field/discriminated/index.ts'
-import { FallbackField } from '../../../field/fallback/index.ts'
-import { FlagsField } from '../../../field/flags/index.ts'
-import { ListField } from '../../../field/list/index.ts'
-import { LiteralField } from '../../../field/literal/index.ts'
-import { MapField } from '../../../field/map/index.ts'
-import { NestedField } from '../../../field/nested/index.ts'
-import { NumberField } from '../../../field/number/index.ts'
-import { OptionalField } from '../../../field/optional/index.ts'
-import { QuantizedField } from '../../../field/quantized/index.ts'
-import { SetField } from '../../../field/set/index.ts'
-import { TextField } from '../../../field/text/index.ts'
-import { TransformField } from '../../../field/transform/index.ts'
-import { TupleField } from '../../../field/tuple/index.ts'
-import { UnionField } from '../../../field/union/index.ts'
-import { UuidField } from '../../../field/uuid/index.ts'
-import type { WireCache } from '../cache/index.ts'
-import { BinaryFieldInspector } from '../inspect/index.ts'
+import type { FallbackField } from '../../../field/fallback/index.ts'
+import { type FamilyTable, FieldFamily } from '../../../field/family/index.ts'
+import type { JsonField } from '../../../field/json/index.ts'
+import type { ListField } from '../../../field/list/index.ts'
+import type { MapField } from '../../../field/map/index.ts'
+import type { NestedField } from '../../../field/nested/index.ts'
+import type { OptionalField } from '../../../field/optional/index.ts'
+import type { SetField } from '../../../field/set/index.ts'
+import type { TextField } from '../../../field/text/index.ts'
+import type { TransformField } from '../../../field/transform/index.ts'
+import type { TupleField } from '../../../field/tuple/index.ts'
+import type { UnionField } from '../../../field/union/index.ts'
+import { BinaryCustom } from '../custom/index.ts'
 import type { ShapeResolver } from '../resolver/index.ts'
 import type { Size } from '../size/index.ts'
-import type { BinaryUnit } from '../unit/index.ts'
+import type { SizedUnit } from '../unit/index.ts'
 
 /**
  * Computes upper wire byte bounds for binary shape fields
@@ -48,6 +42,116 @@ export class BinaryFieldSizers {
   private static boundDepth = 0
 
   /**
+   * Fields that always have a most
+   */
+  private static readonly fixed = (): never => {
+    throw new Error('Field has no binary form')
+  }
+
+  /**
+   * How every family is sized
+   */
+  private static readonly table: FamilyTable<
+    [ShapeResolver, Endian],
+    number | Size
+  > = {
+    number: BinaryFieldSizers.fixed,
+    quantized: BinaryFieldSizers.fixed,
+    bigint: BinaryFieldSizers.fixed,
+    boolean: BinaryFieldSizers.fixed,
+    text: (field: TextField): number | Size => {
+      const prefix = field.prefix
+      return (value: unknown): number =>
+        prefix + (typeof value === 'string' ? 3 * value.length : 0)
+    },
+    bytes: (field: BytesField): number | Size => {
+      const prefix = field.prefix
+      return (value: unknown): number =>
+        prefix + (value instanceof Uint8Array ? value.length : 0)
+    },
+    uuid: BinaryFieldSizers.fixed,
+    flags: BinaryFieldSizers.fixed,
+    date: BinaryFieldSizers.fixed,
+    choice: BinaryFieldSizers.fixed,
+    literal: BinaryFieldSizers.fixed,
+    list: (
+      field: ListField<unknown>,
+      resolve: ShapeResolver,
+      endian: Endian,
+    ): number | Size => BinaryFieldSizers.list(field, resolve, endian),
+    set: (
+      field: SetField<unknown>,
+      resolve: ShapeResolver,
+      endian: Endian,
+    ): number | Size => BinaryFieldSizers.set(field, resolve, endian),
+    tuple: (
+      field: TupleField<readonly unknown[]>,
+      resolve: ShapeResolver,
+      endian: Endian,
+    ): number | Size => BinaryFieldSizers.tuple(field, resolve, endian),
+    map: (
+      field: MapField<unknown, unknown>,
+      resolve: ShapeResolver,
+      endian: Endian,
+    ): number | Size => BinaryFieldSizers.map(field, resolve, endian),
+    union: (
+      field: UnionField<unknown>,
+      resolve: ShapeResolver,
+      endian: Endian,
+    ): number | Size => BinaryFieldSizers.union(field, resolve, endian),
+    discriminated: (
+      field: DiscriminatedField<DiscriminatedVariants>,
+      resolve: ShapeResolver,
+    ): number | Size => BinaryFieldSizers.discriminated(field, resolve),
+    optional: (
+      field: OptionalField<unknown>,
+      resolve: ShapeResolver,
+      endian: Endian,
+    ): number | Size => {
+      const inner = BinaryFieldSizers.compile(field.inner, resolve, endian)
+      return typeof inner === 'number'
+        ? (value: unknown): number => (value === null ? 1 : 1 + inner)
+        : (value: unknown, stash: unknown[]): number =>
+            value === null ? 1 : 1 + inner(value, stash)
+    },
+    nested: (
+      field: NestedField<unknown>,
+      resolve: ShapeResolver,
+    ): number | Size => {
+      const shape = resolve(field.type)
+      return (value: unknown, stash: unknown[]): number => {
+        if (typeof value !== 'object' || value === null) return 0
+        if (BinaryFieldSizers.boundDepth >= BinaryFieldSizers.deepest) {
+          throw new EncoderError('Value is too deep')
+        }
+
+        BinaryFieldSizers.boundDepth += 1
+        try {
+          return shape.size(value, stash)
+        } finally {
+          BinaryFieldSizers.boundDepth -= 1
+        }
+      }
+    },
+    json: (field: JsonField): number | Size => BinaryFieldSizers.json(field),
+    transform: (
+      field: TransformField<unknown, unknown>,
+      resolve: ShapeResolver,
+      endian: Endian,
+    ): number | Size => BinaryFieldSizers.transform(field, resolve, endian),
+    fallback: (
+      field: FallbackField<unknown>,
+      resolve: ShapeResolver,
+      endian: Endian,
+    ): number | Size => BinaryFieldSizers.compile(field.inner, resolve, endian),
+    custom: (
+      field: CustomField<unknown>,
+      resolve: ShapeResolver,
+      endian: Endian,
+    ): number | Size => BinaryFieldSizers.custom(field, endian),
+  }
+
+  /**
    * Only static helpers
    */
   private constructor() {
@@ -58,118 +162,36 @@ export class BinaryFieldSizers {
    * Bytes a field takes, or how to bound them from its value
    * @param field field descriptor
    * @param resolve nested shape compiler
-   * @param cache wire value slot shared with the writer, or null
-   * @param seen nested packet classes already on the current walk
+   * @param endian byte order of the numbers
    */
   public static compile(
     field: FieldType<unknown>,
     resolve: ShapeResolver,
-    cache: WireCache | null = null,
-    seen: Set<unknown> = new Set<unknown>(),
+    endian: Endian,
   ): number | Size {
-    if (field instanceof NumberField) {
-      return BinaryFieldInspector.widths[field.kind]
-    }
+    const most = BinaryTraits.of(field).most
+    if (most !== null) return most
 
-    if (field instanceof QuantizedField) return field.width
-    if (field instanceof BigIntField) return 8
-    if (field instanceof BooleanField) return 1
-    if (field instanceof UuidField) return UuidField.byteLength
-    if (FlagsField.is(field)) return field.width
-    if (field instanceof DateField) return 8
-    if (ChoiceField.is(field)) return field.width
-    if (field instanceof TextField) {
-      const prefix = field.prefix
-      return (value: unknown): number =>
-        prefix + (typeof value === 'string' ? 3 * value.length : 0)
-    }
-
-    if (field instanceof BytesField) {
-      if (field.fixed !== null) return field.fixed
-
-      const prefix = field.prefix
-      return (value: unknown): number =>
-        prefix + (value instanceof Uint8Array ? value.length : 0)
-    }
-
-    if (field instanceof ListField) {
-      return BinaryFieldSizers.list(field, resolve, seen)
-    }
-
-    if (field instanceof SetField) {
-      return BinaryFieldSizers.set(field, resolve, seen)
-    }
-
-    if (field instanceof OptionalField) {
-      const inner = BinaryFieldSizers.compile(field.inner, resolve, null, seen)
-      return typeof inner === 'number'
-        ? (value: unknown): number => (value === null ? 1 : 1 + inner)
-        : (value: unknown): number => (value === null ? 1 : 1 + inner(value))
-    }
-
-    if (field instanceof NestedField) {
-      const recursive = seen.has(field.type)
-      if (!recursive) seen.add(field.type)
-
-      const shape = resolve(field.type)
-      if (!recursive) seen.delete(field.type)
-      if (!recursive && shape.fixedOnly) return shape.fixed
-
-      return (value: unknown): number => {
-        if (typeof value !== 'object' || value === null) return 0
-        if (BinaryFieldSizers.boundDepth >= BinaryFieldSizers.deepest) {
-          throw new EncoderError('Value is too deep')
-        }
-
-        BinaryFieldSizers.boundDepth += 1
-        try {
-          return shape.bound(value)
-        } finally {
-          BinaryFieldSizers.boundDepth -= 1
-        }
-      }
-    }
-
-    if (field instanceof LiteralField) return 0
-    if (TupleField.is(field)) {
-      return BinaryFieldSizers.tuple(field, resolve, seen)
-    }
-
-    if (field instanceof MapField) {
-      return BinaryFieldSizers.map(field, resolve, seen)
-    }
-
-    if (field instanceof UnionField) {
-      return BinaryFieldSizers.union(field, resolve, seen)
-    }
-
-    if (DiscriminatedField.is(field)) {
-      return BinaryFieldSizers.discriminated(field, resolve)
-    }
-
-    if (FallbackField.is(field)) {
-      return BinaryFieldSizers.compile(field.inner, resolve, null, seen)
-    }
-
-    if (TransformField.is(field)) {
-      return BinaryFieldSizers.transform(field, resolve, cache, seen)
-    }
-
-    return Number.POSITIVE_INFINITY
+    return FieldFamily.run<[ShapeResolver, Endian], number | Size>(
+      BinaryFieldSizers.table,
+      field,
+      resolve,
+      endian,
+    )
   }
 
   /**
    * Bounds a list from its count and items
    * @param field list field descriptor
    * @param resolve nested shape compiler
-   * @param seen nested packet classes already on the current walk
+   * @param endian byte order of the numbers
    */
   private static list(
     field: ListField<unknown>,
     resolve: ShapeResolver,
-    seen: Set<unknown>,
+    endian: Endian,
   ): Size {
-    const item = BinaryFieldSizers.compile(field.item, resolve, null, seen)
+    const item = BinaryFieldSizers.compile(field.item, resolve, endian)
     const prefix = field.prefix
 
     if (typeof item === 'number') {
@@ -177,11 +199,11 @@ export class BinaryFieldSizers {
         prefix + (Array.isArray(value) ? value.length * item : 0)
     }
 
-    return (value: unknown): number => {
+    return (value: unknown, stash: unknown[]): number => {
       if (!Array.isArray(value)) return prefix
 
       let total = prefix
-      for (const each of value as unknown[]) total += item(each)
+      for (const each of value as unknown[]) total += item(each, stash)
       return total
     }
   }
@@ -190,14 +212,14 @@ export class BinaryFieldSizers {
    * Bounds a set from its count and items
    * @param field set field descriptor
    * @param resolve nested shape compiler
-   * @param seen nested packet classes already on the current walk
+   * @param endian byte order of the numbers
    */
   private static set(
     field: SetField<unknown>,
     resolve: ShapeResolver,
-    seen: Set<unknown>,
+    endian: Endian,
   ): Size {
-    const item = BinaryFieldSizers.compile(field.item, resolve, null, seen)
+    const item = BinaryFieldSizers.compile(field.item, resolve, endian)
     const prefix = field.prefix
 
     if (typeof item === 'number') {
@@ -205,11 +227,12 @@ export class BinaryFieldSizers {
         prefix + (value instanceof Set ? value.size * item : 0)
     }
 
-    return (value: unknown): number => {
+    return (value: unknown, stash: unknown[]): number => {
       if (!(value instanceof Set)) return prefix
 
       let total = prefix
-      for (const each of value as ReadonlySet<unknown>) total += item(each)
+      for (const each of value as ReadonlySet<unknown>)
+        total += item(each, stash)
       return total
     }
   }
@@ -218,15 +241,15 @@ export class BinaryFieldSizers {
    * Most bytes a tuple can take
    * @param field tuple field descriptor
    * @param resolve nested shape compiler
-   * @param seen nested packet classes already on the current walk
+   * @param endian byte order of the numbers
    */
   private static tuple(
     field: TupleField<readonly unknown[]>,
     resolve: ShapeResolver,
-    seen: Set<unknown>,
+    endian: Endian,
   ): number | Size {
     const items = field.items.map((item: FieldType<unknown>): number | Size =>
-      BinaryFieldSizers.compile(item, resolve, null, seen),
+      BinaryFieldSizers.compile(item, resolve, endian),
     )
 
     let fixed = 0
@@ -239,11 +262,11 @@ export class BinaryFieldSizers {
 
     if (sizes.length === 0) return fixed
 
-    return (value: unknown): number => {
+    return (value: unknown, stash: unknown[]): number => {
       if (!Array.isArray(value)) return fixed
 
       let total = fixed
-      for (const [index, size] of sizes) total += size(value[index])
+      for (const [index, size] of sizes) total += size(value[index], stash)
       return total
     }
   }
@@ -252,15 +275,15 @@ export class BinaryFieldSizers {
    * Most bytes a map can take
    * @param field map field descriptor
    * @param resolve nested shape compiler
-   * @param seen nested packet classes already on the current walk
+   * @param endian byte order of the numbers
    */
   private static map(
     field: MapField<unknown, unknown>,
     resolve: ShapeResolver,
-    seen: Set<unknown>,
+    endian: Endian,
   ): Size {
-    const key = BinaryFieldSizers.compile(field.key, resolve, null, seen)
-    const item = BinaryFieldSizers.compile(field.value, resolve, null, seen)
+    const key = BinaryFieldSizers.compile(field.key, resolve, endian)
+    const item = BinaryFieldSizers.compile(field.value, resolve, endian)
     const prefix = field.prefix
 
     if (typeof key === 'number' && typeof item === 'number') {
@@ -269,13 +292,13 @@ export class BinaryFieldSizers {
         prefix + (value instanceof Map ? value.size * pair : 0)
     }
 
-    return (value: unknown): number => {
+    return (value: unknown, stash: unknown[]): number => {
       if (!(value instanceof Map)) return prefix
 
       let total = prefix
       for (const [each, entry] of value as Map<unknown, unknown>) {
-        total += typeof key === 'number' ? key : key(each)
-        total += typeof item === 'number' ? item : item(entry)
+        total += typeof key === 'number' ? key : key(each, stash)
+        total += typeof item === 'number' ? item : item(entry, stash)
       }
 
       return total
@@ -286,16 +309,16 @@ export class BinaryFieldSizers {
    * Most bytes a union can take, its index included
    * @param field union field descriptor
    * @param resolve nested shape compiler
-   * @param seen nested packet classes already on the current walk
+   * @param endian byte order of the numbers
    */
   private static union(
     field: UnionField<unknown>,
     resolve: ShapeResolver,
-    seen: Set<unknown>,
+    endian: Endian,
   ): number | Size {
     const members = field.members.map(
       (member: FieldType<unknown>): number | Size =>
-        BinaryFieldSizers.compile(member, resolve, null, seen),
+        BinaryFieldSizers.compile(member, resolve, endian),
     )
 
     if (
@@ -304,11 +327,13 @@ export class BinaryFieldSizers {
       return 1 + Math.max(...(members as number[]))
     }
 
-    return (value: unknown): number => {
-      const size = members[field.pick(value)]
-      if (size === undefined) return 1
+    return (value: unknown, stash: unknown[]): number => {
+      const index = field.candidate(value)
+      const size = members[index]
+      if (size === undefined) return Number.POSITIVE_INFINITY
 
-      return 1 + (typeof size === 'number' ? size : size(value))
+      stash.push(index)
+      return 1 + (typeof size === 'number' ? size : size(value, stash))
     }
   }
 
@@ -322,10 +347,10 @@ export class BinaryFieldSizers {
     resolve: ShapeResolver,
   ): Size {
     const shapes = field.entries.map(
-      (entry: DiscriminatedEntry): BinaryUnit<unknown> => resolve(entry.type),
+      (entry: DiscriminatedEntry): SizedUnit<unknown> => resolve(entry.type),
     )
 
-    return (value: unknown): number => {
+    return (value: unknown, stash: unknown[]): number => {
       const entry = field.of(value)
       if (entry === null) return 1
 
@@ -337,7 +362,7 @@ export class BinaryFieldSizers {
 
       BinaryFieldSizers.boundDepth += 1
       try {
-        return 1 + shape.bound(value as object)
+        return 1 + shape.size(value as object, stash)
       } finally {
         BinaryFieldSizers.boundDepth -= 1
       }
@@ -345,52 +370,66 @@ export class BinaryFieldSizers {
   }
 
   /**
-   * Most bytes a transformed value takes once it's encoded
+   * Most bytes a transformed value can take
    * @param field transform field descriptor
    * @param resolve nested shape compiler
-   * @param cache wire value slot shared with the writer, or null
-   * @param seen nested packet classes already on the current walk
+   * @param endian byte order of the numbers
    */
   private static transform(
     field: TransformField<unknown, unknown>,
     resolve: ShapeResolver,
-    cache: WireCache | null,
-    seen: Set<unknown>,
+    endian: Endian,
   ): number | Size {
-    const inner = BinaryFieldSizers.compile(field.inner, resolve, null, seen)
+    const inner = BinaryFieldSizers.compile(field.inner, resolve, endian)
     if (typeof inner === 'number') return inner
 
-    return (value: unknown): number => {
+    return (value: unknown, stash: unknown[]): number => {
       let wire: unknown
       try {
         wire = field.encode(value)
       } catch {
-        if (cache !== null) {
-          cache.has = false
-          cache.input = undefined
-          cache.wire = undefined
-        }
-
-        return 0
+        return Number.POSITIVE_INFINITY
       }
 
-      if (field.inner.refusal(wire) !== null) {
-        if (cache !== null) {
-          cache.has = false
-          cache.input = undefined
-          cache.wire = undefined
-        }
+      stash.push(wire)
+      return inner(wire, stash)
+    }
+  }
 
-        return 0
+  /**
+   * Most bytes a JSON value can take
+   * @param field JSON field descriptor
+   */
+  private static json(field: JsonField): Size {
+    const prefix = field.prefix
+
+    return (value: unknown, stash: unknown[]): number => {
+      if (field.refusal(value) !== null) return Number.POSITIVE_INFINITY
+
+      const text = JSON.stringify(value)
+      stash.push(text)
+      return prefix + 3 * text.length
+    }
+  }
+
+  /**
+   * Bytes a custom value takes
+   * @param field custom field descriptor
+   * @param endian byte order of the numbers
+   */
+  private static custom(field: CustomField<unknown>, endian: Endian): Size {
+    const custom = new BinaryCustom(field, endian)
+
+    return (value: unknown, stash: unknown[]): number => {
+      let bytes: Uint8Array
+      try {
+        bytes = custom.write(value)
+      } catch {
+        return Number.POSITIVE_INFINITY
       }
 
-      if (cache !== null) {
-        cache.has = true
-        cache.input = value
-        cache.wire = wire
-      }
-
-      return inner(wire)
+      stash.push(bytes)
+      return bytes.length
     }
   }
 }

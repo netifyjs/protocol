@@ -1,7 +1,7 @@
 import { DecoderError, EncoderError } from '@netifyjs/netify'
 
-import type { Read } from '../../binary/shape/read/index.ts'
-import type { Write } from '../../binary/shape/write/index.ts'
+import type { Read } from '../../bytes/read/index.ts'
+import type { Write } from '../../bytes/write/index.ts'
 import { Compiled } from '../../compiled/index.ts'
 import type { SchemaEntry } from '../../schema/index.ts'
 import type { DeltaApplier } from '../applier/index.ts'
@@ -44,7 +44,7 @@ export class DeltaPlan {
   }
 
   /**
-   * Compiles an unrolled diff encoder over schema fields, or null
+   * Compiles an unrolled diff encoder over schema fields
    * @param entries schema entries in wire order
    * @param comparators field equality comparators in schema order
    * @param writes compiled field writers in schema order
@@ -53,7 +53,7 @@ export class DeltaPlan {
     entries: readonly SchemaEntry[],
     comparators: readonly FieldEqual[],
     writes: readonly Write[],
-  ): DeltaDiffer<P> | null {
+  ): DeltaDiffer<P> {
     const parameters: string[] = ['Failure']
     const values: unknown[] = [EncoderError]
     const steps: string[] = ['let mask = 0']
@@ -108,7 +108,7 @@ export class DeltaPlan {
 
     steps.push('return mask >>> 0')
 
-    return Compiled.tryBuild<DeltaDiffer<P>>(
+    return Compiled.build<DeltaDiffer<P>>(
       parameters,
       values,
       `return function diffDelta(previous, next, trustedPrevious, writer) {\n${steps.join('\n')}\n}`,
@@ -116,7 +116,7 @@ export class DeltaPlan {
   }
 
   /**
-   * Compiles a positional sparse patch applier for a plain packet subclass, or null
+   * Compiles a positional sparse patch applier for a plain packet subclass
    * @param entries schema entries in wire order
    * @param maker positional packet constructor
    * @param reads compiled field readers in schema order
@@ -125,7 +125,7 @@ export class DeltaPlan {
     entries: readonly SchemaEntry[],
     maker: PacketMaker<P>,
     reads: readonly Read[],
-  ): DeltaApplier<P> | null {
+  ): DeltaApplier<P> {
     const parameters: string[] = ['make', 'Failure']
     const values: unknown[] = [maker, DecoderError]
     const steps: string[] = []
@@ -154,7 +154,7 @@ export class DeltaPlan {
       `return new make(${args.join(', ')})`,
     )
 
-    return Compiled.tryBuild<DeltaApplier<P>>(
+    return Compiled.build<DeltaApplier<P>>(
       parameters,
       values,
       `return function applyDelta(base, mask, reader) {\n${steps.join('\n')}\n}`,
@@ -162,14 +162,14 @@ export class DeltaPlan {
   }
 
   /**
-   * Compiles a positional partial overlay builder for a plain packet subclass, or null
+   * Compiles a positional partial overlay builder for a plain packet subclass
    * @param entries schema entries in wire order
    * @param maker positional packet constructor
    */
   public static merger<P>(
     entries: readonly SchemaEntry[],
     maker: PacketMaker<P>,
-  ): DeltaMerger<P> | null {
+  ): DeltaMerger<P> {
     const steps: string[] = []
     const args: string[] = []
 
@@ -189,7 +189,7 @@ export class DeltaPlan {
 
     steps.push(`return new make(${args.join(', ')})`)
 
-    return Compiled.tryBuild<DeltaMerger<P>>(
+    return Compiled.build<DeltaMerger<P>>(
       ['make', 'hasOwn'],
       [maker, Object.hasOwn],
       `return function mergeDelta(base, changes) {\n${steps.join('\n')}\n}`,

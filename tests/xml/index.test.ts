@@ -3,6 +3,7 @@ import { expect, test } from 'bun:test'
 import { ByteBuf, EmbeddedChannel } from '@netifyjs/netify'
 
 import { Field, Packet, Schema, Session, XmlProtocol } from '../../src/index.ts'
+import { TreeFields } from '../../src/tree/index.ts'
 import { XmlReadCompiler } from '../../src/xml/protocol/bytes/reader/compiler/index.ts'
 import { XmlShape } from '../../src/xml/shape/index.ts'
 import {
@@ -382,8 +383,8 @@ test('decodes 16-digit safe integers on the XML byte reader fast path', (): void
   const fastReader = XmlReadCompiler.compile<SafeIntegerPacket>(
     'safe',
     SafeIntegerPacket,
+    new TreeFields({ text: true, bigints: false, bytes: false }),
   )
-  if (fastReader === null) throw new Error('Expected compiled XML byte reader')
 
   const encoder = new TextEncoder()
   const maxSafe = 9_007_199_254_740_991
@@ -422,4 +423,38 @@ test('decodes 16-digit safe integers on the XML byte reader fast path', (): void
       protocol.decodeBytes(bytes, 0, bytes.length),
     ).toThrow()
   }
+})
+
+test('marks null inside containers and keeps user text apart from it', (): void => {
+  /**
+   * Nulls in every place that needs the marker
+   * @class
+   */
+  class Gaps extends Packet.of({
+    names: Field.list(Field.optional<string>(Field.string())),
+    lives: Field.default<number | null>(Field.optional(Field.uint8()), 3),
+    title: Field.optional<string>(Field.string()),
+  }) {}
+
+  const xml = XmlProtocol.of().add('gaps', Gaps)
+  const packet = Gaps.of({
+    names: [null, '', 'nil="true"'],
+    lives: null,
+    title: null,
+  })
+  const text =
+    '<gaps><names><item nil="true"></item><item></item><item>nil="true"</item></names><lives nil="true"></lives></gaps>\0'
+  const read = (document: string): object | null =>
+    xml.decode(ByteBuf.wrap(new TextEncoder().encode(document)))
+
+  expect<string>(
+    new TextDecoder().decode(xml.encode(packet) ?? undefined),
+  ).toBe(text)
+  expect<unknown>(read(text)).toEqual(packet)
+  expect((): object | null =>
+    read('<gaps><names nil="true"></names></gaps>\0'),
+  ).toThrow('Attribute is unknown')
+  expect((): object | null =>
+    read('<gaps><names><item nil="no"></item></names></gaps>\0'),
+  ).toThrow('Attribute is unknown')
 })

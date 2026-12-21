@@ -10,4 +10,4 @@ export type ReadEmitter = (
   tag: string,
   container: 'object' | 'array',
   context: JsonReadContext,
-) => string | null
+) => string

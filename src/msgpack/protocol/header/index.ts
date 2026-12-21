@@ -242,13 +242,13 @@ export class MessagePackHeader {
 
     if (ascii) {
       const candidate = this.byHash.get(hash >>> 0)
-      const prefix = candidate?.prefixBytes ?? null
+      const nameBytes = candidate?.nameBytes ?? null
       if (
         candidate !== undefined &&
         candidate !== null &&
-        prefix !== null &&
-        start + prefix.length === nameEnd &&
-        MessagePackHeader.matches(bytes, start, prefix)
+        nameBytes !== null &&
+        at + nameBytes.length === nameEnd &&
+        MessagePackHeader.matches(bytes, at, nameBytes)
       ) {
         entry = candidate
       }
@@ -264,14 +264,15 @@ export class MessagePackHeader {
     }
 
     const fast = entry?.fast ?? null
-    if (entry === null || fast?.entries !== count) return null
+    if (entry === null || fast === null) return null
+    if (count > fast.entries || count < fast.fewest) return null
 
-    if (entry.prefixBytes !== null) {
+    if (count === fast.entries && entry.prefixBytes !== null) {
       this.lastNameBytes = entry.prefixBytes
       this.lastNamed = entry
     }
 
-    return fast.read(bytes, nameEnd, end)
+    return fast.read(bytes, nameEnd, end, count)
   }
 
   /**

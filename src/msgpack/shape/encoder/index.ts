@@ -2,20 +2,26 @@ import { EncoderError } from '@netifyjs/netify'
 
 import { Compiled } from '../../../compiled/index.ts'
 import type { FieldType } from '../../../field/base/index.ts'
-import {
+import type {
   DiscriminatedField,
-  type DiscriminatedVariants,
+  DiscriminatedVariants,
 } from '../../../field/discriminated/index.ts'
-import { FallbackField } from '../../../field/fallback/index.ts'
-import { ListField } from '../../../field/list/index.ts'
-import { MapField } from '../../../field/map/index.ts'
-import { NestedField } from '../../../field/nested/index.ts'
-import { OptionalField } from '../../../field/optional/index.ts'
-import { SetField } from '../../../field/set/index.ts'
-import { TupleField } from '../../../field/tuple/index.ts'
+import type { FallbackField } from '../../../field/fallback/index.ts'
+import { type FamilyTable, FieldFamily } from '../../../field/family/index.ts'
+import type { ListField } from '../../../field/list/index.ts'
+import type { MapField } from '../../../field/map/index.ts'
+import type { NestedField } from '../../../field/nested/index.ts'
+import type { OptionalField } from '../../../field/optional/index.ts'
+import type { SetField } from '../../../field/set/index.ts'
+import type { TransformField } from '../../../field/transform/index.ts'
+import type { TupleField } from '../../../field/tuple/index.ts'
 import { UuidField } from '../../../field/uuid/index.ts'
 import type { SchemaType } from '../../../schema/index.ts'
+import type { Stash } from '../../../stash/index.ts'
+import type { TreeFields } from '../../../tree/index.ts'
+import { TreeRepeats } from '../../../tree/repeats/index.ts'
 import { ShapeBytes } from '../bytes/index.ts'
+import { MessagePackIsland } from '../island/index.ts'
 import { ShapePlan } from '../plan/index.ts'
 import { ShapeWriters } from '../writers/index.ts'
 
@@ -30,6 +36,243 @@ type Encode = (packet: object, target: Uint8Array, offset: number) => number
  */
 export class EncodeCompiler {
   /**
+   * Families left to an island
+   */
+  private static readonly none = (): null => null
+
+  /**
+   * Writes values with nothing inside
+   * @param field what it holds
+   * @param value variable it goes through
+   * @param tag suffix for helper variables
+   * @param plan compilation state
+   */
+  private static readonly leaf = (
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    plan: ShapePlan,
+  ): string | null => ShapeWriters.emitScalar(field, value, tag, plan)
+
+  /**
+   * How every family is written
+   */
+  private static readonly table: FamilyTable<
+    [string, string, ShapePlan],
+    string | null
+  > = {
+    number: EncodeCompiler.leaf,
+    quantized: EncodeCompiler.leaf,
+    bigint: EncodeCompiler.leaf,
+    boolean: EncodeCompiler.leaf,
+    text: EncodeCompiler.leaf,
+    bytes: EncodeCompiler.leaf,
+    uuid: EncodeCompiler.leaf,
+    flags: EncodeCompiler.leaf,
+    date: EncodeCompiler.leaf,
+    choice: EncodeCompiler.leaf,
+    literal: EncodeCompiler.leaf,
+    list: (
+      field: ListField<unknown>,
+      value: string,
+      tag: string,
+      plan: ShapePlan,
+    ): string | null => {
+      const itemVar = `li_${tag}`
+      const inner = EncodeCompiler.emitValue(
+        field.item,
+        itemVar,
+        `${tag}_l`,
+        plan,
+      )
+      const fieldName = `f_${tag}`
+      plan.bind(fieldName, field)
+      const listChecks = [`!Array.isArray(${value})`]
+      if (field.min > 0) {
+        listChecks.push(`${value}.length < ${String(field.min)}`)
+      }
+
+      if (field.max !== null) {
+        listChecks.push(`${value}.length > ${String(field.max)}`)
+      }
+
+      return [
+        `if (${listChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'List is invalid')`,
+        `const ll_${tag} = ${value}.length`,
+        `if (ll_${tag} < 0x10) { target[at++] = 0x90 | ll_${tag} }`,
+        `else if (ll_${tag} < 0x10000) { target[at++] = 0xdc; target[at++] = ll_${tag} >>> 8; target[at++] = ll_${tag} }`,
+        `else { target[at++] = 0xdd; target[at++] = ll_${tag} >>> 24; target[at++] = ll_${tag} >>> 16; target[at++] = ll_${tag} >>> 8; target[at++] = ll_${tag} }`,
+        `for (let idx_${tag} = 0; idx_${tag} < ll_${tag}; idx_${tag}++) {`,
+        `const ${itemVar} = ${value}[idx_${tag}]`,
+        inner,
+        '}',
+      ].join('\n')
+    },
+    set: (
+      field: SetField<unknown>,
+      value: string,
+      tag: string,
+      plan: ShapePlan,
+    ): string | null => {
+      const itemVar = `si_${tag}`
+      const inner = EncodeCompiler.emitValue(
+        field.item,
+        itemVar,
+        `${tag}_s`,
+        plan,
+      )
+      const fieldName = `f_${tag}`
+      plan.bind(fieldName, field)
+      const setChecks = [`!(${value} instanceof Set)`]
+      if (field.min > 0) setChecks.push(`${value}.size < ${String(field.min)}`)
+      if (field.max !== null) {
+        setChecks.push(`${value}.size > ${String(field.max)}`)
+      }
+
+      return [
+        `if (${setChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Set is invalid')`,
+        `const sl_${tag} = ${value}.size`,
+        `if (sl_${tag} < 0x10) { target[at++] = 0x90 | sl_${tag} }`,
+        `else if (sl_${tag} < 0x10000) { target[at++] = 0xdc; target[at++] = sl_${tag} >>> 8; target[at++] = sl_${tag} }`,
+        `else { target[at++] = 0xdd; target[at++] = sl_${tag} >>> 24; target[at++] = sl_${tag} >>> 16; target[at++] = sl_${tag} >>> 8; target[at++] = sl_${tag} }`,
+        `for (const ${itemVar} of ${value}) {`,
+        inner,
+        '}',
+      ].join('\n')
+    },
+    tuple: (
+      field: TupleField<readonly unknown[]>,
+      value: string,
+      tag: string,
+      plan: ShapePlan,
+    ): string | null => {
+      const length = field.items.length
+      const lines: string[] = [
+        `if (!Array.isArray(${value}) || ${value}.length !== ${String(length)}) throw new Failure('Tuple is invalid')`,
+        ...(length < 0x10
+          ? [`target[at++] = ${String(0x90 | length)}`]
+          : [
+              'target[at++] = 0xdc',
+              `target[at++] = ${String((length >>> 8) & 0xff)}`,
+              `target[at++] = ${String(length & 0xff)}`,
+            ]),
+      ]
+      for (let index = 0; index < length; index++) {
+        const item = field.items[index]
+        if (item === undefined) continue
+
+        const itemVar = `ti_${tag}_${String(index)}`
+        const inner = EncodeCompiler.emitValue(
+          item,
+          itemVar,
+          `${tag}_t${String(index)}`,
+          plan,
+        )
+        lines.push(`const ${itemVar} = ${value}[${String(index)}]`, inner)
+      }
+
+      return lines.join('\n')
+    },
+    map: (
+      field: MapField<unknown, unknown>,
+      value: string,
+      tag: string,
+      plan: ShapePlan,
+    ): string | null => {
+      if (!ShapeWriters.keyed(field.key)) return null
+
+      const keyVar = `mk_${tag}`
+      const itemVar = `mv_${tag}`
+      const keyCheck = ShapeWriters.emitCheckMapKey(
+        field.key,
+        keyVar,
+        `${tag}_mk`,
+        plan,
+      )
+      const valStep = EncodeCompiler.emitValue(
+        field.value,
+        itemVar,
+        `${tag}_mv`,
+        plan,
+      )
+      const fieldName = `f_${tag}`
+      plan.bind(fieldName, field)
+      const mapChecks = [`!(${value} instanceof Map)`]
+      if (field.min > 0) mapChecks.push(`${value}.size < ${String(field.min)}`)
+      if (field.max !== null) {
+        mapChecks.push(`${value}.size > ${String(field.max)}`)
+      }
+
+      const keyWrite =
+        field.key instanceof UuidField
+          ? `at = Shape.writeString(target, at, Uuid.normalise(${keyVar}))`
+          : `at = Shape.writeString(target, at, typeof ${keyVar} === 'string' ? ${keyVar} : String(${keyVar}))`
+      return [
+        `if (${mapChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Map is invalid')`,
+        `const ml_${tag} = ${value}.size`,
+        `if (ml_${tag} < 0x10) { target[at++] = 0x80 | ml_${tag} }`,
+        `else if (ml_${tag} < 0x10000) { target[at++] = 0xde; target[at++] = ml_${tag} >>> 8; target[at++] = ml_${tag} }`,
+        `else { target[at++] = 0xdf; target[at++] = ml_${tag} >>> 24; target[at++] = ml_${tag} >>> 16; target[at++] = ml_${tag} >>> 8; target[at++] = ml_${tag} }`,
+        `for (const [${keyVar}, ${itemVar}] of ${value}) {`,
+        `if (${keyVar} === '__proto__') throw new Failure('Key is invalid')`,
+        keyCheck,
+        keyWrite,
+        valStep,
+        '}',
+      ].join('\n')
+    },
+    union: EncodeCompiler.none,
+    discriminated: (
+      field: DiscriminatedField<DiscriminatedVariants>,
+      value: string,
+      tag: string,
+      plan: ShapePlan,
+    ): string | null => EncodeCompiler.emitDiscriminated(field, value, plan),
+    optional: (
+      field: OptionalField<unknown>,
+      value: string,
+      tag: string,
+      plan: ShapePlan,
+    ): string | null => {
+      const inner = EncodeCompiler.emitValue(
+        field.inner,
+        value,
+        `${tag}_o`,
+        plan,
+      )
+      return `if (${value} === null) { target[at++] = 0xc0 } else {\n${inner}\n}`
+    },
+    nested: (
+      field: NestedField<unknown>,
+      value: string,
+      tag: string,
+      plan: ShapePlan,
+    ): string | null => EncodeCompiler.emitNested(field, value, plan),
+    json: EncodeCompiler.none,
+    transform: (
+      field: TransformField<unknown, unknown>,
+      value: string,
+      tag: string,
+      plan: ShapePlan,
+    ): string | null => {
+      const wire = `tw_${tag}`
+      plan.stashes = true
+      return [
+        `const ${wire} = stash[taken++]`,
+        EncodeCompiler.emitValue(field.inner, wire, `${tag}_w`, plan),
+      ].join('\n')
+    },
+    fallback: (
+      field: FallbackField<unknown>,
+      value: string,
+      tag: string,
+      plan: ShapePlan,
+    ): string | null =>
+      EncodeCompiler.emitValue(field.inner, value, `${tag}_d`, plan),
+    custom: EncodeCompiler.none,
+  }
+
+  /**
    * Compiles the direct MessagePack body encoder, or null
    * @param head pre-encoded prefix bytes
    * @param keyBytes pre-encoded key bytes per field
@@ -39,10 +282,13 @@ export class EncodeCompiler {
     head: Uint8Array,
     keyBytes: readonly Uint8Array[],
     type: SchemaType<P>,
-  ): Encode | null {
+    fields: TreeFields,
+    stash: Stash,
+  ): Encode {
     const schema = type.schema
     const entries = schema.entries
     const plan = new ShapePlan(
+      fields,
       [
         'schema',
         'Failure',
@@ -89,13 +335,11 @@ export class EncodeCompiler {
         String(index),
         plan,
       )
-      if (step === null) return null
-
       if (index > 0) {
         const keyBuffer = keyBytes[index]
-        if (keyBuffer === undefined) return null
-
-        steps.push(...ShapeWriters.emitCopy(keyBuffer, plan))
+        if (keyBuffer !== undefined) {
+          steps.push(...ShapeWriters.emitCopy(keyBuffer, plan))
+        }
       }
 
       steps.push(`const ${valueName} = packet[${Compiled.key(entry.name)}]`)
@@ -108,6 +352,15 @@ export class EncodeCompiler {
       plan.helpers.length > 0
         ? ['let at = offset', 'let depth = 0', ...plan.helpers]
         : ['let at = offset']
+    if (plan.stashes) {
+      plan.bind('held', stash)
+      preamble.push(
+        'const stash = held.take(packet)',
+        "if (stash === null) throw new Failure('Packet has no size yet')",
+        'let taken = 0',
+      )
+    }
+
     return Compiled.build<Encode>(
       plan.parameters,
       plan.values,
@@ -132,9 +385,14 @@ export class EncodeCompiler {
     value: string,
     tag: string,
     plan: ShapePlan,
-  ): string | null {
+  ): string {
     const code = EncodeCompiler.emitValueBody(field, value, tag, plan)
-    if (code === null || field.rules.length === 0) return code
+    if (code === null) {
+      plan.stashes = true
+      return MessagePackIsland.emitWrite(tag)
+    }
+
+    if (field.rules.length === 0) return code
 
     const ruleParam = `rf_${tag}`
     plan.bind(ruleParam, field)
@@ -154,175 +412,15 @@ export class EncodeCompiler {
     tag: string,
     plan: ShapePlan,
   ): string | null {
-    const scalar = ShapeWriters.emitScalar(field, value, tag, plan)
-    if (scalar !== null) return scalar
+    if (TreeRepeats.whole(field)) return null
 
-    if (FallbackField.is(field)) {
-      return EncodeCompiler.emitValue(field.inner, value, `${tag}_d`, plan)
-    }
-
-    if (field instanceof OptionalField) {
-      const inner = EncodeCompiler.emitValue(
-        field.inner,
-        value,
-        `${tag}_o`,
-        plan,
-      )
-      if (inner === null) return null
-
-      return `if (${value} === null) { target[at++] = 0xc0 } else {\n${inner}\n}`
-    }
-
-    if (field instanceof ListField) {
-      const itemVar = `li_${tag}`
-      const inner = EncodeCompiler.emitValue(
-        field.item,
-        itemVar,
-        `${tag}_l`,
-        plan,
-      )
-      if (inner === null) return null
-
-      const fieldName = `f_${tag}`
-      plan.bind(fieldName, field)
-      const listChecks = [`!Array.isArray(${value})`]
-      if (field.min > 0) {
-        listChecks.push(`${value}.length < ${String(field.min)}`)
-      }
-
-      if (field.max !== null) {
-        listChecks.push(`${value}.length > ${String(field.max)}`)
-      }
-
-      return [
-        `if (${listChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'List is invalid')`,
-        `const ll_${tag} = ${value}.length`,
-        `if (ll_${tag} < 0x10) { target[at++] = 0x90 | ll_${tag} }`,
-        `else if (ll_${tag} < 0x10000) { target[at++] = 0xdc; target[at++] = ll_${tag} >>> 8; target[at++] = ll_${tag} }`,
-        `else { target[at++] = 0xdd; target[at++] = ll_${tag} >>> 24; target[at++] = ll_${tag} >>> 16; target[at++] = ll_${tag} >>> 8; target[at++] = ll_${tag} }`,
-        `for (let idx_${tag} = 0; idx_${tag} < ll_${tag}; idx_${tag}++) {`,
-        `const ${itemVar} = ${value}[idx_${tag}]`,
-        inner,
-        '}',
-      ].join('\n')
-    }
-
-    if (field instanceof SetField) {
-      const itemVar = `si_${tag}`
-      const inner = EncodeCompiler.emitValue(
-        field.item,
-        itemVar,
-        `${tag}_s`,
-        plan,
-      )
-      if (inner === null) return null
-
-      const fieldName = `f_${tag}`
-      plan.bind(fieldName, field)
-      const setChecks = [`!(${value} instanceof Set)`]
-      if (field.min > 0) setChecks.push(`${value}.size < ${String(field.min)}`)
-      if (field.max !== null) {
-        setChecks.push(`${value}.size > ${String(field.max)}`)
-      }
-
-      return [
-        `if (${setChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Set is invalid')`,
-        `const sl_${tag} = ${value}.size`,
-        `if (sl_${tag} < 0x10) { target[at++] = 0x90 | sl_${tag} }`,
-        `else if (sl_${tag} < 0x10000) { target[at++] = 0xdc; target[at++] = sl_${tag} >>> 8; target[at++] = sl_${tag} }`,
-        `else { target[at++] = 0xdd; target[at++] = sl_${tag} >>> 24; target[at++] = sl_${tag} >>> 16; target[at++] = sl_${tag} >>> 8; target[at++] = sl_${tag} }`,
-        `for (const ${itemVar} of ${value}) {`,
-        inner,
-        '}',
-      ].join('\n')
-    }
-
-    if (TupleField.is(field)) {
-      const length = field.items.length
-      const lines: string[] = [
-        `if (!Array.isArray(${value}) || ${value}.length !== ${String(length)}) throw new Failure('Tuple is invalid')`,
-        ...(length < 0x10
-          ? [`target[at++] = ${String(0x90 | length)}`]
-          : [
-              'target[at++] = 0xdc',
-              `target[at++] = ${String((length >>> 8) & 0xff)}`,
-              `target[at++] = ${String(length & 0xff)}`,
-            ]),
-      ]
-      for (let index = 0; index < length; index++) {
-        const item = field.items[index]
-        if (item === undefined) continue
-
-        const itemVar = `ti_${tag}_${String(index)}`
-        const inner = EncodeCompiler.emitValue(
-          item,
-          itemVar,
-          `${tag}_t${String(index)}`,
-          plan,
-        )
-        if (inner === null) return null
-
-        lines.push(`const ${itemVar} = ${value}[${String(index)}]`, inner)
-      }
-
-      return lines.join('\n')
-    }
-
-    if (field instanceof MapField) {
-      const keyVar = `mk_${tag}`
-      const itemVar = `mv_${tag}`
-      const keyCheck = ShapeWriters.emitCheckMapKey(
-        field.key,
-        keyVar,
-        `${tag}_mk`,
-        plan,
-      )
-      if (keyCheck === null) return null
-
-      const valStep = EncodeCompiler.emitValue(
-        field.value,
-        itemVar,
-        `${tag}_mv`,
-        plan,
-      )
-      if (valStep === null) return null
-
-      const fieldName = `f_${tag}`
-      plan.bind(fieldName, field)
-      const mapChecks = [`!(${value} instanceof Map)`]
-      if (field.min > 0) mapChecks.push(`${value}.size < ${String(field.min)}`)
-      if (field.max !== null) {
-        mapChecks.push(`${value}.size > ${String(field.max)}`)
-      }
-
-      const keyWrite =
-        field.key instanceof UuidField
-          ? `at = Shape.writeString(target, at, Uuid.normalise(${keyVar}))`
-          : `at = Shape.writeString(target, at, typeof ${keyVar} === 'string' ? ${keyVar} : String(${keyVar}))`
-      return [
-        `if (${mapChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Map is invalid')`,
-        `const ml_${tag} = ${value}.size`,
-        `if (ml_${tag} < 0x10) { target[at++] = 0x80 | ml_${tag} }`,
-        `else if (ml_${tag} < 0x10000) { target[at++] = 0xde; target[at++] = ml_${tag} >>> 8; target[at++] = ml_${tag} }`,
-        `else { target[at++] = 0xdf; target[at++] = ml_${tag} >>> 24; target[at++] = ml_${tag} >>> 16; target[at++] = ml_${tag} >>> 8; target[at++] = ml_${tag} }`,
-        `for (const [${keyVar}, ${itemVar}] of ${value}) {`,
-        `if (${keyVar} === '__proto__') throw new Failure('Key is invalid')`,
-        keyCheck,
-        keyWrite,
-        valStep,
-        '}',
-      ].join('\n')
-    }
-
-    if (field instanceof NestedField) {
-      return EncodeCompiler.emitNested(field, value, plan)
-    }
-
-    if (DiscriminatedField.is(field)) {
-      return EncodeCompiler.emitDiscriminated(field, value, plan)
-    }
-
-    return null
+    return FieldFamily.run<[string, string, ShapePlan], string | null>(
+      EncodeCompiler.table,
+      field,
+      value,
+      tag,
+      plan,
+    )
   }
 
   /**
@@ -374,9 +472,7 @@ export class EncodeCompiler {
         const entry = nestedSchema.entries[index]
         if (entry === undefined) continue
 
-        const encodedKey = ShapeBytes.encodeKey(entry.name)
-        if (encodedKey === null) return null
-
+        const encodedKey = ShapeBytes.encodeName(entry.name)
         const subKey = Compiled.key(entry.name)
         const subVar = `nv_${String(helperId)}_${String(index)}`
         const step = EncodeCompiler.emitValue(
@@ -385,8 +481,6 @@ export class EncodeCompiler {
           `n${String(helperId)}_${String(index)}`,
           plan,
         )
-        if (step === null) return null
-
         nestedSteps.push(
           `const ${subVar} = packet[${subKey}]`,
           ...ShapeWriters.emitCopy(encodedKey, plan),
@@ -416,6 +510,8 @@ export class EncodeCompiler {
   ): string | null {
     let helper = plan.helperOf(field)
     if (helper === undefined) {
+      if (!ShapeBytes.tagged(field)) return null
+
       const tagBytes = ShapeBytes.encodeKey(field.tag)
       if (tagBytes === null) return null
 
@@ -466,9 +562,7 @@ export class EncodeCompiler {
           const entry = variantEntries[index]
           if (entry === undefined) continue
 
-          const encodedKey = ShapeBytes.encodeKey(entry.name)
-          if (encodedKey === null) return null
-
+          const encodedKey = ShapeBytes.encodeName(entry.name)
           const subKey = Compiled.key(entry.name)
           const subVar = `dv_${String(helperId)}_${String(variantIndex)}_${String(index)}`
           const step = EncodeCompiler.emitValue(
@@ -477,8 +571,6 @@ export class EncodeCompiler {
             `d${String(helperId)}_${String(variantIndex)}_${String(index)}`,
             plan,
           )
-          if (step === null) return null
-
           variantSteps.push(
             `const ${subVar} = packet[${subKey}]`,
             ...ShapeWriters.emitCopy(encodedKey, plan),

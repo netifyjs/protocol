@@ -1,22 +1,25 @@
 import { EncoderError } from '@netifyjs/netify'
 
-import type { WireCache } from '../../binary/shape/cache/index.ts'
 import type { FieldType } from '../../field/base/index.ts'
-import { BytesField } from '../../field/bytes/index.ts'
 import { DateField } from '../../field/date/index.ts'
-import { DiscriminatedField } from '../../field/discriminated/index.ts'
+import type {
+  DiscriminatedField,
+  DiscriminatedVariants,
+} from '../../field/discriminated/index.ts'
 import { FallbackField } from '../../field/fallback/index.ts'
+import { type FamilyTable, FieldFamily } from '../../field/family/index.ts'
 import { FlagsField } from '../../field/flags/index.ts'
-import { ListField } from '../../field/list/index.ts'
-import { MapField } from '../../field/map/index.ts'
-import { NestedField } from '../../field/nested/index.ts'
-import { OptionalField } from '../../field/optional/index.ts'
+import type { ListField } from '../../field/list/index.ts'
+import type { MapField } from '../../field/map/index.ts'
+import type { NestedField } from '../../field/nested/index.ts'
+import type { OptionalField } from '../../field/optional/index.ts'
 import { QuantizedField } from '../../field/quantized/index.ts'
-import { SetField } from '../../field/set/index.ts'
-import { TransformField } from '../../field/transform/index.ts'
-import { TupleField } from '../../field/tuple/index.ts'
-import { UnionField } from '../../field/union/index.ts'
+import type { SetField } from '../../field/set/index.ts'
+import type { TransformField } from '../../field/transform/index.ts'
+import type { TupleField } from '../../field/tuple/index.ts'
+import type { UnionField } from '../../field/union/index.ts'
 import type { SchemaEntry, SchemaType } from '../../schema/index.ts'
+import type { WireCache } from '../cache/index.ts'
 import type { FieldEqual } from '../comparator/index.ts'
 import { DeepEqual } from '../deep/index.ts'
 
@@ -36,25 +39,29 @@ export class FieldEquality {
   private static depth = 0
 
   /**
-   * Static helper only
+   * Families whose values are the same or aren't
    */
-  private constructor() {
-    return
-  }
+  private static readonly same = (): FieldEqual => Object.is
 
   /**
-   * Compiles an equality comparator tailored to a schema field
-   * @param field schema field definition
-   * @param seen comparators already built for nested packet classes
-   * @param cache optional wire slot shared with a transform writer
+   * Families whose values can be anything
    */
-  public static of(
-    field: FieldType<unknown>,
-    seen: Map<unknown, FieldEqual>,
-    cache: WireCache | null = null,
-  ): FieldEqual {
-    if (field instanceof QuantizedField) {
-      return (left: unknown, right: unknown): boolean => {
+  private static readonly deep =
+    (): FieldEqual =>
+    (left: unknown, right: unknown): boolean =>
+      DeepEqual.values(left, right)
+
+  /**
+   * How every family is compared
+   */
+  private static readonly table: FamilyTable<
+    [Map<unknown, FieldEqual>, WireCache | null],
+    FieldEqual
+  > = {
+    number: FieldEquality.same,
+    quantized:
+      (field: QuantizedField): FieldEqual =>
+      (left: unknown, right: unknown): boolean => {
         if (Object.is(left, right)) return true
         if (
           typeof left !== 'number' ||
@@ -66,30 +73,56 @@ export class FieldEquality {
         }
 
         return field.pack(left) === field.pack(right)
-      }
-    }
-
-    if (field instanceof BytesField) {
-      return (left: unknown, right: unknown): boolean =>
-        DeepEqual.bytes(left, right)
-    }
-
-    if (field instanceof DateField) {
-      return (left: unknown, right: unknown): boolean =>
-        DeepEqual.date(left, right)
-    }
-
-    if (FlagsField.is(field)) {
-      return (left: unknown, right: unknown): boolean => {
+      },
+    bigint: FieldEquality.same,
+    boolean: FieldEquality.same,
+    text: FieldEquality.same,
+    bytes:
+      (): FieldEqual =>
+      (left: unknown, right: unknown): boolean =>
+        DeepEqual.bytes(left, right),
+    uuid: FieldEquality.same,
+    flags:
+      (field: FlagsField<string>): FieldEqual =>
+      (left: unknown, right: unknown): boolean => {
         if (left === right) return true
 
         const leftMask = field.pack(left)
         const rightMask = field.pack(right)
         return leftMask >= 0 && leftMask === rightMask
-      }
-    }
+      },
+    date:
+      (): FieldEqual =>
+      (left: unknown, right: unknown): boolean =>
+        DeepEqual.date(left, right),
+    choice: FieldEquality.same,
+    literal: FieldEquality.same,
+    list: (
+      field: ListField<unknown>,
+      seen: Map<unknown, FieldEqual>,
+    ): FieldEqual => {
+      const itemEqual = FieldEquality.of(field.item, seen)
+      return (left: unknown, right: unknown): boolean => {
+        if (left === right) return true
+        if (
+          !Array.isArray(left) ||
+          !Array.isArray(right) ||
+          left.length !== right.length
+        ) {
+          return false
+        }
 
-    if (field instanceof SetField) {
+        for (let index = 0; index < left.length; index++) {
+          if (!itemEqual(left[index], right[index])) return false
+        }
+
+        return true
+      }
+    },
+    set: (
+      field: SetField<unknown>,
+      seen: Map<unknown, FieldEqual>,
+    ): FieldEqual => {
       const itemEqual = FieldEquality.of(field.item, seen)
       const project = FieldEquality.projector(field.item)
       return (left: unknown, right: unknown): boolean => {
@@ -161,29 +194,11 @@ export class FieldEquality {
 
         return true
       }
-    }
-
-    if (field instanceof ListField) {
-      const itemEqual = FieldEquality.of(field.item, seen)
-      return (left: unknown, right: unknown): boolean => {
-        if (left === right) return true
-        if (
-          !Array.isArray(left) ||
-          !Array.isArray(right) ||
-          left.length !== right.length
-        ) {
-          return false
-        }
-
-        for (let index = 0; index < left.length; index++) {
-          if (!itemEqual(left[index], right[index])) return false
-        }
-
-        return true
-      }
-    }
-
-    if (TupleField.is(field)) {
+    },
+    tuple: (
+      field: TupleField<readonly unknown[]>,
+      seen: Map<unknown, FieldEqual>,
+    ): FieldEqual => {
       const items = field.items.map((item: FieldType<unknown>): FieldEqual =>
         FieldEquality.of(item, seen),
       )
@@ -210,9 +225,11 @@ export class FieldEquality {
 
         return true
       }
-    }
-
-    if (field instanceof MapField) {
+    },
+    map: (
+      field: MapField<unknown, unknown>,
+      seen: Map<unknown, FieldEqual>,
+    ): FieldEqual => {
       const keyEqual = FieldEquality.of(field.key, seen)
       const valueEqual = FieldEquality.of(field.value, seen)
       const project = FieldEquality.projector(field.key)
@@ -291,9 +308,49 @@ export class FieldEquality {
 
         return true
       }
-    }
+    },
+    union: (
+      field: UnionField<unknown>,
+      seen: Map<unknown, FieldEqual>,
+    ): FieldEqual => {
+      const members = field.members.map(
+        (member: FieldType<unknown>): FieldEqual =>
+          FieldEquality.of(member, seen),
+      )
+      return (left: unknown, right: unknown): boolean => {
+        if (Object.is(left, right)) return true
 
-    if (field instanceof OptionalField) {
+        const leftIndex = field.pick(left)
+        if (leftIndex < 0 || leftIndex !== field.pick(right)) return false
+
+        const memberEqual = members[leftIndex]
+        return memberEqual?.(left, right) === true
+      }
+    },
+    discriminated: (
+      field: DiscriminatedField<DiscriminatedVariants>,
+      seen: Map<unknown, FieldEqual>,
+    ): FieldEqual => {
+      const variants = field.entries.map((entry): FieldEqual =>
+        FieldEquality.schema(entry.type, seen),
+      )
+      return (left: unknown, right: unknown): boolean => {
+        if (left === right) return true
+
+        const leftEntry = field.of(left)
+        const rightEntry = field.of(right)
+        if (leftEntry === null || rightEntry?.index !== leftEntry.index) {
+          return false
+        }
+
+        const variantEqual = variants[leftEntry.index]
+        return variantEqual?.(left, right) === true
+      }
+    },
+    optional: (
+      field: OptionalField<unknown>,
+      seen: Map<unknown, FieldEqual>,
+    ): FieldEqual => {
       const innerEqual = FieldEquality.of(field.inner, seen)
       return (left: unknown, right: unknown): boolean => {
         if (left === right) return true
@@ -301,13 +358,17 @@ export class FieldEquality {
 
         return innerEqual(left, right)
       }
-    }
-
-    if (FallbackField.is(field)) {
-      return FieldEquality.of(field.inner, seen)
-    }
-
-    if (TransformField.is(field)) {
+    },
+    nested: (
+      field: NestedField<unknown>,
+      seen: Map<unknown, FieldEqual>,
+    ): FieldEqual => FieldEquality.schema(field.type, seen),
+    json: FieldEquality.deep,
+    transform: (
+      field: TransformField<unknown, unknown>,
+      seen: Map<unknown, FieldEqual>,
+      cache: WireCache | null,
+    ): FieldEqual => {
       const innerEqual = FieldEquality.of(field.inner, seen)
       return (left: unknown, right: unknown): boolean => {
         if (Object.is(left, right)) return true
@@ -331,69 +392,36 @@ export class FieldEquality {
 
         return false
       }
-    }
+    },
+    fallback: (
+      field: FallbackField<unknown>,
+      seen: Map<unknown, FieldEqual>,
+    ): FieldEqual => FieldEquality.of(field.inner, seen),
+    custom: FieldEquality.deep,
+  }
 
-    if (field instanceof UnionField) {
-      const members = field.members.map(
-        (member: FieldType<unknown>): FieldEqual =>
-          FieldEquality.of(member, seen),
-      )
-      return (left: unknown, right: unknown): boolean => {
-        if (Object.is(left, right)) return true
+  /**
+   * Static helper only
+   */
+  private constructor() {
+    return
+  }
 
-        const leftIndex = field.pick(left)
-        if (leftIndex < 0 || leftIndex !== field.pick(right)) return false
-
-        const memberEqual = members[leftIndex]
-        return memberEqual?.(left, right) === true
-      }
-    }
-
-    if (field instanceof NestedField) {
-      return FieldEquality.schema(field.type, seen)
-    }
-
-    if (DiscriminatedField.is(field)) {
-      const variants = field.entries.map((entry): FieldEqual =>
-        FieldEquality.schema(entry.type, seen),
-      )
-      return (left: unknown, right: unknown): boolean => {
-        if (left === right) return true
-
-        const leftEntry = field.of(left)
-        const rightEntry = field.of(right)
-        if (leftEntry === null || rightEntry?.index !== leftEntry.index) {
-          return false
-        }
-
-        const variantEqual = variants[leftEntry.index]
-        return variantEqual?.(left, right) === true
-      }
-    }
-
-    switch (field.kind) {
-      case 'int8':
-      case 'uint8':
-      case 'int16':
-      case 'uint16':
-      case 'int32':
-      case 'uint32':
-      case 'float32':
-      case 'float64':
-      case 'varint':
-      case 'varuint':
-      case 'int64':
-      case 'uint64':
-      case 'boolean':
-      case 'string':
-      case 'choice':
-      case 'uuid':
-      case 'literal':
-        return Object.is
-      default:
-        return (left: unknown, right: unknown): boolean =>
-          DeepEqual.values(left, right)
-    }
+  /**
+   * Compiles an equality comparator tailored to a schema field
+   * @param field schema field definition
+   * @param seen comparators already built for nested packet classes
+   * @param cache optional wire slot shared with a transform writer
+   */
+  public static of(
+    field: FieldType<unknown>,
+    seen: Map<unknown, FieldEqual>,
+    cache: WireCache | null = null,
+  ): FieldEqual {
+    return FieldFamily.run<
+      [Map<unknown, FieldEqual>, WireCache | null],
+      FieldEqual
+    >(FieldEquality.table, field, seen, cache)
   }
 
   /**

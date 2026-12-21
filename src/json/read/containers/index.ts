@@ -1,19 +1,28 @@
 import type { FieldType } from '../../../field/base/index.ts'
 import { ChoiceField } from '../../../field/choice/index.ts'
-import { ListField } from '../../../field/list/index.ts'
-import { MapField } from '../../../field/map/index.ts'
-import { NestedField } from '../../../field/nested/index.ts'
+import type {
+  DiscriminatedField,
+  DiscriminatedVariants,
+} from '../../../field/discriminated/index.ts'
+import type { FallbackField } from '../../../field/fallback/index.ts'
+import { type FamilyTable, FieldFamily } from '../../../field/family/index.ts'
+import type { ListField } from '../../../field/list/index.ts'
+import type { MapField } from '../../../field/map/index.ts'
+import type { NestedField } from '../../../field/nested/index.ts'
 import { NumberField } from '../../../field/number/index.ts'
-import { OptionalField } from '../../../field/optional/index.ts'
-import { SetField } from '../../../field/set/index.ts'
+import type { OptionalField } from '../../../field/optional/index.ts'
+import type { SetField } from '../../../field/set/index.ts'
 import { TextField } from '../../../field/text/index.ts'
-import { TupleField } from '../../../field/tuple/index.ts'
+import type { TransformField } from '../../../field/transform/index.ts'
+import type { TupleField } from '../../../field/tuple/index.ts'
 import { UuidField } from '../../../field/uuid/index.ts'
+import { TreeRepeats } from '../../../tree/repeats/index.ts'
 import { JsonWire } from '../../wire/index.ts'
 import type { JsonReadContext } from '../context/index.ts'
 import type { ReadEmitter } from '../emitter/index.ts'
 import { JsonReadNested } from '../nested/index.ts'
 import { JsonReadPrimitives } from '../primitives/index.ts'
+import { JsonReadVariants } from '../variants/index.ts'
 
 /**
  * Emits canonical JSON byte read statements for container fields
@@ -21,48 +30,55 @@ import { JsonReadPrimitives } from '../primitives/index.ts'
  */
 export class JsonReadContainers {
   /**
-   * Static helper only
+   * Families left to an island
    */
-  private constructor() {
-    return
-  }
+  private static readonly none = (): null => null
 
   /**
-   * Read statements for one container or nested JSON field, or null
+   * Reads values with nothing inside
    * @param field what it holds
    * @param value target variable name
    * @param tag suffix for helper variables
    * @param container enclosing delimiter context
    * @param context compilation state
-   * @param emitValue recursive field read emitter
    */
-  public static emit(
+  private static readonly leaf = (
     field: FieldType<unknown>,
     value: string,
     tag: string,
     container: 'object' | 'array',
     context: JsonReadContext,
-    emitValue: ReadEmitter,
-  ): string | null {
-    if (field instanceof OptionalField) {
-      const innerStep = emitValue(
-        field.inner,
-        value,
-        `${tag}_o`,
-        container,
-        context,
-      )
-      if (innerStep === null) return null
+  ): string | null => {
+    const closing = container === 'object' ? 0x7d : 0x5d
+    return JsonReadPrimitives.emit(field, value, tag, closing, context)
+  }
 
-      return [
-        `if (at + 4 <= end && bytes[at] === 110 && bytes[at + 1] === 117 && bytes[at + 2] === 108 && bytes[at + 3] === 108) { ${value} = null; at += 4 }`,
-        'else {',
-        innerStep,
-        '}',
-      ].join('\n')
-    }
-
-    if (field instanceof ListField) {
+  /**
+   * How every family is read
+   */
+  private static readonly table: FamilyTable<
+    [string, string, 'object' | 'array', JsonReadContext, ReadEmitter],
+    string | null
+  > = {
+    number: JsonReadContainers.leaf,
+    quantized: JsonReadContainers.leaf,
+    bigint: JsonReadContainers.leaf,
+    boolean: JsonReadContainers.leaf,
+    text: JsonReadContainers.leaf,
+    bytes: JsonReadContainers.leaf,
+    uuid: JsonReadContainers.leaf,
+    flags: JsonReadContainers.leaf,
+    date: JsonReadContainers.leaf,
+    choice: JsonReadContainers.leaf,
+    literal: JsonReadContainers.leaf,
+    list: (
+      field: ListField<unknown>,
+      value: string,
+      tag: string,
+      container: 'object' | 'array',
+      context: JsonReadContext,
+      emitValue: ReadEmitter,
+    ): string | null => {
       const itemVar = `li_${tag}`
       const itemStep = emitValue(
         field.item,
@@ -71,7 +87,6 @@ export class JsonReadContainers {
         'array',
         context,
       )
-      if (itemStep === null) return null
 
       const maxLine =
         field.max === null
@@ -107,9 +122,15 @@ export class JsonReadContainers {
       ]
         .filter((line: string): boolean => line.length > 0)
         .join('\n')
-    }
-
-    if (field instanceof SetField) {
+    },
+    set: (
+      field: SetField<unknown>,
+      value: string,
+      tag: string,
+      container: 'object' | 'array',
+      context: JsonReadContext,
+      emitValue: ReadEmitter,
+    ): string | null => {
       const itemVar = `si_${tag}`
       const itemStep = emitValue(
         field.item,
@@ -118,7 +139,6 @@ export class JsonReadContainers {
         'array',
         context,
       )
-      if (itemStep === null) return null
 
       const maxLine =
         field.max === null
@@ -155,9 +175,15 @@ export class JsonReadContainers {
       ]
         .filter((line: string): boolean => line.length > 0)
         .join('\n')
-    }
-
-    if (TupleField.is(field)) {
+    },
+    tuple: (
+      field: TupleField<readonly unknown[]>,
+      value: string,
+      tag: string,
+      container: 'object' | 'array',
+      context: JsonReadContext,
+      emitValue: ReadEmitter,
+    ): string | null => {
       const steps: string[] = [
         `if (depth >= ${String(JsonWire.deepest)}) return null`,
         'if (at >= end || bytes[at] !== 0x5b) return null',
@@ -177,7 +203,6 @@ export class JsonReadContainers {
           'array',
           context,
         )
-        if (itemStep === null) return null
 
         if (index > 0) {
           steps.push(
@@ -197,17 +222,154 @@ export class JsonReadContainers {
         `${value} = [${vars.join(', ')}]`,
       )
       return steps.join('\n')
-    }
+    },
+    map: (
+      field: MapField<unknown, unknown>,
+      value: string,
+      tag: string,
+      container: 'object' | 'array',
+      context: JsonReadContext,
+      emitValue: ReadEmitter,
+    ): string | null =>
+      JsonReadContainers.emitMap(field, value, tag, context, emitValue),
+    union: JsonReadContainers.none,
+    discriminated: (
+      field: DiscriminatedField<DiscriminatedVariants>,
+      value: string,
+      tag: string,
+      container: 'object' | 'array',
+      context: JsonReadContext,
+      emitValue: ReadEmitter,
+    ): string | null => JsonReadVariants.emit(field, value, context, emitValue),
+    optional: (
+      field: OptionalField<unknown>,
+      value: string,
+      tag: string,
+      container: 'object' | 'array',
+      context: JsonReadContext,
+      emitValue: ReadEmitter,
+    ): string | null => {
+      const innerStep = emitValue(
+        field.inner,
+        value,
+        `${tag}_o`,
+        container,
+        context,
+      )
 
-    if (field instanceof MapField) {
-      return JsonReadContainers.emitMap(field, value, tag, context, emitValue)
-    }
+      return [
+        `if (at + 4 <= end && bytes[at] === 110 && bytes[at + 1] === 117 && bytes[at + 2] === 108 && bytes[at + 3] === 108) { ${value} = null; at += 4 }`,
+        'else {',
+        innerStep,
+        '}',
+      ].join('\n')
+    },
+    nested: (
+      field: NestedField<unknown>,
+      value: string,
+      tag: string,
+      container: 'object' | 'array',
+      context: JsonReadContext,
+      emitValue: ReadEmitter,
+    ): string | null =>
+      JsonReadNested.emit(field.type, value, context, emitValue),
+    json: JsonReadContainers.none,
+    transform: (
+      field: TransformField<unknown, unknown>,
+      value: string,
+      tag: string,
+      container: 'object' | 'array',
+      context: JsonReadContext,
+      emitValue: ReadEmitter,
+    ): string | null =>
+      JsonReadContainers.emitTransform(
+        field,
+        value,
+        tag,
+        container,
+        context,
+        emitValue,
+      ),
+    fallback: (
+      field: FallbackField<unknown>,
+      value: string,
+      tag: string,
+      container: 'object' | 'array',
+      context: JsonReadContext,
+      emitValue: ReadEmitter,
+    ): string | null =>
+      emitValue(field.inner, value, `${tag}_d`, container, context),
+    custom: JsonReadContainers.none,
+  }
 
-    if (field instanceof NestedField) {
-      return JsonReadNested.emit(field.type, value, context, emitValue)
-    }
+  /**
+   * Static helper only
+   */
+  private constructor() {
+    return
+  }
 
-    return null
+  /**
+   * Read statements for one container or nested JSON field, or null
+   * @param field what it holds
+   * @param value target variable name
+   * @param tag suffix for helper variables
+   * @param container enclosing delimiter context
+   * @param context compilation state
+   * @param emitValue recursive field read emitter
+   */
+  public static emit(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    container: 'object' | 'array',
+    context: JsonReadContext,
+    emitValue: ReadEmitter,
+  ): string | null {
+    if (TreeRepeats.whole(field)) return null
+
+    return FieldFamily.run<
+      [string, string, 'object' | 'array', JsonReadContext, ReadEmitter],
+      string | null
+    >(
+      JsonReadContainers.table,
+      field,
+      value,
+      tag,
+      container,
+      context,
+      emitValue,
+    )
+  }
+
+  /**
+   * Statements reading a wire value and decoding it
+   * @param field the transform field
+   * @param value local variable to receive it
+   * @param tag suffix for helper variables
+   * @param container what the value sits in
+   * @param context compilation state
+   * @param emitValue reads the wire value
+   */
+  private static emitTransform(
+    field: TransformField<unknown, unknown>,
+    value: string,
+    tag: string,
+    container: 'object' | 'array',
+    context: JsonReadContext,
+    emitValue: ReadEmitter,
+  ): string {
+    const wireVar = `tw_${tag}`
+    const owner = `tr_${tag}`
+    context.parameters.push(owner)
+    context.values.push(field)
+
+    return [
+      `let ${wireVar}`,
+      emitValue(field.inner, wireVar, `${tag}_w`, container, context),
+      `try { ${value} = ${owner}.decode(${wireVar}) } catch { return null }`,
+      `if (${owner}.wireFault(${value}) !== null) return null`,
+    ].join('\n')
   }
 
   /**
@@ -243,7 +405,6 @@ export class JsonReadContainers {
       'object',
       context,
     )
-    if (valStep === null) return null
 
     const maxLine =
       field.max === null

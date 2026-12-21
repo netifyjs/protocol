@@ -14,6 +14,10 @@ export class BrowserMessagePackReader {
        * Rejects malformed byte sequences
        */
       fatal: true,
+      /**
+       * Keeps a leading byte order mark
+       */
+      ignoreBOM: true,
     })
 
   /**

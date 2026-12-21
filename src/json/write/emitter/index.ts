@@ -12,4 +12,4 @@ export type WriteEmitter = (
   sizeVar: string,
   failReturn: string,
   context: JsonWriteContext,
-) => WritePlan | null
+) => WritePlan

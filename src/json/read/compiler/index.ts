@@ -2,14 +2,15 @@ import type { RuntimeBytes } from '@netifyjs/netify'
 
 import { Compiled } from '../../../compiled/index.ts'
 import type { FieldType } from '../../../field/base/index.ts'
-import { OptionalField } from '../../../field/optional/index.ts'
 import { Packet } from '../../../packet/index.ts'
 import type { SchemaType } from '../../../schema/index.ts'
+import type { TreeFields } from '../../../tree/index.ts'
 import { JsonWire } from '../../wire/index.ts'
 import { JsonReadContainers } from '../containers/index.ts'
 import type { JsonReadContext } from '../context/index.ts'
 import type { ReadEmitter } from '../emitter/index.ts'
-import { JsonReadPrimitives } from '../primitives/index.ts'
+import { JsonReadGap } from '../gap/index.ts'
+import { JsonReadIsland } from '../island/index.ts'
 import type { ByteReader } from '../reader/index.ts'
 
 /**
@@ -26,8 +27,7 @@ export class JsonByteReader {
     tag: string,
     container: 'object' | 'array',
     context: JsonReadContext,
-  ): string | null =>
-    JsonByteReader.emitValue(field, value, tag, container, context)
+  ): string => JsonByteReader.emitValue(field, value, tag, container, context)
 
   /**
    * Static helper only
@@ -44,7 +44,8 @@ export class JsonByteReader {
   public static compile<P>(
     type: SchemaType<P>,
     runtimeBytes: RuntimeBytes,
-  ): ByteReader | null {
+    treeFields: TreeFields,
+  ): ByteReader {
     const schema = type.schema
     const entries = schema.entries
     const maker = Packet.maker<P>(type)
@@ -66,6 +67,7 @@ export class JsonByteReader {
       helpers: [],
       helperNames: new Map<unknown, string>(),
       nextHelper: 0,
+      fields: treeFields,
     }
     const steps: string[] = []
     const fields: string[] = []
@@ -79,49 +81,27 @@ export class JsonByteReader {
       const valueName = `v${String(index)}`
       const tag = String(index)
       const keyBytes = JsonWire.encodeUtf8(`,${JSON.stringify(entry.name)}:`)
-      if (field instanceof OptionalField) {
-        const innerStep = JsonByteReader.emitValue(
-          field.inner,
-          valueName,
-          `${tag}_o`,
-          'object',
-          context,
-        )
-        if (innerStep === null) return null
-
-        steps.push(
-          `let ${valueName} = null`,
+      const gap = JsonReadGap.emit(
+        entry,
+        valueName,
+        tag,
+        (step: readonly string[]): readonly string[] => [
           `if (${JsonWire.emitByteCondition(keyBytes)}) {`,
           `at += ${String(keyBytes.length)}`,
-          `if (at + 4 <= end && bytes[at] === 110 && bytes[at + 1] === 117 && bytes[at + 2] === 108 && bytes[at + 3] === 108) { at += 4 }`,
-          'else {',
-          innerStep,
+          ...step,
           '}',
-          '}',
-        )
-        if (field.rules.length > 0) {
-          const ruleParam = `rf_${tag}`
-          context.parameters.push(ruleParam)
-          context.values.push(field)
-          steps.push(
-            `if (${ruleParam}.breach(${valueName}) !== null) return null`,
-          )
-        }
-      } else {
-        const valueStep = JsonByteReader.emitValue(
-          field,
-          valueName,
-          tag,
-          'object',
-          context,
-        )
-        if (valueStep === null) return null
-
+        ],
+        context,
+        JsonByteReader.emitDelegate,
+      )
+      if (gap === null) {
         steps.push(
           JsonWire.emitByteMatch(keyBytes),
           `let ${valueName}`,
-          valueStep,
+          JsonByteReader.emitValue(field, valueName, tag, 'object', context),
         )
+      } else {
+        steps.push(...gap)
       }
 
       fields.push(`${Compiled.key(entry.name)}: ${valueName}`)
@@ -170,42 +150,8 @@ export class JsonByteReader {
     tag: string,
     container: 'object' | 'array',
     context: JsonReadContext,
-  ): string | null {
-    const code = JsonByteReader.emitBody(field, value, tag, container, context)
-    if (code === null || field.rules.length === 0) return code
-
-    const ruleParam = `rf_${tag}`
-    context.parameters.push(ruleParam)
-    context.values.push(field)
-    return `${code}\nif (${ruleParam}.breach(${value}) !== null) return null`
-  }
-
-  /**
-   * Unwrapped read statements for one JSON field value, or null
-   * @param field what it holds
-   * @param value target variable name
-   * @param tag suffix for helper variables
-   * @param container enclosing delimiter context
-   * @param context compilation state
-   */
-  private static emitBody(
-    field: FieldType<unknown>,
-    value: string,
-    tag: string,
-    container: 'object' | 'array',
-    context: JsonReadContext,
-  ): string | null {
-    const endByte = container === 'object' ? 0x7d : 0x5d
-    const primitive = JsonReadPrimitives.emit(
-      field,
-      value,
-      tag,
-      endByte,
-      context,
-    )
-    if (primitive !== null) return primitive
-
-    return JsonReadContainers.emit(
+  ): string {
+    const code = JsonReadContainers.emit(
       field,
       value,
       tag,
@@ -213,5 +159,12 @@ export class JsonByteReader {
       context,
       JsonByteReader.emitDelegate,
     )
+    if (code === null) return JsonReadIsland.emit(field, value, tag, context)
+    if (field.rules.length === 0) return code
+
+    const ruleParam = `rf_${tag}`
+    context.parameters.push(ruleParam)
+    context.values.push(field)
+    return `${code}\nif (${ruleParam}.breach(${value}) !== null) return null`
   }
 }

@@ -122,6 +122,37 @@ export class MessagePackReader {
   }
 
   /**
+   * Where the last read stopped
+   */
+  public get position(): number {
+    return this.at
+  }
+
+  /**
+   * Reads one value and leaves whatever follows it
+   * @param bytes backing array
+   * @param start first byte of the value
+   * @param end index just past the packet
+   * @param depth lists and maps it sits in
+   */
+  public readOne(
+    bytes: Uint8Array,
+    start: number,
+    end: number,
+    depth: number,
+  ): unknown {
+    this.bytes = bytes
+    this.at = start
+    this.limit = end
+
+    try {
+      return this.value(depth)
+    } finally {
+      this.bytes = MessagePackReader.empty
+    }
+  }
+
+  /**
    * The one value in a byte range
    * @param bytes backing array holding the value
    * @param start index of its first byte

@@ -6,6 +6,7 @@ import {
 import type { Role } from '../../../protocol/index.ts'
 import type { SchemaType } from '../../../schema/index.ts'
 import {
+  TreeFields,
   TreeShape,
   type TreeStyle,
   type UnknownFields,
@@ -123,7 +124,12 @@ export class MessagePackRegistry {
     if (reason !== null) throw new Error(reason)
 
     const nameBytes = ShapeBytes.encodeKey(name)
-    const fast = MessagePackShape.of<P>(this.key, name, type)
+    const fast = MessagePackShape.of<P>(
+      this.key,
+      name,
+      type,
+      new TreeFields(this.treeStyle, this.shapes),
+    )
     const prefixBytes =
       fast === null
         ? null

@@ -31,4 +31,14 @@ export type DirectContext = {
    * Counter for unique helper names
    */
   nextHelper: number
+
+  /**
+   * Characters of source written so far
+   */
+  written: number
+
+  /**
+   * Characters of source before nested packets move to helpers
+   */
+  readonly budget: number
 }

@@ -16,7 +16,7 @@ import type { Role } from '../../../protocol/index.ts'
 import { RpcReply, RpcRequest } from '../../../rpc/packets/index.ts'
 import type { SchemaType } from '../../../schema/index.ts'
 import { TextProtocol } from '../../../text/protocol/index.ts'
-import { TreeShape, type TreeStyle } from '../../../tree/index.ts'
+import { TreeFields, TreeShape, type TreeStyle } from '../../../tree/index.ts'
 import { XmlShape } from '../../shape/index.ts'
 import { XmlReadCompiler } from '../bytes/reader/compiler/index.ts'
 import { XmlWriteCompiler } from '../bytes/writer/compiler/index.ts'
@@ -186,6 +186,7 @@ export class XmlProtocol extends TextProtocol {
 
     const xml = XmlShape.of(type, this.elements)
     const shape = TreeShape.of<P>(type, XmlProtocol.style, this.shapes)
+    const fields = new TreeFields(XmlProtocol.style, this.shapes)
     const entry: XmlEntry = {
       name,
       type,
@@ -193,9 +194,9 @@ export class XmlProtocol extends TextProtocol {
       openBytes: XmlScanner.textEncoder.encode(`<${name}>`),
       xml,
       shape,
-      fastRead: reads ? XmlReadCompiler.compile<P>(name, type) : null,
+      fastRead: reads ? XmlReadCompiler.compile<P>(name, type, fields) : null,
       fastBytes: writes
-        ? XmlWriteCompiler.compile<P>(name, this.delimiter, type)
+        ? XmlWriteCompiler.compile<P>(name, this.delimiter, type, fields)
         : null,
       read: reads ? XmlElementReader.compile<P>(type) : null,
       write: writes ? XmlElementWriter.compile<P>(name, type) : null,

@@ -8,6 +8,7 @@ import { BytesField } from '../../../field/bytes/index.ts'
 import { ChoiceField } from '../../../field/choice/index.ts'
 import { DateField } from '../../../field/date/index.ts'
 import { FlagsField } from '../../../field/flags/index.ts'
+import { LiteralField } from '../../../field/literal/index.ts'
 import { NumberField } from '../../../field/number/index.ts'
 import { QuantizedField } from '../../../field/quantized/index.ts'
 import { TextField } from '../../../field/text/index.ts'
@@ -59,6 +60,18 @@ export class JsonReadPrimitives {
         `qr_${tag} = qr_${tag} < 0 ? 0 : qr_${tag} > ${steps} ? ${steps} : qr_${tag}`,
         `const qv_${tag} = ${min} + qr_${tag} * ${step}`,
         `${value} = qv_${tag} < ${min} ? ${min} : qv_${tag} > ${max} ? ${max} : qv_${tag}`,
+      ].join('\n')
+    }
+
+    if (field instanceof LiteralField) {
+      const literal = `lv_${tag}`
+      context.parameters.push(literal)
+      context.values.push(field.value)
+      return [
+        JsonWire.emitByteMatch(
+          JsonWire.encodeUtf8(JSON.stringify(field.value)),
+        ),
+        `${value} = ${literal}`,
       ].join('\n')
     }
 

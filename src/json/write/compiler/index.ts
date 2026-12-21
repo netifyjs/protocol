@@ -4,11 +4,15 @@ import { Compiled } from '../../../compiled/index.ts'
 import type { FieldType } from '../../../field/base/index.ts'
 import { OptionalField } from '../../../field/optional/index.ts'
 import type { SchemaType } from '../../../schema/index.ts'
+import { Stash } from '../../../stash/index.ts'
+import type { TreeFields } from '../../../tree/index.ts'
 import { JsonWire } from '../../wire/index.ts'
 import type { ByteBound } from '../bound/index.ts'
 import { JsonWriteContainers } from '../containers/index.ts'
 import type { JsonWriteContext } from '../context/index.ts'
 import type { WriteEmitter } from '../emitter/index.ts'
+import type { WriteHelper } from '../helper/index.ts'
+import { JsonWriteIsland } from '../island/index.ts'
 import type { FastBytes } from '../pair/index.ts'
 import type { WritePlan } from '../plan/index.ts'
 import { JsonWritePrimitives } from '../primitives/index.ts'
@@ -29,7 +33,7 @@ export class JsonByteWriter {
     sizeVar: string,
     failReturn: string,
     context: JsonWriteContext,
-  ): WritePlan | null =>
+  ): WritePlan =>
     JsonByteWriter.emitValue(field, value, tag, sizeVar, failReturn, context)
 
   /**
@@ -53,7 +57,8 @@ export class JsonByteWriter {
     delimiter: number,
     type: SchemaType<P>,
     runtimeBytes: RuntimeBytes,
-  ): FastBytes | null {
+    treeFields: TreeFields,
+  ): FastBytes {
     const schema = type.schema
     const entries = schema.entries
     const context: JsonWriteContext = {
@@ -63,12 +68,12 @@ export class JsonByteWriter {
       writeParameters: ['Failure', 'plainText', 'runtimeBytes'],
       writeValues: [EncoderError, JsonWire.plainText, runtimeBytes],
       writeHelpers: [],
-      helperNames: new Map<
-        unknown,
-        { readonly bound: string; readonly write: string }
-      >(),
+      helperNames: new Map<unknown, WriteHelper>(),
       nextHelper: 0,
       nextChunk: 0,
+      fields: treeFields,
+      stash: new Stash(),
+      stashes: false,
     }
     const boundSteps: string[] = []
     const writeSteps: string[] = []
@@ -107,7 +112,6 @@ export class JsonByteWriter {
           '-1',
           context,
         )
-        if (inner === null) return null
 
         boundSteps.push(
           `const ${valueName} = packet[${key}]`,
@@ -141,7 +145,6 @@ export class JsonByteWriter {
           '-1',
           context,
         )
-        if (step === null) return null
 
         fixed += keyBytes.length + step.fixed
         if (step.bound.length > 0) {
@@ -171,6 +174,20 @@ export class JsonByteWriter {
       'let depth = 0',
       ...context.writeHelpers,
     ]
+
+    if (context.stashes) {
+      context.boundParameters.push('held')
+      context.boundValues.push(context.stash)
+      context.writeParameters.push('held')
+      context.writeValues.push(context.stash)
+      boundPreamble.push('const stash = []')
+      boundSteps.push('held.keep(packet, stash)')
+      writePreamble.push(
+        'const stash = held.take(packet)',
+        'if (stash === null) return -1',
+        'let taken = 0',
+      )
+    }
 
     const bound = Compiled.build<ByteBound>(
       context.boundParameters,
@@ -213,16 +230,21 @@ export class JsonByteWriter {
     sizeVar: string,
     failReturn: string,
     context: JsonWriteContext,
-  ): WritePlan | null {
-    const plan = JsonByteWriter.emitBody(
+  ): WritePlan {
+    const plan = JsonWriteContainers.emit(
       field,
       value,
       tag,
       sizeVar,
       failReturn,
       context,
+      JsonByteWriter.emitDelegate,
     )
-    if (plan === null || field.rules.length === 0) return plan
+    if (plan === null) {
+      return JsonWriteIsland.emit(field, value, tag, sizeVar, context)
+    }
+
+    if (field.rules.length === 0) return plan
 
     const ruleParam = `rf_${tag}`
     context.writeParameters.push(ruleParam)
@@ -236,43 +258,5 @@ export class JsonByteWriter {
         `if (rr_${tag} !== null) throw new Failure(rr_${tag})`,
       ],
     }
-  }
-
-  /**
-   * Unwrapped bound and write statements for one JSON field value, or null
-   * @param field what it holds
-   * @param value local variable holding the value
-   * @param tag suffix for helper variables
-   * @param sizeVar accumulator variable name for bound steps
-   * @param failReturn expression returned on escape fallback
-   * @param context compilation state
-   */
-  private static emitBody(
-    field: FieldType<unknown>,
-    value: string,
-    tag: string,
-    sizeVar: string,
-    failReturn: string,
-    context: JsonWriteContext,
-  ): WritePlan | null {
-    const primitive = JsonWritePrimitives.emit(
-      field,
-      value,
-      tag,
-      sizeVar,
-      failReturn,
-      context,
-    )
-    if (primitive !== null) return primitive
-
-    return JsonWriteContainers.emit(
-      field,
-      value,
-      tag,
-      sizeVar,
-      failReturn,
-      context,
-      JsonByteWriter.emitDelegate,
-    )
   }
 }

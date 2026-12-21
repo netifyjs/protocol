@@ -12,6 +12,14 @@ export class PacketMaker {
   private static readonly bases: Set<unknown> = new Set<unknown>()
 
   /**
+   * Constructors already compiled by packet class
+   */
+  private static readonly built: Map<unknown, unknown> = new Map<
+    unknown,
+    unknown
+  >()
+
+  /**
    * Static helpers only
    */
   private constructor() {
@@ -31,8 +39,20 @@ export class PacketMaker {
    * @param type packet class
    */
   public static build<P>(type: SchemaType<P>): unknown {
+    const known = PacketMaker.built.get(type)
+    if (known !== undefined) return known
     if (!PacketMaker.isPlain<P>(type)) return null
 
+    const maker = PacketMaker.compile<P>(type)
+    if (maker !== null) PacketMaker.built.set(type, maker)
+    return maker
+  }
+
+  /**
+   * Source of the constructor, compiled
+   * @param type packet class
+   */
+  private static compile<P>(type: SchemaType<P>): unknown {
     const entries = type.schema.entries
     const args: string[] = []
     const assigns: string[] = []

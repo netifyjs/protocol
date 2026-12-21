@@ -1,4 +1,6 @@
-import type { SchemaType } from '../../../schema/index.ts'
+import type { SchemaEntry, SchemaType } from '../../../schema/index.ts'
+import { Stash } from '../../../stash/index.ts'
+import type { TreeFields } from '../../../tree/index.ts'
 import { BoundCompiler } from '../bound/index.ts'
 import { ShapeBytes } from '../bytes/index.ts'
 import { DecodeCompiler } from '../decoder/index.ts'
@@ -17,7 +19,12 @@ type Encode = (packet: object, target: Uint8Array, offset: number) => number
 /**
  * Reads a packet straight off MessagePack map entries, or null
  */
-type Decode<P> = (bytes: Uint8Array, start: number, end: number) => P | null
+type Decode<P> = (
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  count: number,
+) => P | null
 
 /**
  * Compiled direct MessagePack codec for supported schemas
@@ -28,6 +35,11 @@ export class MessagePackShape<P = object> {
    * Total entries in the wire map, packet tag included
    */
   public readonly entries: number
+
+  /**
+   * Fewest map entries it reads
+   */
+  public readonly fewest: number
 
   /**
    * Constant upper bound in bytes for fixed-size schemas, or -1
@@ -47,23 +59,26 @@ export class MessagePackShape<P = object> {
   /**
    * Reads the remaining map fields straight into a packet, or null
    */
-  private readonly decoder: Decode<P> | null
+  private readonly decoder: Decode<P>
 
   /**
    * @param entries total entries in the wire map
+   * @param fewest entries left once every optional is gone
    * @param fixedBound constant upper bound in bytes, or -1
    * @param measurer computes an upper bound on the body size, or null
    * @param encoder writes the body straight into a target array
-   * @param decoder direct byte decoder, or null
+   * @param decoder direct byte decoder
    */
   private constructor(
     entries: number,
+    fewest: number,
     fixedBound: number,
     measurer: Bound | null,
     encoder: Encode,
-    decoder: Decode<P> | null,
+    decoder: Decode<P>,
   ) {
     this.entries = entries
+    this.fewest = fewest
     this.fixedBound = fixedBound
     this.measurer = measurer
     this.encoder = encoder
@@ -80,6 +95,7 @@ export class MessagePackShape<P = object> {
     tag: string,
     name: string,
     type: SchemaType<P>,
+    treeFields: TreeFields,
   ): MessagePackShape<P> | null {
     const schema = type.schema
     const fields = schema.entries
@@ -90,13 +106,9 @@ export class MessagePackShape<P = object> {
     const nameBytes = ShapeBytes.encodeKey(name)
     if (tagBytes === null || nameBytes === null) return null
 
-    const keyBytes: Uint8Array[] = []
-    for (const entry of fields) {
-      const encoded = ShapeBytes.encodeKey(entry.name)
-      if (encoded === null) return null
-
-      keyBytes.push(encoded)
-    }
+    const keyBytes = fields.map((entry: SchemaEntry): Uint8Array =>
+      ShapeBytes.encodeName(entry.name),
+    )
 
     const mapHeader =
       total <= 15
@@ -107,17 +119,29 @@ export class MessagePackShape<P = object> {
     if (firstKey !== undefined) headParts.push(firstKey)
 
     const head = ShapeBytes.join(headParts)
-    const measured = BoundCompiler.compile<P>(head, keyBytes, type)
-    if (measured === null) return null
+    const stash = new Stash()
+    const measured = BoundCompiler.compile<P>(
+      head,
+      keyBytes,
+      type,
+      treeFields,
+      stash,
+    )
 
     const fixedBound = typeof measured === 'number' ? measured : -1
     const measurer = typeof measured === 'number' ? null : measured
-    const encoder = EncodeCompiler.compile<P>(head, keyBytes, type)
-    if (encoder === null) return null
+    const encoder = EncodeCompiler.compile<P>(
+      head,
+      keyBytes,
+      type,
+      treeFields,
+      stash,
+    )
 
-    const decoder = DecodeCompiler.compile<P>(keyBytes, type)
+    const decoder = DecodeCompiler.compile<P>(keyBytes, type, treeFields)
     return new MessagePackShape<P>(
       total,
+      total - DecodeCompiler.gaps(schema),
       fixedBound,
       measurer,
       encoder,
@@ -198,8 +222,14 @@ export class MessagePackShape<P = object> {
    * @param bytes backing buffer
    * @param start first byte after the packet name
    * @param end index just past the packet
+   * @param count entries its map header gives
    */
-  public read(bytes: Uint8Array, start: number, end: number): P | null {
-    return this.decoder === null ? null : this.decoder(bytes, start, end)
+  public read(
+    bytes: Uint8Array,
+    start: number,
+    end: number,
+    count: number = this.entries,
+  ): P | null {
+    return this.decoder(bytes, start, end, count)
   }
 }

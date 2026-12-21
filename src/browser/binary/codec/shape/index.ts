@@ -1,18 +1,18 @@
 import { DecoderError, EncoderError } from '@netifyjs/netify/errors'
 
+import { BinaryFieldInspector } from '../../../../bytes/inspect/index.ts'
+import type { Read } from '../../../../bytes/read/index.ts'
+import { BinaryFieldReaders } from '../../../../bytes/readers/index.ts'
+import type { BinaryResolver } from '../../../../bytes/resolver/index.ts'
+import type { BinaryUnit } from '../../../../bytes/unit/index.ts'
+import type { Write } from '../../../../bytes/write/index.ts'
+import { BinaryFieldWriters } from '../../../../bytes/writers/index.ts'
 import { Compiled } from '../../../../compiled/index.ts'
 import { Packet } from '../../../../packet/index.ts'
 import type { SchemaType } from '../../../../schema/index.ts'
-import { BinaryFieldInspector } from '../inspect/index.ts'
 import type { PacketMaker } from '../maker/index.ts'
-import type { Read } from '../read/index.ts'
 import type { BrowserBinaryReader } from '../reader/index.ts'
-import { BinaryFieldReaders } from '../readers/index.ts'
-import type { ShapeResolver } from '../resolver/index.ts'
-import type { BinaryUnit } from '../unit/index.ts'
-import type { Write } from '../write/index.ts'
 import type { BrowserBinaryWriter } from '../writer/index.ts'
-import { BinaryFieldWriters } from '../writers/index.ts'
 
 /**
  * Compiles packet schemas into pure-Web binary readers and writers
@@ -86,7 +86,7 @@ export class BrowserBinaryShape<P> implements BinaryUnit<P> {
     const shape = new BrowserBinaryShape<P>(type)
     known.set(type, shape)
 
-    const resolve: ShapeResolver = (
+    const resolve: BinaryResolver = (
       nested: SchemaType<unknown>,
     ): BinaryUnit<unknown> => BrowserBinaryShape.of<unknown>(nested, known)
 

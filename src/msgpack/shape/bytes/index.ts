@@ -1,5 +1,11 @@
 import { ByteBuf, Runtime, type RuntimeBytes } from '@netifyjs/netify'
 
+import type {
+  DiscriminatedField,
+  DiscriminatedVariants,
+} from '../../../field/discriminated/index.ts'
+import { MessagePackWriter } from '../../writer/index.ts'
+
 /**
  * Shared byte buffers and low-level MessagePack wire helpers
  * @class
@@ -90,6 +96,27 @@ export class ShapeBytes {
     bytes[0] = 0xa0 | raw.length
     bytes.set(raw, 1)
     return bytes
+  }
+
+  /**
+   * Encodes a field name of any length
+   * @param text the name
+   */
+  public static encodeName(text: string): Uint8Array {
+    return new MessagePackWriter().write(text).slice()
+  }
+
+  /**
+   * Whether a tag and its variant names are all short strings
+   * @param field the discriminated field
+   */
+  public static tagged(
+    field: DiscriminatedField<DiscriminatedVariants>,
+  ): boolean {
+    return [
+      field.tag,
+      ...field.entries.map((entry): string => entry.name),
+    ].every((text: string): boolean => ShapeBytes.encodeKey(text) !== null)
   }
 
   /**

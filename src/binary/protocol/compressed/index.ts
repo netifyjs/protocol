@@ -1,7 +1,7 @@
-import { ByteBuf, DecoderError, EncoderError } from '@netifyjs/netify'
+import { type ByteBuf, DecoderError, EncoderError } from '@netifyjs/netify'
 
 import type { InvalidOptions } from '../../../invalid/index.ts'
-import type { PacketReader } from '../../reader/index.ts'
+import { BinaryShape } from '../../shape/index.ts'
 import type { PacketWriter } from '../../writer/index.ts'
 import type { CompressionConfig } from '../config/index.ts'
 import type { BinaryEntry } from '../entry/index.ts'
@@ -44,11 +44,6 @@ export class BinaryCompressedCodec {
   private readonly opcodes: readonly (BinaryEntry | null)[]
 
   /**
-   * Shared packet reader
-   */
-  private readonly reader: PacketReader
-
-  /**
    * Shared packet writer
    */
   private readonly writer: PacketWriter
@@ -65,7 +60,6 @@ export class BinaryCompressedCodec {
    * @param maxFrameLength most bytes a frame holds after its length
    * @param little whether wire integers are little endian
    * @param opcodes inbound packet table by opcode
-   * @param reader shared packet reader
    * @param writer shared packet writer
    * @param onInvalid callback recording a per-packet invalid policy
    */
@@ -76,7 +70,6 @@ export class BinaryCompressedCodec {
     maxFrameLength: number,
     little: boolean,
     opcodes: readonly (BinaryEntry | null)[],
-    reader: PacketReader,
     writer: PacketWriter,
     onInvalid: (policy: InvalidOptions) => void,
   ) {
@@ -86,7 +79,6 @@ export class BinaryCompressedCodec {
     this.maxFrameLength = maxFrameLength
     this.little = little
     this.opcodes = opcodes
-    this.reader = reader
     this.writer = writer
     this.onInvalid = onInvalid
   }
@@ -102,7 +94,6 @@ export class BinaryCompressedCodec {
     const prefixSize = lengthSize + 1
     const config = this.config
 
-    entry.shape.clearCaches()
     writer.start(prefixSize + this.opcodeSize)
     entry.shape.write(packet, writer)
     writer.put(prefixSize, this.opcodeSize, entry.opcode)
@@ -143,7 +134,6 @@ export class BinaryCompressedCodec {
     const lengthSize = this.lengthSize
     const prefixSize = lengthSize + 1
 
-    entry.shape.clearCaches()
     writer.start(prefixSize + this.opcodeSize)
     entry.shape.write(packet, writer)
     writer.put(prefixSize, this.opcodeSize, entry.opcode)
@@ -164,30 +154,32 @@ export class BinaryCompressedCodec {
   }
 
   /**
-   * Writes a started packet's fields and uncompressed compressed-mode header
-   * @param entry packet registration
-   * @param packet instance being sent
+   * Whether a body is big enough to compress
+   * @param body bytes behind the length, flag included
    */
-  public writeUncompressed(entry: BinaryEntry, packet: object): number {
-    const writer = this.writer
-    const lengthSize = this.lengthSize
+  public squeezes(body: number): boolean {
+    return body - 1 >= this.config.threshold
+  }
 
-    entry.shape.write(packet, writer)
+  /**
+   * Compresses a frame if that makes it smaller
+   * @param frame starts with a whole plain frame
+   * @param size bytes the frame takes
+   */
+  public pack(frame: Uint8Array, size: number): Uint8Array {
+    const start = this.lengthSize + 1
+    const compressed =
+      size - start < this.config.threshold
+        ? null
+        : BinaryZstd.compress(
+            frame.subarray(start, size),
+            this.config,
+            this.maxFrameLength,
+            this.lengthSize,
+            this.little,
+          )
 
-    const size = writer.length
-    const frameSize = size - lengthSize
-    const rawLength = frameSize - 1
-    if (
-      rawLength > this.config.maxDecompressedBytes ||
-      frameSize > this.maxFrameLength
-    ) {
-      throw new EncoderError('Packet is too large')
-    }
-
-    writer.put(0, lengthSize, frameSize)
-    writer.put(lengthSize, 1, 0)
-    writer.put(lengthSize + 1, this.opcodeSize, entry.opcode)
-    return size
+    return compressed ?? BinaryShape.copySlice(frame, 0, size)
   }
 
   /**
@@ -226,38 +218,11 @@ export class BinaryCompressedCodec {
         this.opcodeSize,
         this.little,
       )
-      const entry = this.opcodes[opcode] ?? null
-      if (entry === null) {
-        input.readerIndex = end
-        throw new DecoderError('Packet is unknown')
-      }
+      const fast = this.opcodes[opcode]?.fastRead ?? null
+      input.readerIndex = end
+      if (fast === null) throw new DecoderError('Packet is unknown')
 
-      const fast = entry.fastRead
-      if (fast !== null) {
-        input.readerIndex = end
-        return fast(bytes, opcodeOffset + this.opcodeSize, base + end)
-      }
-
-      const reader = this.reader
-      reader.begin(input, end)
-      reader.size(lengthSize)
-      reader.uint8()
-      if (this.opcodeSize === 1) reader.uint8()
-      else reader.uint16()
-
-      let packet: object
-      let finished: boolean
-      try {
-        packet = entry.shape.read(reader)
-        finished = reader.position === end
-      } finally {
-        reader.reset()
-        input.readerIndex = end
-      }
-
-      if (!finished) throw new DecoderError('Packet has bytes left over')
-
-      return packet
+      return fast(bytes, opcodeOffset + this.opcodeSize, base + end)
     }
 
     if (flag !== 1) {
@@ -288,30 +253,13 @@ export class BinaryCompressedCodec {
       this.little,
     )
     const entry = this.opcodes[opcode] ?? null
-    if (entry === null) throw new DecoderError('Packet is unknown')
+    const fast = entry?.fastRead ?? null
+    if (entry === null || fast === null) {
+      throw new DecoderError('Packet is unknown')
+    }
 
     try {
-      const fast = entry.fastRead
-      if (fast !== null) {
-        return fast(decompressed, this.opcodeSize, decompressed.length)
-      }
-
-      const buffer = ByteBuf.wrap(decompressed)
-      const reader = this.reader
-      reader.begin(buffer, decompressed.length)
-      try {
-        if (this.opcodeSize === 1) reader.uint8()
-        else reader.uint16()
-
-        const packet = entry.shape.read(reader)
-        if (reader.position !== decompressed.length) {
-          throw new DecoderError('Packet has bytes left over')
-        }
-
-        return packet
-      } finally {
-        reader.reset()
-      }
+      return fast(decompressed, this.opcodeSize, decompressed.length)
     } catch (error) {
       if (entry.invalid !== null) this.onInvalid(entry.invalid)
       throw error

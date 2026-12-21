@@ -2,13 +2,28 @@ import { EncoderError, Runtime, type RuntimeBytes } from '@netifyjs/netify'
 
 import { Compiled } from '../../../../../compiled/index.ts'
 import type { FieldType } from '../../../../../field/base/index.ts'
-import { NestedField } from '../../../../../field/nested/index.ts'
+import type {
+  DiscriminatedField,
+  DiscriminatedVariants,
+} from '../../../../../field/discriminated/index.ts'
+import type { FallbackField } from '../../../../../field/fallback/index.ts'
+import {
+  type FamilyTable,
+  FieldFamily,
+} from '../../../../../field/family/index.ts'
+import type { NestedField } from '../../../../../field/nested/index.ts'
 import { OptionalField } from '../../../../../field/optional/index.ts'
+import type { TransformField } from '../../../../../field/transform/index.ts'
+import type { UnionField } from '../../../../../field/union/index.ts'
 import type { SchemaEntry, SchemaType } from '../../../../../schema/index.ts'
+import type { TreeFields, TreeWrite } from '../../../../../tree/index.ts'
 import { XmlShape } from '../../../../shape/index.ts'
 import { XmlScanner } from '../../../scanner/index.ts'
+import { XmlFrame } from '../../frame/index.ts'
 import type { XmlByteBound } from '../bound/index.ts'
 import { XmlWriteCollections } from '../collections/index.ts'
+import { XmlWriteElement } from '../element/index.ts'
+import type { XmlWriteEmitter } from '../emitter/index.ts'
 import type { XmlByteWriter } from '../encoder/index.ts'
 import type { XmlFastBytes } from '../fast/index.ts'
 import type { XmlWritePlan } from '../plan/index.ts'
@@ -24,6 +39,176 @@ export class XmlWriteCompiler {
    * Cached runtime byte helpers
    */
   private static readonly runtimeBytes: RuntimeBytes = Runtime.current.bytes
+
+  /**
+   * Families left to an island
+   */
+  private static readonly none = (): null => null
+
+  /**
+   * Writes values with nothing inside
+   * @param field what it holds
+   * @param value variable it goes through
+   * @param tag suffix for helper variables
+   * @param sizeVar variable adding up the size
+   * @param failReturn expression returned on a fallback
+   * @param state compilation state
+   */
+  private static readonly leaf = (
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    sizeVar: string,
+    failReturn: string,
+    state: XmlWriteState,
+  ): XmlWritePlan | null =>
+    XmlWriteScalars.emit(field, value, tag, sizeVar, failReturn, state)
+
+  /**
+   * Writes values holding several others
+   * @param field what it holds
+   * @param value variable it goes through
+   * @param tag suffix for helper variables
+   * @param sizeVar variable adding up the size
+   * @param failReturn expression returned on a fallback
+   * @param state compilation state
+   */
+  private static readonly collection = (
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    sizeVar: string,
+    failReturn: string,
+    state: XmlWriteState,
+  ): XmlWritePlan | null =>
+    XmlWriteCollections.emit(
+      field,
+      value,
+      tag,
+      sizeVar,
+      failReturn,
+      state,
+      XmlWriteCompiler.emitValue,
+    )
+
+  /**
+   * How every family is written
+   */
+  private static readonly table: FamilyTable<
+    [string, string, string, string, XmlWriteState],
+    XmlWritePlan | null
+  > = {
+    number: XmlWriteCompiler.leaf,
+    quantized: XmlWriteCompiler.leaf,
+    bigint: XmlWriteCompiler.leaf,
+    boolean: XmlWriteCompiler.leaf,
+    text: XmlWriteCompiler.leaf,
+    bytes: XmlWriteCompiler.leaf,
+    uuid: XmlWriteCompiler.leaf,
+    flags: XmlWriteCompiler.leaf,
+    date: XmlWriteCompiler.leaf,
+    choice: XmlWriteCompiler.leaf,
+    literal: XmlWriteCompiler.leaf,
+    list: XmlWriteCompiler.collection,
+    set: XmlWriteCompiler.collection,
+    tuple: XmlWriteCompiler.collection,
+    map: XmlWriteCompiler.collection,
+    union: (
+      field: UnionField<unknown>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      failReturn: string,
+      state: XmlWriteState,
+    ): XmlWritePlan | null => {
+      const plans = field.members.map(
+        (member: FieldType<unknown>, index: number): XmlWritePlan =>
+          XmlWriteElement.emit(
+            XmlFrame.of(`_${String(index)}`),
+            member,
+            value,
+            `${tag}_u${String(index)}`,
+            sizeVar,
+            failReturn,
+            state,
+            XmlWriteCompiler.emitValue,
+          ),
+      )
+      return state.picked(field, value, tag, sizeVar, plans)
+    },
+    discriminated: (
+      field: DiscriminatedField<DiscriminatedVariants>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      failReturn: string,
+      state: XmlWriteState,
+    ): XmlWritePlan | null =>
+      XmlWriteCompiler.emitVariants(
+        field,
+        value,
+        tag,
+        sizeVar,
+        failReturn,
+        state,
+      ),
+    optional: XmlWriteCompiler.none,
+    nested: (
+      field: NestedField<unknown>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      failReturn: string,
+      state: XmlWriteState,
+    ): XmlWritePlan | null => {
+      const helperId = XmlWriteCompiler.emitHelper(field.type, state)
+      return {
+        fixed: 0,
+        bound: [
+          `const nb_${tag} = bn_${String(helperId)}(${value})`,
+          `if (nb_${tag} < 0) return -1`,
+          `${sizeVar} += nb_${tag}`,
+        ],
+        write: [`if (!wn_${String(helperId)}(${value})) return ${failReturn}`],
+      }
+    },
+    json: XmlWriteCompiler.none,
+    transform: (
+      field: TransformField<unknown, unknown>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      failReturn: string,
+      state: XmlWriteState,
+    ): XmlWritePlan | null =>
+      state.encoded(field, value, tag, (wire: string): XmlWritePlan =>
+        XmlWriteCompiler.emitValue(
+          field.inner,
+          wire,
+          `${tag}_w`,
+          sizeVar,
+          failReturn,
+          state,
+        ),
+      ),
+    fallback: (
+      field: FallbackField<unknown>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      failReturn: string,
+      state: XmlWriteState,
+    ): XmlWritePlan | null =>
+      XmlWriteCompiler.emitValue(
+        field.inner,
+        value,
+        `${tag}_d`,
+        sizeVar,
+        failReturn,
+        state,
+      ),
+    custom: XmlWriteCompiler.none,
+  }
 
   /**
    * Static helper only
@@ -42,11 +227,13 @@ export class XmlWriteCompiler {
     name: string,
     delimiter: number,
     type: SchemaType<P>,
-  ): XmlFastBytes | null {
+    fields: TreeFields,
+  ): XmlFastBytes {
     const schema = type.schema
     const state = new XmlWriteState(
       ['Failure', 'plain', 'runtimeBytes'],
       [EncoderError, XmlShape.plain, XmlWriteCompiler.runtimeBytes],
+      fields,
     )
     const boundSteps: string[] = []
     const writeSteps: string[] = []
@@ -72,8 +259,6 @@ export class XmlWriteCompiler {
       writeSteps,
       state,
     )
-    if (bodyFixed === null) return null
-
     const rootClose = XmlScanner.textEncoder.encode(
       `</${name}>${delimiter === 0x0a ? '\n' : '\0'}`,
     )
@@ -91,6 +276,7 @@ export class XmlWriteCompiler {
       'let depth = 0',
       ...state.writeHelpers,
     ]
+    state.share(boundPreamble, boundSteps, writePreamble)
 
     const bound = Compiled.build<XmlByteBound>(
       state.boundParameters,
@@ -137,7 +323,7 @@ export class XmlWriteCompiler {
     boundSteps: string[],
     writeSteps: string[],
     state: XmlWriteState,
-  ): number | null {
+  ): number {
     let fixed = 0
 
     for (let index = 0; index < entries.length; index++) {
@@ -148,87 +334,62 @@ export class XmlWriteCompiler {
       const key = Compiled.key(entry.name)
       const valueName = `${varPrefix}${String(index)}`
       const tagName = `${tagPrefix}${String(index)}`
-      const openBytes = XmlScanner.textEncoder.encode(`<${entry.name}>`)
-      const closeBytes = XmlScanner.textEncoder.encode(`</${entry.name}>`)
-      if (field instanceof OptionalField) {
-        const inner = XmlWriteCompiler.emitValue(
-          field.inner,
-          valueName,
-          `${tagName}_o`,
-          sizeVar,
-          failReturn,
-          state,
-        )
-        if (inner === null) return null
+      const frame = XmlFrame.of(entry.name)
+      const optional = field instanceof OptionalField
+      const step = XmlWriteElement.emit(
+        frame,
+        optional ? field.inner : field,
+        valueName,
+        optional ? `${tagName}_o` : tagName,
+        sizeVar,
+        failReturn,
+        state,
+        XmlWriteCompiler.emitValue,
+      )
+      const read = `const ${valueName} = packet[${key}]`
+      if (!optional) {
+        fixed += step.fixed
+        if (step.bound.length > 0) boundSteps.push(read, ...step.bound)
 
-        boundSteps.push(
-          `const ${valueName} = packet[${key}]`,
-          `if (${valueName} !== null) {`,
-          `${sizeVar} += ${String(openBytes.length + closeBytes.length + inner.fixed)}`,
-          ...inner.bound,
-          '}',
-        )
-        writeSteps.push(
-          `const ${valueName} = packet[${key}]`,
-          `if (${valueName} !== null) {`,
-          ...state.emitStaticLiteral(openBytes),
-          ...inner.write,
-          ...state.emitStaticLiteral(closeBytes),
-          '}',
-        )
-        if (field.rules.length > 0) {
-          const ruleParam = `rf_${tagName}`
-          state.bindWrite(ruleParam, field)
-          writeSteps.push(
-            `const rr_${tagName} = ${ruleParam}.breach(${valueName})`,
-            `if (rr_${tagName} !== null) throw new Failure(rr_${tagName})`,
-          )
-        }
-      } else {
-        const step = XmlWriteCompiler.emitValue(
-          field,
-          valueName,
-          tagName,
-          sizeVar,
-          failReturn,
-          state,
-        )
-        if (step === null) return null
-
-        fixed += openBytes.length + closeBytes.length + step.fixed
-        if (step.bound.length > 0) {
-          boundSteps.push(`const ${valueName} = packet[${key}]`, ...step.bound)
-        }
-
-        writeSteps.push(
-          `const ${valueName} = packet[${key}]`,
-          ...state.emitStaticLiteral(openBytes),
-          ...step.write,
-          ...state.emitStaticLiteral(closeBytes),
-        )
+        writeSteps.push(read, ...step.write)
+        continue
       }
+
+      boundSteps.push(
+        read,
+        `if (${valueName} !== null) {`,
+        `${sizeVar} += ${String(step.fixed)}`,
+        ...step.bound,
+        '}',
+      )
+      const plan = state.ruled(field, valueName, tagName, {
+        fixed: 0,
+        bound: [],
+        write: [`if (${valueName} !== null) {`, ...step.write, '}'],
+      })
+      writeSteps.push(read, ...plan.write)
     }
 
     return fixed
   }
 
   /**
-   * Statements bounding and writing one XML field value, or null
+   * Plan for what goes between a value's tags, its own rules included
    * @param field what it holds
-   * @param value local variable holding the value
+   * @param value local variable holding it
    * @param tag suffix for helper variables
-   * @param sizeVar accumulator variable name for bound steps
-   * @param failReturn expression returned on escape fallback
+   * @param sizeVar running size in the bound
+   * @param failReturn what a failed write returns
    * @param state compilation state
    */
-  private static emitValue(
+  private static readonly emitValue: XmlWriteEmitter = (
     field: FieldType<unknown>,
     value: string,
     tag: string,
     sizeVar: string,
     failReturn: string,
     state: XmlWriteState,
-  ): XmlWritePlan | null {
+  ): XmlWritePlan => {
     const plan = XmlWriteCompiler.emitBody(
       field,
       value,
@@ -237,19 +398,22 @@ export class XmlWriteCompiler {
       failReturn,
       state,
     )
-    if (plan === null || field.rules.length === 0) return plan
+    if (plan !== null) return state.ruled(field, value, tag, plan)
 
-    const ruleParam = `rf_${tag}`
-    state.bindWrite(ruleParam, field)
-    return {
-      fixed: plan.fixed,
-      bound: plan.bound,
-      write: [
-        ...plan.write,
-        `const rr_${tag} = ${ruleParam}.breach(${value})`,
-        `if (rr_${tag} !== null) throw new Failure(rr_${tag})`,
-      ],
-    }
+    return state.text(
+      XmlWriteCompiler.printer(state.fields.writer(field)),
+      value,
+      tag,
+      sizeVar,
+    )
+  }
+
+  /**
+   * Turns a value into text that's safe between tags
+   * @param write turns what the packet holds into a plain value
+   */
+  private static printer(write: TreeWrite): (value: unknown) => string {
+    return (value: unknown): string => XmlShape.escape(String(write(value)))
   }
 
   /**
@@ -269,110 +433,127 @@ export class XmlWriteCompiler {
     failReturn: string,
     state: XmlWriteState,
   ): XmlWritePlan | null {
-    const scalar = XmlWriteScalars.emit(
-      field,
-      value,
-      tag,
-      sizeVar,
-      failReturn,
-      state,
-    )
-    if (scalar !== null) return scalar
+    return FieldFamily.run<
+      [string, string, string, string, XmlWriteState],
+      XmlWritePlan | null
+    >(XmlWriteCompiler.table, field, value, tag, sizeVar, failReturn, state)
+  }
 
-    const collection = XmlWriteCollections.emit(
-      field,
-      value,
-      tag,
-      sizeVar,
-      failReturn,
-      state,
-      (
-        childField: FieldType<unknown>,
-        childValue: string,
-        childTag: string,
-        childSizeVar: string,
-        childFailReturn: string,
-        childState: XmlWriteState,
-      ): XmlWritePlan | null =>
-        XmlWriteCompiler.emitValue(
-          childField,
-          childValue,
-          childTag,
-          childSizeVar,
-          childFailReturn,
-          childState,
-        ),
-    )
-    if (collection !== null) return collection
+  /**
+   * Plan for packets told apart by a tag element
+   * @param field the discriminated field
+   * @param value local variable holding it
+   * @param tag suffix for helper variables
+   * @param sizeVar running size in the bound
+   * @param failReturn what a failed write returns
+   * @param state compilation state
+   */
+  private static emitVariants(
+    field: DiscriminatedField<DiscriminatedVariants>,
+    value: string,
+    tag: string,
+    sizeVar: string,
+    failReturn: string,
+    state: XmlWriteState,
+  ): XmlWritePlan {
+    const owner = `dw_${tag}`
+    state.bindBoth(owner, field)
 
-    if (field instanceof NestedField) {
-      let helperId = state.helperIdFor(field.type)
-      if (helperId === undefined) {
-        const nestedSchema = field.type.schema
-        helperId = state.allocateHelper(field.type)
-        const boundName = `bn_${String(helperId)}`
-        const writeName = `wn_${String(helperId)}`
-
-        const nestedBoundSteps: string[] = [
-          "if (typeof packet !== 'object' || packet === null) return -1",
-          `if (depth >= ${String(XmlScanner.deepest)}) return -1`,
-          'depth += 1',
-        ]
-        const nestedWriteSteps: string[] = [
-          "if (typeof packet !== 'object' || packet === null) throw new Failure('Packet is invalid')",
-          `if (depth >= ${String(XmlScanner.deepest)}) throw new Failure('Value is too deep')`,
-        ]
-        if (nestedSchema.rules.length > 0) {
-          const schemaParam = `ns_${String(helperId)}`
-          state.bindWrite(schemaParam, nestedSchema)
-          nestedWriteSteps.push(
-            `const nr = ${schemaParam}.breach(packet)`,
-            'if (nr !== null) throw new Failure(nr)',
-          )
-        }
-
-        nestedWriteSteps.push('depth += 1')
-
-        const nestedFixed = XmlWriteCompiler.emitEntries(
-          nestedSchema.entries,
-          `nv_${String(helperId)}_`,
-          `n${String(helperId)}_`,
-          'local',
-          'false',
-          nestedBoundSteps,
-          nestedWriteSteps,
-          state,
-        )
-        if (nestedFixed === null) return null
-
-        nestedBoundSteps.splice(3, 0, `let local = ${String(nestedFixed)}`)
-        nestedBoundSteps.push('depth -= 1', 'return local')
-        nestedWriteSteps.push('depth -= 1', 'return true')
-        state.addBoundHelper(
-          [`function ${boundName}(packet) {`, ...nestedBoundSteps, '}'].join(
-            '\n',
-          ),
-        )
-        state.addWriteHelper(
-          [`function ${writeName}(packet) {`, ...nestedWriteSteps, '}'].join(
-            '\n',
-          ),
-        )
-      }
-
-      const boundName = `bn_${String(helperId)}`
-      const writeName = `wn_${String(helperId)}`
-      return {
-        fixed: 0,
-        bound: [
-          `const nb_${tag} = ${boundName}(${value})`,
-          `if (nb_${tag} < 0) return -1`,
-          `${sizeVar} += nb_${tag}`,
-        ],
-        write: [`if (!${writeName}(${value})) return ${failReturn}`],
-      }
+    const bounds: string[] = []
+    const writes: string[] = []
+    for (const entry of field.entries) {
+      const helperId = String(XmlWriteCompiler.emitHelper(entry.type, state))
+      const lead = XmlScanner.textEncoder.encode(
+        XmlShape.write(field.tag, entry.name),
+      )
+      bounds.push(
+        `case ${String(entry.index)}: nb_${tag} = bn_${helperId}(${value}); ${sizeVar} += ${String(lead.length)}; break`,
+      )
+      writes.push(
+        `case ${String(entry.index)}: {`,
+        ...state.emitStaticLiteral(lead),
+        `if (!wn_${helperId}(${value})) return ${failReturn}`,
+        'break',
+        '}',
+      )
     }
 
-    return null
+    return {
+      fixed: 0,
+      bound: [
+        `let nb_${tag} = -1`,
+        `switch (${owner}.of(${value})?.index) {`,
+        ...bounds,
+        '}',
+        `if (nb_${tag} < 0) return -1`,
+        `${sizeVar} += nb_${tag}`,
+      ],
+      write: [
+        `switch (${owner}.of(${value})?.index) {`,
+        ...writes,
+        "default: throw new Failure('Variant is unknown')",
+        '}',
+      ],
+    }
+  }
+
+  /**
+   * Number of the functions sizing and writing a nested packet's fields
+   * @param type nested packet class
+   * @param state compilation state
+   */
+  private static emitHelper(
+    type: SchemaType<unknown>,
+    state: XmlWriteState,
+  ): number {
+    const known = state.helperIdFor(type)
+    if (known !== undefined) return known
+
+    const nestedSchema = type.schema
+    const helperId = state.allocateHelper(type)
+    const boundName = `bn_${String(helperId)}`
+    const writeName = `wn_${String(helperId)}`
+
+    const nestedBoundSteps: string[] = [
+      "if (typeof packet !== 'object' || packet === null) return -1",
+      `if (depth >= ${String(XmlScanner.deepest)}) return -1`,
+      'depth += 1',
+    ]
+    const nestedWriteSteps: string[] = [
+      "if (typeof packet !== 'object' || packet === null) throw new Failure('Packet is invalid')",
+      `if (depth >= ${String(XmlScanner.deepest)}) throw new Failure('Value is too deep')`,
+    ]
+    if (nestedSchema.rules.length > 0) {
+      const schemaParam = `ns_${String(helperId)}`
+      state.bindWrite(schemaParam, nestedSchema)
+      nestedWriteSteps.push(
+        `const nr = ${schemaParam}.breach(packet)`,
+        'if (nr !== null) throw new Failure(nr)',
+      )
+    }
+
+    nestedWriteSteps.push('depth += 1')
+
+    const nestedFixed = XmlWriteCompiler.emitEntries(
+      nestedSchema.entries,
+      `nv_${String(helperId)}_`,
+      `n${String(helperId)}_`,
+      'local',
+      'false',
+      nestedBoundSteps,
+      nestedWriteSteps,
+      state,
+    )
+    nestedBoundSteps.splice(3, 0, `let local = ${String(nestedFixed)}`)
+    nestedBoundSteps.push('depth -= 1', 'return local')
+    nestedWriteSteps.push('depth -= 1', 'return true')
+    state.addBoundHelper(
+      [`function ${boundName}(packet) {`, ...nestedBoundSteps, '}'].join('\n'),
+    )
+    state.addWriteHelper(
+      [`function ${writeName}(packet) {`, ...nestedWriteSteps, '}'].join('\n'),
+    )
+
+    return helperId
   }
 }

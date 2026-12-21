@@ -1,4 +1,7 @@
+export { TreeFields } from './fields/index.ts'
+export type { TreeRead } from './read/index.ts'
 export { TreeShape } from './shape/index.ts'
 export type { TreeStyle } from './style/index.ts'
 export { TreeTag } from './tag/index.ts'
 export type { UnknownFields } from './unknown/index.ts'
+export type { TreeWrite } from './write/index.ts'
