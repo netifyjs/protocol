@@ -18,8 +18,10 @@ import {
 } from '../../src/index.ts'
 import { RegistryFrame } from '../../src/registry/frame/index.ts'
 import { LocalSessions } from '../../src/registry/local/index.ts'
+import type { Presence } from '../../src/registry/presence/index.ts'
 import { RemotePresence } from '../../src/registry/remote/index.ts'
 import { RegistrySync } from '../../src/registry/sync/index.ts'
+import { ShardSync } from '../../src/shards/index.ts'
 
 /**
  * Direct message delivered through SessionRegistry
@@ -519,7 +521,7 @@ test('breaks simultaneous duplicate ties deterministically, preserves pipeline h
   }
 })
 
-test('evicts every displaced session on snapshot even if onEvict throws and rejects plain UDP senders', async (): Promise<void> => {
+test('evicts every displaced session on a snapshot over the limit even if onEvict throws and rejects plain UDP senders', async (): Promise<void> => {
   const protocol = JsonProtocol.of().add<Whisper>('whisper', Whisper)
   const evicted: string[] = []
   const local = new LocalSessions<string>(
@@ -537,15 +539,24 @@ test('evicts every displaced session on snapshot even if onEvict throws and reje
     has: (shard: number): boolean => shard === 2,
     send: (): boolean => true,
   } as unknown as ShardLink
+  const remote = new RemotePresence(1)
+  const shards = new ShardSync<Presence>(fakeLink, 'sync', {
+    snapshot: (): Presence => local.entries(),
+    knows: (shard: number): boolean => remote.hasShard(shard),
+    accept: (): void => undefined,
+    forget: (shard: number): void => {
+      remote.clearShard(shard)
+    },
+  })
   const sync = new RegistrySync<string>(
     fakeLink,
     protocol,
     true,
     'netify:registry:evict',
     local,
-    new RemotePresence(0),
+    remote,
     new RegistryFrame(64),
-    new Set<number>([2]),
+    shards,
     (): void => undefined,
   )
 
@@ -562,6 +573,7 @@ test('evicts every displaced session on snapshot even if onEvict throws and reje
   }).toThrow('Evict callback failed')
 
   expect<string[]>(evicted).toEqual(['alice', 'bob'])
+  expect<number[]>([...shards.unsynced]).toEqual([2])
   expect<boolean>(alice.active).toBe(false)
   expect<boolean>(bob.active).toBe(false)
   expect<number>(local.size).toBe(0)

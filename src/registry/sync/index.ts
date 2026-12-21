@@ -2,8 +2,10 @@ import type { ShardLink } from '@netifyjs/netify'
 
 import type { Session } from '../../dispatch/session/index.ts'
 import type { Protocol } from '../../protocol/index.ts'
+import type { ShardSync } from '../../shards/index.ts'
 import { RegistryFrame } from '../frame/index.ts'
 import type { LocalSessions } from '../local/index.ts'
+import type { Presence } from '../presence/index.ts'
 import { RemotePresence } from '../remote/index.ts'
 
 /**
@@ -47,9 +49,9 @@ export class RegistrySync<U = unknown> {
   private readonly frame: RegistryFrame
 
   /**
-   * Remote shards whose session list has not arrived yet
+   * Which shards are in step
    */
-  private readonly unsyncedShards: Set<number>
+  private readonly sync: ShardSync<Presence>
 
   /**
    * Broadcasts local session availability changes to peer shards
@@ -61,11 +63,6 @@ export class RegistrySync<U = unknown> {
   ) => void
 
   /**
-   * Whether inbound handling has been closed
-   */
-  private closed: boolean
-
-  /**
    * @param link shard link bridging sessions across nodes
    * @param protocol wire protocol for reliable lane lookup, or null
    * @param evictDuplicates whether duplicate logins evict prior sessions
@@ -73,7 +70,7 @@ export class RegistrySync<U = unknown> {
    * @param local local session store
    * @param remote remote presence index
    * @param frame cross-shard direct frame codec
-   * @param unsyncedShards peer shards awaiting initial sync
+   * @param sync which shards are in step
    * @param onAnnounce broadcasts local online or offline changes
    */
   public constructor(
@@ -84,7 +81,7 @@ export class RegistrySync<U = unknown> {
     local: LocalSessions<U>,
     remote: RemotePresence,
     frame: RegistryFrame,
-    unsyncedShards: Set<number>,
+    sync: ShardSync<Presence>,
     onAnnounce: (id: string, online: boolean, clock: number) => void,
   ) {
     this.link = link
@@ -94,16 +91,8 @@ export class RegistrySync<U = unknown> {
     this.local = local
     this.remote = remote
     this.frame = frame
-    this.unsyncedShards = unsyncedShards
+    this.sync = sync
     this.onAnnounce = onAnnounce
-    this.closed = false
-  }
-
-  /**
-   * Stops inbound reconciliation after shutdown
-   */
-  public close(): void {
-    this.closed = true
   }
 
   /**
@@ -112,19 +101,18 @@ export class RegistrySync<U = unknown> {
    * @param data user id list from the remote shard
    */
   public applySnapshot(shard: number, data: unknown): void {
-    if (this.closed || shard === this.link.id || !this.link.has(shard)) return
+    if (!this.sync.accepts(shard)) return
     if (!Array.isArray(data)) return
 
     this.remote.clearShard(shard)
-    this.unsyncedShards.delete(shard)
-    const next = this.remote.initShard(shard)
+    this.remote.initShard(shard)
+    if (data.length > this.remote.limit) this.sync.unsynced.add(shard)
+    else this.sync.unsynced.delete(shard)
 
     let displacedSessions: Session<U>[] | null = null
     let displacedIds: string[] | null = null
 
     for (const entry of data) {
-      if (next.size >= this.remote.limit) break
-
       let id: unknown
       let remoteClock: number | null
       if (typeof entry === 'string') {
@@ -186,7 +174,7 @@ export class RegistrySync<U = unknown> {
    * @param data tuple of user id, online flag and optional clock
    */
   public applyChange(shard: number, data: unknown): void {
-    if (this.closed || shard === this.link.id || !this.link.has(shard)) return
+    if (!this.sync.accepts(shard)) return
     if (!Array.isArray(data) || data.length < 2) return
 
     const id: unknown = data[0]
@@ -226,15 +214,7 @@ export class RegistrySync<U = unknown> {
    * @param data tuple of user id, claiming shard id and optional clock
    */
   public applyEvict(from: number, data: unknown): void {
-    if (
-      this.closed ||
-      !this.evictDuplicates ||
-      from === this.link.id ||
-      !this.link.has(from)
-    ) {
-      return
-    }
-
+    if (!this.evictDuplicates || !this.sync.accepts(from)) return
     if (!Array.isArray(data) || data.length < 2) return
 
     const id: unknown = data[0]
@@ -265,7 +245,7 @@ export class RegistrySync<U = unknown> {
    * @param data tuple containing the target user id and optional reason
    */
   public applyKick(from: number, data: unknown): void {
-    if (this.closed || from === this.link.id || !this.link.has(from)) return
+    if (!this.sync.accepts(from)) return
     if (!Array.isArray(data) || data.length < 1) return
 
     const id: unknown = data[0]
@@ -288,7 +268,7 @@ export class RegistrySync<U = unknown> {
    * @param payload length-prefixed user id followed by encoded packet bytes
    */
   public deliverRemote(payload: Uint8Array): void {
-    if (this.closed || this.local.size === 0) return
+    if (this.local.size === 0) return
 
     const idLength = this.frame.readIdLength(payload)
     if (idLength === 0) return

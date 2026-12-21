@@ -6,11 +6,6 @@ import type { RegistrationStamp } from '../stamp/index.ts'
  */
 export class RemotePresence {
   /**
-   * Safety cap on tracked remote sessions per peer if maxSessions is unlimited
-   */
-  private static readonly defaultMaxRemoteSessions: number = 65536
-
-  /**
    * Maximum remote user ids tracked per peer shard
    */
   public readonly limit: number
@@ -26,11 +21,10 @@ export class RemotePresence {
   private readonly remoteById: Map<string, RegistrationStamp>
 
   /**
-   * @param maxSessions local session cap used to bound remote shards, 0 for default cap
+   * @param maxSessions local session cap that bounds each shard, 0 for unlimited
    */
   public constructor(maxSessions: number) {
-    this.limit =
-      maxSessions > 0 ? maxSessions : RemotePresence.defaultMaxRemoteSessions
+    this.limit = maxSessions > 0 ? maxSessions : Infinity
     this.remoteSessions = new Map<number, Set<string>>()
     this.remoteById = new Map<string, RegistrationStamp>()
   }
@@ -105,10 +99,8 @@ export class RemotePresence {
    * Replaces a remote shard's tracked set with an empty set
    * @param shard remote shard id
    */
-  public initShard(shard: number): Set<string> {
-    const next = new Set<string>()
-    this.remoteSessions.set(shard, next)
-    return next
+  public initShard(shard: number): void {
+    this.remoteSessions.set(shard, new Set<string>())
   }
 
   /**

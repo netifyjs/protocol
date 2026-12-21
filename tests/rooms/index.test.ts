@@ -7,6 +7,7 @@ import {
   ShardLink,
   TextWebSocketFrame,
   type HandlerContext,
+  type ShardPeer,
   type Transport,
 } from '@netifyjs/netify'
 
@@ -19,6 +20,7 @@ import {
   Session,
 } from '../../src/index.ts'
 import { Notes } from '../fixtures/tally/index.ts'
+import { Wire } from '../fixtures/wire/index.ts'
 
 /**
  * Fake socket that can refuse writes to simulate a slow consumer
@@ -806,5 +808,48 @@ test('drops unsynced absent or closed shards, survives re-entrant send and ignor
     await link0.close()
     await link1.close()
     await link2.close()
+  }
+})
+
+test('reaches every room on a shard that hosts more than the local limit', async (): Promise<void> => {
+  const protocol = JsonProtocol.of().add<Notice>('notice', Notice)
+  const base = 28000 + Math.floor(Math.random() * 4000)
+  const peers = [0, 1].map((shard: number): ShardPeer => ({
+    hostname: '127.0.0.1',
+    port: base + shard,
+  }))
+  const near = await ShardLink.open({ id: 0, peers })
+  const far = await ShardLink.open({ id: 1, peers })
+  const small = PacketRooms.of<string>({ protocol, link: near, maxRooms: 1 })
+  const large = PacketRooms.of<string>({ protocol, link: far })
+
+  try {
+    const wires = ['red', 'green', 'blue'].map((room: string): Wire => {
+      const wire = new Wire()
+      const channel = new Channel(wire, { logger: new Notes() })
+      channel.pipeline.addLast('codec', protocol.codec())
+      channel.activate()
+      large.join(room, Session.of<string>(channel))
+      return wire
+    })
+    await Bun.sleep(100)
+
+    for (const room of ['red', 'green', 'blue']) {
+      small.send(room, Notice.of({ text: room }))
+    }
+
+    await Bun.sleep(100)
+    expect<string[]>(
+      wires.map((wire: Wire): string => Buffer.from(wire.bytes).toString()),
+    ).toEqual(
+      ['red', 'green', 'blue'].map(
+        (room: string): string => `{"type":"notice","text":"${room}"}\n`,
+      ),
+    )
+  } finally {
+    await small.close()
+    await large.close()
+    await near.close()
+    await far.close()
   }
 })
