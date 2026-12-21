@@ -16,6 +16,7 @@ import { TextField } from '../../../field/text/index.ts'
 import type { TransformField } from '../../../field/transform/index.ts'
 import type { TupleField } from '../../../field/tuple/index.ts'
 import { UuidField } from '../../../field/uuid/index.ts'
+import { TreeRepeats } from '../../../tree/repeats/index.ts'
 import { JsonWire } from '../../wire/index.ts'
 import type { JsonReadContext } from '../context/index.ts'
 import type { ReadEmitter } from '../emitter/index.ts'
@@ -325,6 +326,8 @@ export class JsonReadContainers {
     context: JsonReadContext,
     emitValue: ReadEmitter,
   ): string | null {
+    if (TreeRepeats.whole(field)) return null
+
     return FieldFamily.run<
       [string, string, 'object' | 'array', JsonReadContext, ReadEmitter],
       string | null

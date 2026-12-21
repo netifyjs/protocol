@@ -19,6 +19,7 @@ import { UuidField } from '../../../field/uuid/index.ts'
 import type { SchemaType } from '../../../schema/index.ts'
 import type { Stash } from '../../../stash/index.ts'
 import type { TreeFields } from '../../../tree/index.ts'
+import { TreeRepeats } from '../../../tree/repeats/index.ts'
 import { ShapeBytes } from '../bytes/index.ts'
 import { MessagePackIsland } from '../island/index.ts'
 import { ShapePlan } from '../plan/index.ts'
@@ -411,6 +412,8 @@ export class EncodeCompiler {
     tag: string,
     plan: ShapePlan,
   ): string | null {
+    if (TreeRepeats.whole(field)) return null
+
     return FieldFamily.run<[string, string, ShapePlan], string | null>(
       EncodeCompiler.table,
       field,

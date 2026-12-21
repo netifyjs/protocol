@@ -16,6 +16,7 @@ import { TextField } from '../../../field/text/index.ts'
 import type { TransformField } from '../../../field/transform/index.ts'
 import type { TupleField } from '../../../field/tuple/index.ts'
 import { UuidField } from '../../../field/uuid/index.ts'
+import { TreeRepeats } from '../../../tree/repeats/index.ts'
 import type { JsonWriteContext } from '../context/index.ts'
 import type { WriteEmitter } from '../emitter/index.ts'
 import { JsonWriteNested } from '../nested/index.ts'
@@ -383,6 +384,8 @@ export class JsonWriteContainers {
     context: JsonWriteContext,
     emitValue: WriteEmitter,
   ): WritePlan | null {
+    if (TreeRepeats.whole(field)) return null
+
     return FieldFamily.run<
       [string, string, string, string, JsonWriteContext, WriteEmitter],
       WritePlan | null

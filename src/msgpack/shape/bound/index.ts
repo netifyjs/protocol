@@ -25,6 +25,7 @@ import type { TupleField } from '../../../field/tuple/index.ts'
 import type { SchemaType } from '../../../schema/index.ts'
 import type { Stash } from '../../../stash/index.ts'
 import type { TreeFields } from '../../../tree/index.ts'
+import { TreeRepeats } from '../../../tree/repeats/index.ts'
 import { MessagePackWriter } from '../../writer/index.ts'
 import { ShapeBytes } from '../bytes/index.ts'
 import { MessagePackIsland } from '../island/index.ts'
@@ -409,6 +410,8 @@ export class BoundCompiler {
     sizeVar: string,
     plan: ShapePlan,
   ): BoundStep | null {
+    if (TreeRepeats.whole(field)) return null
+
     return FieldFamily.run<
       [string, string, string, ShapePlan],
       BoundStep | null
