@@ -7,6 +7,7 @@ import { BooleanField } from '../../../../field/boolean/index.ts'
 import { BytesField } from '../../../../field/bytes/index.ts'
 import { ChoiceField } from '../../../../field/choice/index.ts'
 import { DateField } from '../../../../field/date/index.ts'
+import { IsoDate } from '../../../../field/date/iso/index.ts'
 import { FlagsField } from '../../../../field/flags/index.ts'
 import { LiteralField } from '../../../../field/literal/index.ts'
 import { NumberField } from '../../../../field/number/index.ts'
@@ -123,9 +124,17 @@ export class JsonReadPrimitives {
       const dateParam = `df_${tag}`
       context.parameters.push(dateParam)
       context.values.push(DateField)
+      const isoParam = `iso_${tag}`
+      context.parameters.push(isoParam)
+      context.values.push(IsoDate)
       return [
         'if (at >= end || bytes[at] !== 0x22) return null',
         'at += 1',
+        `let dm_${tag} = at + ${String(IsoDate.length)} < end && bytes[at + ${String(IsoDate.length)}] === 0x22 ? ${isoParam}.read(bytes, at) : NaN`,
+        `if (!Number.isNaN(dm_${tag})) {`,
+        `${value} = new Date(dm_${tag})`,
+        `at += ${String(IsoDate.length + 1)}`,
+        '} else {',
         `const ds_${tag} = at`,
         'while (at < end) {',
         `const db_${tag} = bytes[at]`,
@@ -139,7 +148,8 @@ export class JsonReadPrimitives {
         `${value} = ${dateParam}.parseIso(runtimeBytes.latin1Slice(bytes, ds_${tag}, at))`,
         'at += 1',
         `if (${value} === null) return null`,
-        `const dm_${tag} = ${value}.getTime()`,
+        `dm_${tag} = ${value}.getTime()`,
+        '}',
         `if (dm_${tag} < ${String(field.minMs)} || dm_${tag} > ${String(field.maxMs)}) return null`,
       ].join('\n')
     }
@@ -209,15 +219,14 @@ export class JsonReadPrimitives {
         'if (at >= end || bytes[at] !== 0x22) return null',
         'at += 1',
         `const ys_${tag} = at`,
-        'while (at < end) {',
-        `const yb_${tag} = bytes[at]`,
-        `if (yb_${tag} === 0x22) break`,
-        `if (yb_${tag} === 0x5c || yb_${tag} < 0x20 || yb_${tag} > 0x7f) return null`,
-        'at += 1',
-        '}',
-        'if (at >= end) return null',
+        'at = bytes.indexOf(0x22, at)',
+        'if (at < 0 || at >= end) return null',
         `if (at - ys_${tag} > ${String(longest)}) return null`,
         `try { ${value} = runtimeBytes.fromBase64(runtimeBytes.latin1Slice(bytes, ys_${tag}, at)) } catch { return null }`,
+        `const yp_${tag} = bytes[at - 1] !== 0x3d ? 0 : bytes[at - 2] !== 0x3d ? 1 : 2`,
+        `if (${value}.length !== Math.floor(((at - ys_${tag} - yp_${tag}) * 3) / 4)) {`,
+        `for (let yi_${tag} = ys_${tag}; yi_${tag} < at; yi_${tag}++) if (bytes[yi_${tag}] < 0x20) return null`,
+        '}',
         'at += 1',
         minCheck,
         maxCheck,
@@ -242,10 +251,11 @@ export class JsonReadPrimitives {
       checks.push(`${value}.length > ${String(field.max)}`)
     }
 
-    return [
-      `const s${tag} = at`,
-      `let h${tag} = 0`,
-      'while (at < end) {',
+    const slice = Runtime.isBun
+      ? `${value} = l${tag} === 0 ? '' : (h${tag} & 0x80) === 0 ? runtimeBytes.latin1Slice(bytes, s${tag}, at) : runtimeBytes.utf8Slice(bytes, s${tag}, at)`
+      : `${value} = l${tag} === 0 ? '' : (h${tag} & 0x80) === 0 ? (l${tag} <= 24 ? Wire.readAscii(bytes, s${tag}, l${tag}) : runtimeBytes.latin1Slice(bytes, s${tag}, at)) : runtimeBytes.utf8Slice(bytes, s${tag}, at)`
+    const scan = (stop: string): readonly string[] => [
+      `while (at < ${stop}) {`,
       `const b${tag} = bytes[at]`,
       `if (b${tag} === 0x22) break`,
       `if (b${tag} === 0x5c || b${tag} < 0x20) return null`,
@@ -253,10 +263,31 @@ export class JsonReadPrimitives {
       'at += 1',
       '}',
       'if (at >= end) return null',
-      `const l${tag} = at - s${tag}`,
-      Runtime.isBun
-        ? `${value} = l${tag} === 0 ? '' : (h${tag} & 0x80) === 0 ? runtimeBytes.latin1Slice(bytes, s${tag}, at) : runtimeBytes.utf8Slice(bytes, s${tag}, at)`
-        : `${value} = l${tag} === 0 ? '' : (h${tag} & 0x80) === 0 ? (l${tag} <= 24 ? Wire.readAscii(bytes, s${tag}, l${tag}) : runtimeBytes.latin1Slice(bytes, s${tag}, at)) : runtimeBytes.utf8Slice(bytes, s${tag}, at)`,
+    ]
+    const short = [`const l${tag} = at - s${tag}`, slice]
+
+    return [
+      `const s${tag} = at`,
+      `let h${tag} = 0`,
+      ...(Runtime.isBun
+        ? [
+            `let e${tag} = end - at > ${String(JsonWire.scannedText)} ? at + ${String(JsonWire.scannedText)} : end`,
+            'for (;;) {',
+            ...scan(`e${tag}`),
+            `if (bytes[at] === 0x22) break`,
+            `e${tag} = bytes.indexOf(0x22, at)`,
+            `if (e${tag} < 0 || e${tag} >= end) return null`,
+            `if (e${tag} - s${tag} > ${String(JsonWire.longText)}) break`,
+            '}',
+            `if (bytes[at] !== 0x22) {`,
+            `at = e${tag}`,
+            `${value} = Wire.parseText(runtimeBytes.utf8Slice(bytes, s${tag} - 1, at + 1))`,
+            `if (${value} === null) return null`,
+            '} else {',
+            ...short,
+            '}',
+          ]
+        : [...scan('end'), ...short]),
       'at += 1',
       ...(checks.length === 0
         ? []

@@ -1,5 +1,6 @@
 import type { RuntimeBytes } from '@netifyjs/netify'
 
+import { Nesting } from '../../../nesting/index.ts'
 import { Compiled } from '../../../compiled/index.ts'
 import type { FieldType } from '../../../../field/base/index.ts'
 import { Packet } from '../../../../packet/index.ts'
@@ -64,9 +65,7 @@ export class JsonByteReader {
     const context: JsonReadContext = {
       parameters,
       values,
-      helpers: [],
-      helperNames: new Map<unknown, string>(),
-      nextHelper: 0,
+      nesting: new Nesting(),
       fields: treeFields,
     }
     const steps: string[] = []
@@ -123,14 +122,14 @@ export class JsonByteReader {
       steps.push(`return ${build}`)
     }
 
-    const preamble = ['let at = start', 'let depth = 1', ...context.helpers]
+    const preamble = ['let at = start', 'let depth = 1']
     return Compiled.build<ByteReader>(
       parameters,
       values,
       [
         'return function readBytes(bytes, start, end) {',
         ...preamble,
-        ...steps,
+        context.nesting.settle(steps),
         '}',
       ].join('\n'),
     )

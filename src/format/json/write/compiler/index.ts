@@ -1,5 +1,6 @@
 import { EncoderError, type RuntimeBytes } from '@netifyjs/netify'
 
+import { Nesting } from '../../../nesting/index.ts'
 import { Compiled } from '../../../compiled/index.ts'
 import type { FieldType } from '../../../../field/base/index.ts'
 import { OptionalField } from '../../../../field/optional/index.ts'
@@ -11,7 +12,6 @@ import type { ByteBound } from '../bound/index.ts'
 import { JsonWriteContainers } from '../containers/index.ts'
 import type { JsonWriteContext } from '../context/index.ts'
 import type { WriteEmitter } from '../emitter/index.ts'
-import type { WriteHelper } from '../helper/index.ts'
 import { JsonWriteIsland } from '../island/index.ts'
 import type { FastBytes } from '../pair/index.ts'
 import type { WritePlan } from '../plan/index.ts'
@@ -31,10 +31,8 @@ export class JsonByteWriter {
     value: string,
     tag: string,
     sizeVar: string,
-    failReturn: string,
     context: JsonWriteContext,
-  ): WritePlan =>
-    JsonByteWriter.emitValue(field, value, tag, sizeVar, failReturn, context)
+  ): WritePlan => JsonByteWriter.emitValue(field, value, tag, sizeVar, context)
 
   /**
    * Static helper only
@@ -67,9 +65,7 @@ export class JsonByteWriter {
       boundHelpers: [],
       writeParameters: ['Failure', 'plainText', 'runtimeBytes'],
       writeValues: [EncoderError, JsonWire.plainText, runtimeBytes],
-      writeHelpers: [],
-      helperNames: new Map<unknown, WriteHelper>(),
-      nextHelper: 0,
+      nesting: new Nesting(),
       nextChunk: 0,
       fields: treeFields,
       stash: new Stash(),
@@ -109,7 +105,6 @@ export class JsonByteWriter {
           valueName,
           `${tagName}_o`,
           'size',
-          '-1',
           context,
         )
 
@@ -142,7 +137,6 @@ export class JsonByteWriter {
           valueName,
           tagName,
           'size',
-          '-1',
           context,
         )
 
@@ -169,11 +163,7 @@ export class JsonByteWriter {
       'let depth = 0',
       ...context.boundHelpers,
     ]
-    const writePreamble = [
-      'let at = offset',
-      'let depth = 0',
-      ...context.writeHelpers,
-    ]
+    const writePreamble = ['let at = offset', 'let depth = 0']
 
     if (context.stashes) {
       context.boundParameters.push('held')
@@ -206,7 +196,7 @@ export class JsonByteWriter {
       [
         'return function writeBytes(packet, target, offset) {',
         ...writePreamble,
-        ...writeSteps,
+        context.nesting.settle(writeSteps),
         '}',
       ].join('\n'),
     )
@@ -220,7 +210,6 @@ export class JsonByteWriter {
    * @param value local variable holding the value
    * @param tag suffix for helper variables
    * @param sizeVar accumulator variable name for bound steps
-   * @param failReturn expression returned on escape fallback
    * @param context compilation state
    */
   private static emitValue(
@@ -228,7 +217,6 @@ export class JsonByteWriter {
     value: string,
     tag: string,
     sizeVar: string,
-    failReturn: string,
     context: JsonWriteContext,
   ): WritePlan {
     const plan = JsonWriteContainers.emit(
@@ -236,7 +224,6 @@ export class JsonByteWriter {
       value,
       tag,
       sizeVar,
-      failReturn,
       context,
       JsonByteWriter.emitDelegate,
     )

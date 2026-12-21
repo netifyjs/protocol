@@ -27,7 +27,6 @@ export class XmlWriteCollections {
    * @param value local variable holding the value
    * @param tag suffix for helper variables
    * @param sizeVar accumulator variable name for bound steps
-   * @param failReturn expression returned on escape fallback
    * @param state compilation state
    * @param emitContent recursive value emitter
    */
@@ -36,7 +35,6 @@ export class XmlWriteCollections {
     value: string,
     tag: string,
     sizeVar: string,
-    failReturn: string,
     state: XmlWriteState,
     emitContent: XmlWriteEmitter,
   ): XmlWritePlan | null {
@@ -50,7 +48,6 @@ export class XmlWriteCollections {
         itemVar,
         `${tag}_l`,
         sizeVar,
-        failReturn,
         state,
         emitContent,
       )
@@ -96,7 +93,6 @@ export class XmlWriteCollections {
         itemVar,
         `${tag}_s`,
         sizeVar,
-        failReturn,
         state,
         emitContent,
       )
@@ -151,7 +147,6 @@ export class XmlWriteCollections {
           itemVar,
           `${tag}_t${String(index)}`,
           sizeVar,
-          failReturn,
           state,
           emitContent,
         )
@@ -185,7 +180,6 @@ export class XmlWriteCollections {
         keyVar,
         `${tag}_mk`,
         sizeVar,
-        failReturn,
         state,
       )
       const valPlan = XmlWriteElement.emit(
@@ -194,7 +188,6 @@ export class XmlWriteCollections {
         valVar,
         `${tag}_mv`,
         sizeVar,
-        failReturn,
         state,
         emitContent,
       )

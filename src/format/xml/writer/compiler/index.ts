@@ -50,7 +50,6 @@ export class XmlWriteCompiler {
    * @param value variable it goes through
    * @param tag suffix for helper variables
    * @param sizeVar variable adding up the size
-   * @param failReturn expression returned on a fallback
    * @param state compilation state
    */
   private static readonly leaf = (
@@ -58,10 +57,9 @@ export class XmlWriteCompiler {
     value: string,
     tag: string,
     sizeVar: string,
-    failReturn: string,
     state: XmlWriteState,
   ): XmlWritePlan | null =>
-    XmlWriteScalars.emit(field, value, tag, sizeVar, failReturn, state)
+    XmlWriteScalars.emit(field, value, tag, sizeVar, state)
 
   /**
    * Writes values holding several others
@@ -69,7 +67,6 @@ export class XmlWriteCompiler {
    * @param value variable it goes through
    * @param tag suffix for helper variables
    * @param sizeVar variable adding up the size
-   * @param failReturn expression returned on a fallback
    * @param state compilation state
    */
   private static readonly collection = (
@@ -77,7 +74,6 @@ export class XmlWriteCompiler {
     value: string,
     tag: string,
     sizeVar: string,
-    failReturn: string,
     state: XmlWriteState,
   ): XmlWritePlan | null =>
     XmlWriteCollections.emit(
@@ -85,7 +81,6 @@ export class XmlWriteCompiler {
       value,
       tag,
       sizeVar,
-      failReturn,
       state,
       XmlWriteCompiler.emitValue,
     )
@@ -94,7 +89,7 @@ export class XmlWriteCompiler {
    * How every family is written
    */
   private static readonly table: FamilyTable<
-    [string, string, string, string, XmlWriteState],
+    [string, string, string, XmlWriteState],
     XmlWritePlan | null
   > = {
     number: XmlWriteCompiler.leaf,
@@ -117,7 +112,6 @@ export class XmlWriteCompiler {
       value: string,
       tag: string,
       sizeVar: string,
-      failReturn: string,
       state: XmlWriteState,
     ): XmlWritePlan | null => {
       const plans = field.members.map(
@@ -128,7 +122,6 @@ export class XmlWriteCompiler {
             value,
             `${tag}_u${String(index)}`,
             sizeVar,
-            failReturn,
             state,
             XmlWriteCompiler.emitValue,
           ),
@@ -140,27 +133,19 @@ export class XmlWriteCompiler {
       value: string,
       tag: string,
       sizeVar: string,
-      failReturn: string,
       state: XmlWriteState,
     ): XmlWritePlan | null =>
-      XmlWriteCompiler.emitVariants(
-        field,
-        value,
-        tag,
-        sizeVar,
-        failReturn,
-        state,
-      ),
+      XmlWriteCompiler.emitVariants(field, value, tag, sizeVar, state),
     optional: XmlWriteCompiler.none,
     nested: (
       field: NestedField<unknown>,
       value: string,
       tag: string,
       sizeVar: string,
-      failReturn: string,
       state: XmlWriteState,
     ): XmlWritePlan | null => {
-      const helperId = XmlWriteCompiler.emitHelper(field.type, state)
+      const write = XmlWriteCompiler.emitNested(field.type, value, state)
+      const helperId = state.nesting.numberOf(field.type)
       return {
         fixed: 0,
         bound: [
@@ -168,7 +153,7 @@ export class XmlWriteCompiler {
           `if (nb_${tag} < 0) return -1`,
           `${sizeVar} += nb_${tag}`,
         ],
-        write: [`if (!wn_${String(helperId)}(${value})) return ${failReturn}`],
+        write: [write],
       }
     },
     json: XmlWriteCompiler.none,
@@ -177,7 +162,6 @@ export class XmlWriteCompiler {
       value: string,
       tag: string,
       sizeVar: string,
-      failReturn: string,
       state: XmlWriteState,
     ): XmlWritePlan | null =>
       state.encoded(field, value, tag, (wire: string): XmlWritePlan =>
@@ -186,7 +170,6 @@ export class XmlWriteCompiler {
           wire,
           `${tag}_w`,
           sizeVar,
-          failReturn,
           state,
         ),
       ),
@@ -195,7 +178,6 @@ export class XmlWriteCompiler {
       value: string,
       tag: string,
       sizeVar: string,
-      failReturn: string,
       state: XmlWriteState,
     ): XmlWritePlan | null =>
       XmlWriteCompiler.emitValue(
@@ -203,7 +185,6 @@ export class XmlWriteCompiler {
         value,
         `${tag}_d`,
         sizeVar,
-        failReturn,
         state,
       ),
     custom: XmlWriteCompiler.none,
@@ -253,7 +234,6 @@ export class XmlWriteCompiler {
       'v',
       '',
       'size',
-      '-1',
       boundSteps,
       writeSteps,
       state,
@@ -270,11 +250,7 @@ export class XmlWriteCompiler {
       'let depth = 0',
       ...state.boundHelpers,
     ]
-    const writePreamble = [
-      'let at = offset',
-      'let depth = 0',
-      ...state.writeHelpers,
-    ]
+    const writePreamble = ['let at = offset', 'let depth = 0']
     state.share(boundPreamble, boundSteps, writePreamble)
 
     const bound = Compiled.build<XmlByteBound>(
@@ -294,7 +270,7 @@ export class XmlWriteCompiler {
       [
         'return function writeBytes(packet, target, offset) {',
         ...writePreamble,
-        ...writeSteps,
+        state.nesting.settle(writeSteps),
         '}',
       ].join('\n'),
     )
@@ -308,7 +284,6 @@ export class XmlWriteCompiler {
    * @param varPrefix prefix for value variable names
    * @param tagPrefix prefix for helper suffixes
    * @param sizeVar accumulator variable name for bound steps
-   * @param failReturn expression returned on escape fallback
    * @param boundSteps destination bound statement list
    * @param writeSteps destination write statement list
    * @param state compilation state
@@ -318,7 +293,6 @@ export class XmlWriteCompiler {
     varPrefix: string,
     tagPrefix: string,
     sizeVar: string,
-    failReturn: string,
     boundSteps: string[],
     writeSteps: string[],
     state: XmlWriteState,
@@ -341,7 +315,6 @@ export class XmlWriteCompiler {
         valueName,
         optional ? `${tagName}_o` : tagName,
         sizeVar,
-        failReturn,
         state,
         XmlWriteCompiler.emitValue,
       )
@@ -378,7 +351,6 @@ export class XmlWriteCompiler {
    * @param value local variable holding it
    * @param tag suffix for helper variables
    * @param sizeVar running size in the bound
-   * @param failReturn what a failed write returns
    * @param state compilation state
    */
   private static readonly emitValue: XmlWriteEmitter = (
@@ -386,17 +358,9 @@ export class XmlWriteCompiler {
     value: string,
     tag: string,
     sizeVar: string,
-    failReturn: string,
     state: XmlWriteState,
   ): XmlWritePlan => {
-    const plan = XmlWriteCompiler.emitBody(
-      field,
-      value,
-      tag,
-      sizeVar,
-      failReturn,
-      state,
-    )
+    const plan = XmlWriteCompiler.emitBody(field, value, tag, sizeVar, state)
     if (plan !== null) return state.ruled(field, value, tag, plan)
 
     return state.text(
@@ -421,7 +385,6 @@ export class XmlWriteCompiler {
    * @param value local variable holding the value
    * @param tag suffix for helper variables
    * @param sizeVar accumulator variable name for bound steps
-   * @param failReturn expression returned on escape fallback
    * @param state compilation state
    */
   private static emitBody(
@@ -429,13 +392,12 @@ export class XmlWriteCompiler {
     value: string,
     tag: string,
     sizeVar: string,
-    failReturn: string,
     state: XmlWriteState,
   ): XmlWritePlan | null {
     return FieldFamily.run<
-      [string, string, string, string, XmlWriteState],
+      [string, string, string, XmlWriteState],
       XmlWritePlan | null
-    >(XmlWriteCompiler.table, field, value, tag, sizeVar, failReturn, state)
+    >(XmlWriteCompiler.table, field, value, tag, sizeVar, state)
   }
 
   /**
@@ -444,7 +406,6 @@ export class XmlWriteCompiler {
    * @param value local variable holding it
    * @param tag suffix for helper variables
    * @param sizeVar running size in the bound
-   * @param failReturn what a failed write returns
    * @param state compilation state
    */
   private static emitVariants(
@@ -452,7 +413,6 @@ export class XmlWriteCompiler {
     value: string,
     tag: string,
     sizeVar: string,
-    failReturn: string,
     state: XmlWriteState,
   ): XmlWritePlan {
     const owner = `dw_${tag}`
@@ -461,7 +421,8 @@ export class XmlWriteCompiler {
     const bounds: string[] = []
     const writes: string[] = []
     for (const entry of field.entries) {
-      const helperId = String(XmlWriteCompiler.emitHelper(entry.type, state))
+      const write = XmlWriteCompiler.emitNested(entry.type, value, state)
+      const helperId = String(state.nesting.numberOf(entry.type))
       const lead = XmlScanner.textEncoder.encode(
         XmlShape.write(field.tag, entry.name),
       )
@@ -471,7 +432,7 @@ export class XmlWriteCompiler {
       writes.push(
         `case ${String(entry.index)}: {`,
         ...state.emitStaticLiteral(lead),
-        `if (!wn_${helperId}(${value})) return ${failReturn}`,
+        write,
         'break',
         '}',
       )
@@ -497,21 +458,33 @@ export class XmlWriteCompiler {
   }
 
   /**
-   * Number of the functions sizing and writing a nested packet's fields
+   * Statements writing a nested packet's fields
    * @param type nested packet class
+   * @param value variable holding it
    * @param state compilation state
    */
-  private static emitHelper(
+  private static emitNested(
     type: SchemaType<unknown>,
+    value: string,
     state: XmlWriteState,
-  ): number {
-    const known = state.helperIdFor(type)
-    if (known !== undefined) return known
+  ): string {
+    return state.nesting.write(type, value, (id: number): readonly string[] =>
+      XmlWriteCompiler.nestedSteps(type, id, state),
+    )
+  }
 
+  /**
+   * Statements writing fields from `packet`, leaving its sizer behind
+   * @param type nested packet class
+   * @param helperId number its variables carry
+   * @param state compilation state
+   */
+  private static nestedSteps(
+    type: SchemaType<unknown>,
+    helperId: number,
+    state: XmlWriteState,
+  ): readonly string[] {
     const nestedSchema = type.schema
-    const helperId = state.allocateHelper(type)
-    const boundName = `bn_${String(helperId)}`
-    const writeName = `wn_${String(helperId)}`
 
     const nestedBoundSteps: string[] = [
       "if (typeof packet !== 'object' || packet === null) return -1",
@@ -538,21 +511,21 @@ export class XmlWriteCompiler {
       `nv_${String(helperId)}_`,
       `n${String(helperId)}_`,
       'local',
-      'false',
       nestedBoundSteps,
       nestedWriteSteps,
       state,
     )
     nestedBoundSteps.splice(3, 0, `let local = ${String(nestedFixed)}`)
     nestedBoundSteps.push('depth -= 1', 'return local')
-    nestedWriteSteps.push('depth -= 1', 'return true')
+    nestedWriteSteps.push('depth -= 1')
     state.addBoundHelper(
-      [`function ${boundName}(packet) {`, ...nestedBoundSteps, '}'].join('\n'),
-    )
-    state.addWriteHelper(
-      [`function ${writeName}(packet) {`, ...nestedWriteSteps, '}'].join('\n'),
+      [
+        `function bn_${String(helperId)}(packet) {`,
+        ...nestedBoundSteps,
+        '}',
+      ].join('\n'),
     )
 
-    return helperId
+    return nestedWriteSteps
   }
 }

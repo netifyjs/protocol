@@ -1,3 +1,4 @@
+import { Nesting } from '../../../nesting/index.ts'
 import type { FieldType } from '../../../../field/base/index.ts'
 import type { TransformField } from '../../../../field/transform/index.ts'
 import type { UnionField } from '../../../../field/union/index.ts'
@@ -55,19 +56,9 @@ export class XmlWriteState {
   public readonly writeValues: unknown[]
 
   /**
-   * Write helper declarations for nested schemas
+   * Packets nested inside
    */
-  public readonly writeHelpers: string[]
-
-  /**
-   * Helper identifier by nested schema class
-   */
-  private readonly helperIds: Map<unknown, number>
-
-  /**
-   * Counter for unique helper names
-   */
-  private nextHelper: number
+  public readonly nesting: Nesting
 
   /**
    * Counter for unique static byte chunk names
@@ -104,9 +95,7 @@ export class XmlWriteState {
     this.boundHelpers = []
     this.writeParameters = writeParameters
     this.writeValues = writeValues
-    this.writeHelpers = []
-    this.helperIds = new Map<unknown, number>()
-    this.nextHelper = 0
+    this.nesting = new Nesting()
     this.nextChunk = 0
     this.fields = fields
     this.stash = new Stash()
@@ -301,37 +290,11 @@ export class XmlWriteState {
   }
 
   /**
-   * Helper identifier already registered for a nested schema, or undefined
-   * @param type nested schema class
-   */
-  public helperIdFor(type: unknown): number | undefined {
-    return this.helperIds.get(type)
-  }
-
-  /**
-   * Allocates a helper identifier for a nested schema class
-   * @param type nested schema class
-   */
-  public allocateHelper(type: unknown): number {
-    const id = this.nextHelper++
-    this.helperIds.set(type, id)
-    return id
-  }
-
-  /**
    * Appends a nested schema bound helper declaration
    * @param source function declaration source
    */
   public addBoundHelper(source: string): void {
     this.boundHelpers.push(source)
-  }
-
-  /**
-   * Appends a nested schema write helper declaration
-   * @param source function declaration source
-   */
-  public addWriteHelper(source: string): void {
-    this.writeHelpers.push(source)
   }
 
   /**

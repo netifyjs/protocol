@@ -1,5 +1,6 @@
 import { ByteBuf, EncoderError, type Endian } from '@netifyjs/netify'
 
+import { Nesting } from '../../../../nesting/index.ts'
 import { Compiled } from '../../../../compiled/index.ts'
 import type { FieldType } from '../../../../../field/base/index.ts'
 import type { CustomField } from '../../../../../field/custom/index.ts'
@@ -275,8 +276,12 @@ export class DirectWriteCompiler {
       const rules = new DirectRules(field, value, tag, context)
       const cases: string[] = []
       for (const entry of field.entries) {
-        const helper = DirectWriteCompiler.emitNestedHelper(entry.type, context)
-        cases.push(`case ${String(entry.index)}: ${helper}(${value}); break`)
+        cases.push(
+          `case ${String(entry.index)}: {`,
+          DirectWriteCompiler.emitNested(entry.type, value, context),
+          'break',
+          '}',
+        )
       }
 
       rules.bind()
@@ -316,7 +321,6 @@ export class DirectWriteCompiler {
       context: DirectContext,
     ): string => {
       const rules = new DirectRules(field, value, tag, context)
-      const helper = DirectWriteCompiler.emitNestedHelper(field.type, context)
       const lines: string[] = []
       if (field.rules.length > 0) {
         rules.bind()
@@ -327,7 +331,7 @@ export class DirectWriteCompiler {
         )
       }
 
-      lines.push(`${helper}(${value})`)
+      lines.push(DirectWriteCompiler.emitNested(field.type, value, context))
       return lines.join('\n')
     },
     json: (
@@ -470,9 +474,7 @@ export class DirectWriteCompiler {
       little,
       parameters,
       values,
-      helpers: [],
-      helperNames: new Map<unknown, string>(),
-      nextHelper: 0,
+      nesting: new Nesting(),
       written: 0,
       budget: Number.POSITIVE_INFINITY,
     }
@@ -532,14 +534,7 @@ export class DirectWriteCompiler {
       )
     }
 
-    const preamble =
-      context.helpers.length > 0
-        ? [
-            `let at = offset + ${String(header)}`,
-            'let depth = 0',
-            ...context.helpers,
-          ]
-        : [`let at = offset + ${String(header)}`]
+    const preamble = [`let at = offset + ${String(header)}`, 'let depth = 0']
     if (stash !== null) {
       parameters.push('held')
       values.push(stash)
@@ -556,7 +551,7 @@ export class DirectWriteCompiler {
       [
         'return function fastWrite(packet, target, offset) {',
         ...preamble,
-        ...steps,
+        context.nesting.settle(steps),
         '}',
       ].join('\n'),
     )
@@ -585,21 +580,32 @@ export class DirectWriteCompiler {
   }
 
   /**
-   * Emits or reuses a direct byte writer helper for a nested packet class
+   * Statements writing a nested packet
    * @param type nested packet class
+   * @param value variable holding it
    * @param context compilation state
    */
-  private static emitNestedHelper(
+  private static emitNested(
     type: SchemaType<unknown>,
+    value: string,
     context: DirectContext,
   ): string {
-    const existing = context.helperNames.get(type)
-    if (existing !== undefined) return existing
+    return context.nesting.write(type, value, (id: number): readonly string[] =>
+      DirectWriteCompiler.nestedSteps(type, id, context),
+    )
+  }
 
-    const helperId = context.nextHelper++
-    const helper = `wn_${String(helperId)}`
-    context.helperNames.set(type, helper)
-
+  /**
+   * Statements writing a nested packet from `packet`
+   * @param type nested packet class
+   * @param helperId number its variables carry
+   * @param context compilation state
+   */
+  private static nestedSteps(
+    type: SchemaType<unknown>,
+    helperId: number,
+    context: DirectContext,
+  ): readonly string[] {
     const nestedSchema = type.schema
     const schemaParam = `ns_${String(helperId)}`
     if (nestedSchema.rules.length > 0) {
@@ -636,9 +642,6 @@ export class DirectWriteCompiler {
     }
 
     nestedSteps.push('depth -= 1')
-    context.helpers.push(
-      [`function ${helper}(packet) {`, ...nestedSteps, '}'].join('\n'),
-    )
-    return helper
+    return nestedSteps
   }
 }

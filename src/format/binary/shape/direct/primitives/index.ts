@@ -1,5 +1,6 @@
 import { Runtime } from '@netifyjs/netify'
 
+import { DoubleWords } from '../../../../double/index.ts'
 import { Compiled } from '../../../../compiled/index.ts'
 import type { FieldType } from '../../../../../field/base/index.ts'
 import { BigIntField } from '../../../../../field/bigint/index.ts'
@@ -95,19 +96,19 @@ export class DirectReadPrimitives {
         }
 
         if (DirectBits.hostLittle) {
-          if (little) {
-            lines.push(
-              'su32[0] = bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16) | (bytes[at + 3] << 24)',
-              'su32[1] = bytes[at + 4] | (bytes[at + 5] << 8) | (bytes[at + 6] << 16) | (bytes[at + 7] << 24)',
-            )
-          } else {
-            lines.push(
-              'su32[1] = (bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]',
-              'su32[0] = (bytes[at + 4] << 24) | (bytes[at + 5] << 16) | (bytes[at + 6] << 8) | bytes[at + 7]',
-            )
-          }
-
-          lines.push(`const ${value} = sf64[0]`, 'at += 8')
+          const first = little
+            ? 'bytes[at] | (bytes[at + 1] << 8) | (bytes[at + 2] << 16) | (bytes[at + 3] << 24)'
+            : '(bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]'
+          const second = little
+            ? 'bytes[at + 4] | (bytes[at + 5] << 8) | (bytes[at + 6] << 16) | (bytes[at + 7] << 24)'
+            : '(bytes[at + 4] << 24) | (bytes[at + 5] << 16) | (bytes[at + 6] << 8) | bytes[at + 7]'
+          lines.push(
+            `let ${value}`,
+            little
+              ? DoubleWords.emit(second, first, value)
+              : DoubleWords.emit(first, second, value),
+            'at += 8',
+          )
         } else {
           lines.push(
             'sb[0] = bytes[at]; sb[1] = bytes[at + 1]; sb[2] = bytes[at + 2]; sb[3] = bytes[at + 3]; sb[4] = bytes[at + 4]; sb[5] = bytes[at + 5]; sb[6] = bytes[at + 6]; sb[7] = bytes[at + 7]',

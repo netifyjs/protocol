@@ -9,6 +9,5 @@ export type XmlWriteEmitter = (
   value: string,
   tag: string,
   sizeVar: string,
-  failReturn: string,
   state: XmlWriteState,
 ) => XmlWritePlan

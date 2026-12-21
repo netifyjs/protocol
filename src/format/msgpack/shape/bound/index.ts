@@ -546,9 +546,7 @@ export class BoundCompiler {
   ): BoundStep | null {
     let helper = plan.helperOf(field)
     if (helper === undefined) {
-      if (!ShapeBytes.tagged(field)) return null
-
-      const tagBytes = ShapeBytes.encodeKey(field.tag)
+      const tagBytes = ShapeBytes.tagBytes(field)
       if (tagBytes === null) return null
 
       const helperId = plan.allocateHelperId()
@@ -573,7 +571,7 @@ export class BoundCompiler {
         const nameBytes = ShapeBytes.encodeKey(variant.name)
         const variantEntries = variant.type.schema.entries
         const total = 1 + variantEntries.length
-        if (nameBytes === null || total > 0xffff) return null
+        if (nameBytes === null) return null
 
         const typeParam = `bdt_${String(helperId)}_${String(variantIndex)}`
         plan.bind(typeParam, variant.type)

@@ -36,14 +36,14 @@ export class JsonReadNested {
     context: JsonReadContext,
     emitValue: ReadEmitter,
   ): string {
-    const helper = JsonReadNested.helper(
+    return JsonReadNested.read(
       type,
       type,
       JsonReadNested.brace,
+      value,
       context,
       emitValue,
     )
-    return `${value} = ${helper}()\nif (${value} === null) return null`
   }
 
   /**
@@ -51,24 +51,39 @@ export class JsonReadNested {
    * @param type nested packet class
    * @param owner what the function is kept under
    * @param lead bytes in front of its first field
+   * @param value variable to fill
    * @param context compilation state
    * @param emitValue reads each of its fields
    */
-  public static helper(
+  public static read(
     type: SchemaType<unknown>,
     owner: unknown,
     lead: Uint8Array,
+    value: string,
     context: JsonReadContext,
     emitValue: ReadEmitter,
   ): string {
-    const known = context.helperNames.get(owner)
-    if (known !== undefined) return known
+    return context.nesting.read(owner, value, (id: number): readonly string[] =>
+      JsonReadNested.steps(type, id, lead, context, emitValue),
+    )
+  }
 
+  /**
+   * Statements reading an object into `made`
+   * @param type the packet class inside
+   * @param helperId number its variables carry
+   * @param lead bytes it opens with
+   * @param context compilation state
+   * @param emitValue reads a field
+   */
+  private static steps(
+    type: SchemaType<unknown>,
+    helperId: number,
+    lead: Uint8Array,
+    context: JsonReadContext,
+    emitValue: ReadEmitter,
+  ): readonly string[] {
     const nestedSchema = type.schema
-    const helperId = context.nextHelper++
-    const helper = `rn_${String(helperId)}`
-    context.helperNames.set(owner, helper)
-
     const nestedMaker = Packet.maker<unknown>(type)
     const typeParam = `nt_${String(helperId)}`
     const makerParam = `nm_${String(helperId)}`
@@ -146,23 +161,18 @@ export class JsonReadNested {
         'if (at >= end || bytes[at] !== 0x7d) return null',
         'at += 1',
         'depth -= 1',
-        `const nested = ${build}`,
-        `if (${schemaParam}.breach(nested) !== null) return null`,
-        'return nested',
+        `made = ${build}`,
+        `if (${schemaParam}.breach(made) !== null) return null`,
       )
     } else {
       nestedSteps.push(
         'if (at >= end || bytes[at] !== 0x7d) return null',
         'at += 1',
         'depth -= 1',
-        `return ${build}`,
+        `made = ${build}`,
       )
     }
 
-    context.helpers.push(
-      [`function ${helper}() {`, ...nestedSteps, '}'].join('\n'),
-    )
-
-    return helper
+    return nestedSteps
   }
 }

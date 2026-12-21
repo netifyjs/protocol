@@ -27,7 +27,6 @@ export class XmlWriteElement {
    * @param value local variable holding it
    * @param tag suffix for helper variables
    * @param sizeVar running size in the bound
-   * @param failReturn what a failed write returns
    * @param state compilation state
    * @param emitContent writes what goes between the tags
    */
@@ -37,12 +36,11 @@ export class XmlWriteElement {
     value: string,
     tag: string,
     sizeVar: string,
-    failReturn: string,
     state: XmlWriteState,
     emitContent: XmlWriteEmitter,
   ): XmlWritePlan {
     if (!XmlFrame.nullable(field)) {
-      const inner = emitContent(field, value, tag, sizeVar, failReturn, state)
+      const inner = emitContent(field, value, tag, sizeVar, state)
       return {
         fixed: frame.open.length + frame.close.length + inner.fixed,
         bound: inner.bound,
@@ -64,7 +62,6 @@ export class XmlWriteElement {
         variable,
         `${tag}_e`,
         sizeVar,
-        failReturn,
         state,
         emitContent,
       )

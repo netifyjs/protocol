@@ -26,7 +26,6 @@ export class JsonWriteVariants {
    * @param value local variable holding it
    * @param tag suffix for helper variables
    * @param sizeVar running size in the bound
-   * @param failReturn what a failed write returns
    * @param context compilation state
    * @param emitValue writes the fields of a variant
    */
@@ -35,7 +34,6 @@ export class JsonWriteVariants {
     value: string,
     tag: string,
     sizeVar: string,
-    failReturn: string,
     context: JsonWriteContext,
     emitValue: WriteEmitter,
   ): WritePlan {
@@ -55,14 +53,13 @@ export class JsonWriteVariants {
         entry.type,
         entry,
         lead,
+        value,
         context,
         emitValue,
       )
       const label = `case ${String(entry.index)}:`
       bounds.push(`${label} nb_${tag} = ${helper.bound}(${value}); break`)
-      writes.push(
-        `${label} if (!${helper.write}(${value})) return ${failReturn}; break`,
-      )
+      writes.push(`${label} {`, helper.write, 'break', '}')
     }
 
     return {

@@ -7,6 +7,7 @@ import { BooleanField } from '../../../../field/boolean/index.ts'
 import { BytesField } from '../../../../field/bytes/index.ts'
 import { ChoiceField } from '../../../../field/choice/index.ts'
 import { DateField } from '../../../../field/date/index.ts'
+import { IsoDate } from '../../../../field/date/iso/index.ts'
 import { FlagsField } from '../../../../field/flags/index.ts'
 import { LiteralField } from '../../../../field/literal/index.ts'
 import { NumberField } from '../../../../field/number/index.ts'
@@ -140,8 +141,15 @@ export class XmlReadScalars {
 
     if (field instanceof DateField) {
       const dateParam = `df_${tag}`
+      const isoParam = `iso_${tag}`
       state.bind(dateParam, DateField)
+      state.bind(isoParam, IsoDate)
       return [
+        `let dm_${tag} = at + ${String(IsoDate.length)} < end && bytes[at + ${String(IsoDate.length)}] === 0x3c ? ${isoParam}.read(bytes, at) : NaN`,
+        `if (!Number.isNaN(dm_${tag})) {`,
+        `${value} = new Date(dm_${tag})`,
+        `at += ${String(IsoDate.length)}`,
+        '} else {',
         `const ds_${tag} = at`,
         'while (at < end) {',
         `const db_${tag} = bytes[at]`,
@@ -154,7 +162,8 @@ export class XmlReadScalars {
         `if (dl_${tag} < 20 || dl_${tag} > 27) return null`,
         `${value} = ${dateParam}.parseIso(runtimeBytes.latin1Slice(bytes, ds_${tag}, at))`,
         `if (${value} === null) return null`,
-        `const dm_${tag} = ${value}.getTime()`,
+        `dm_${tag} = ${value}.getTime()`,
+        '}',
         `if (dm_${tag} < ${String(field.minMs)} || dm_${tag} > ${String(field.maxMs)}) return null`,
       ].join('\n')
     }
@@ -215,15 +224,14 @@ export class XmlReadScalars {
           : `if (${value}.length > ${String(field.max)}) return null`
       return [
         `const ys_${tag} = at`,
-        'while (at < end) {',
-        `const yb_${tag} = bytes[at]`,
-        `if (yb_${tag} === 0x3c) break`,
-        `if (yb_${tag} < 0x20 || yb_${tag} > 0x7f) return null`,
-        'at += 1',
-        '}',
-        'if (at >= end) return null',
+        'at = bytes.indexOf(0x3c, at)',
+        'if (at < 0 || at >= end) return null',
         `if (at - ys_${tag} > ${String(longest)}) return null`,
         `try { ${value} = runtimeBytes.fromBase64(runtimeBytes.latin1Slice(bytes, ys_${tag}, at)) } catch { return null }`,
+        `const yp_${tag} = bytes[at - 1] !== 0x3d ? 0 : bytes[at - 2] !== 0x3d ? 1 : 2`,
+        `if (${value}.length !== Math.floor(((at - ys_${tag} - yp_${tag}) * 3) / 4)) {`,
+        `for (let yi_${tag} = ys_${tag}; yi_${tag} < at; yi_${tag}++) if (bytes[yi_${tag}] < 0x20) return null`,
+        '}',
         minCheck,
         maxCheck,
       ]

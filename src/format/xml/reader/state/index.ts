@@ -1,3 +1,4 @@
+import { Nesting } from '../../../nesting/index.ts'
 import type { FieldType } from '../../../../field/base/index.ts'
 import type { TransformField } from '../../../../field/transform/index.ts'
 import type { TreeFields } from '../../../tree/index.ts'
@@ -18,19 +19,9 @@ export class XmlReadState {
   public readonly values: unknown[]
 
   /**
-   * Inner helper declarations for nested schemas
+   * Packets nested inside
    */
-  public readonly helpers: string[]
-
-  /**
-   * Helper function name by nested schema class
-   */
-  private readonly helperNames: Map<unknown, string>
-
-  /**
-   * Counter for unique helper names
-   */
-  private nextHelper: number
+  public readonly nesting: Nesting
 
   /**
    * Plain readers for values with no byte reader
@@ -49,9 +40,7 @@ export class XmlReadState {
   ) {
     this.parameters = parameters
     this.values = values
-    this.helpers = []
-    this.helperNames = new Map<unknown, string>()
-    this.nextHelper = 0
+    this.nesting = new Nesting()
     this.fields = fields
   }
 
@@ -127,31 +116,5 @@ export class XmlReadState {
   public bind(name: string, value: unknown): void {
     this.parameters.push(name)
     this.values.push(value)
-  }
-
-  /**
-   * Compiled helper name already registered for a nested schema, or undefined
-   * @param type nested schema class
-   */
-  public helperFor(type: unknown): string | undefined {
-    return this.helperNames.get(type)
-  }
-
-  /**
-   * Allocates a helper identifier for a nested schema class
-   * @param type nested schema class
-   */
-  public allocateHelper(type: unknown): number {
-    const id = this.nextHelper++
-    this.helperNames.set(type, `rn_${String(id)}`)
-    return id
-  }
-
-  /**
-   * Appends a nested schema helper declaration
-   * @param source function declaration source
-   */
-  public addHelper(source: string): void {
-    this.helpers.push(source)
   }
 }

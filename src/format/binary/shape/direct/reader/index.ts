@@ -1,5 +1,7 @@
 import { DecoderError, type Endian } from '@netifyjs/netify'
 
+import { DoubleWords } from '../../../../double/index.ts'
+import { Nesting } from '../../../../nesting/index.ts'
 import { BinaryTraits } from '../../../../bytes/traits/index.ts'
 import { Compiled } from '../../../../compiled/index.ts'
 import type { FieldType } from '../../../../../field/base/index.ts'
@@ -389,8 +391,12 @@ export class DirectReadCompiler {
     ): string => {
       const cases: string[] = []
       for (const entry of field.entries) {
-        const helper = DirectReadCompiler.emitNestedHelper(entry.type, context)
-        cases.push(`case ${String(entry.index)}: ${value} = ${helper}(); break`)
+        cases.push(
+          `case ${String(entry.index)}: {`,
+          DirectReadCompiler.emitNested(entry.type, value, context),
+          'break',
+          '}',
+        )
       }
 
       return DirectReadCompiler.ruled(
@@ -526,13 +532,12 @@ export class DirectReadCompiler {
         )
       }
 
-      const helper = DirectReadCompiler.emitNestedHelper(field.type, context)
       return DirectReadCompiler.ruled(
         field,
         value,
         tag,
         context,
-        `const ${value} = ${helper}()`,
+        `let ${value}\n${DirectReadCompiler.emitNested(field.type, value, context)}`,
       )
     },
     json: (
@@ -692,13 +697,14 @@ export class DirectReadCompiler {
       JsonField,
     ]
     if (DirectBits.hostLittle) {
-      parameters.push('su32', 'sf32', 'sf64', 'si64', 'su64')
+      parameters.push('su32', 'sf32', 'sf64', 'si64', 'su64', 'doubles')
       values.push(
         DirectBits.scratchU32,
         DirectBits.scratchF32,
         DirectBits.scratchF64,
         DirectBits.scratchI64,
         DirectBits.scratchU64,
+        DoubleWords.scales,
       )
     } else {
       parameters.push('sb', 'sv')
@@ -713,9 +719,7 @@ export class DirectReadCompiler {
       little: endian === 'little',
       parameters,
       values,
-      helpers: [],
-      helperNames: new Map<unknown, string>(),
-      nextHelper: 0,
+      nesting: new Nesting(),
       written: 0,
       budget,
     }
@@ -760,17 +764,14 @@ export class DirectReadCompiler {
       steps.push(`return ${build}`)
     }
 
-    const preamble =
-      context.helpers.length > 0
-        ? ['let at = start', 'let depth = 0', ...context.helpers]
-        : ['let at = start']
+    const preamble = ['let at = start', 'let depth = 0']
     return Compiled.build<DirectRead<P>>(
       parameters,
       values,
       [
         'return function fastRead(bytes, start, end) {',
         ...preamble,
-        ...steps,
+        context.nesting.settle(steps),
         '}',
       ].join('\n'),
     )
@@ -952,21 +953,32 @@ export class DirectReadCompiler {
   }
 
   /**
-   * Emits or reuses a direct byte reader helper for a nested packet class
+   * Statements reading a nested packet
    * @param type nested packet class
+   * @param value variable to fill
    * @param context compilation state
    */
-  private static emitNestedHelper(
+  private static emitNested(
     type: SchemaType<unknown>,
+    value: string,
     context: DirectContext,
   ): string {
-    const existing = context.helperNames.get(type)
-    if (existing !== undefined) return existing
+    return context.nesting.read(type, value, (id: number): readonly string[] =>
+      DirectReadCompiler.nestedSteps(type, id, context),
+    )
+  }
 
-    const helperId = context.nextHelper++
-    const helper = `rn_${String(helperId)}`
-    context.helperNames.set(type, helper)
-
+  /**
+   * Statements reading a nested packet into `made`
+   * @param type nested packet class
+   * @param helperId number its variables carry
+   * @param context compilation state
+   */
+  private static nestedSteps(
+    type: SchemaType<unknown>,
+    helperId: number,
+    context: DirectContext,
+  ): readonly string[] {
     const nestedSchema = type.schema
     const nestedMaker = Packet.maker<unknown>(type)
     const typeParam = `nt_${String(helperId)}`
@@ -1013,18 +1025,15 @@ export class DirectReadCompiler {
       nestedMaker === null
         ? `${typeParam}.from({ ${nestedFields.join(', ')} })`
         : `new ${makerParam}(${nestedArgs.join(', ')})`
-    nestedSteps.push(`const nested = ${build}`)
+    nestedSteps.push(`made = ${build}`)
     if (nestedSchema.rules.length > 0) {
       nestedSteps.push(
-        `const nr = ${schemaParam}.breach(nested)`,
+        `const nr = ${schemaParam}.breach(made)`,
         'if (nr !== null) throw new Failure(nr)',
       )
     }
 
-    nestedSteps.push('depth -= 1', 'return nested')
-    context.helpers.push(
-      [`function ${helper}() {`, ...nestedSteps, '}'].join('\n'),
-    )
-    return helper
+    nestedSteps.push('depth -= 1')
+    return nestedSteps
   }
 }

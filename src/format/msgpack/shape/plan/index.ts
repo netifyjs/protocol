@@ -1,3 +1,4 @@
+import { Nesting } from '../../../nesting/index.ts'
 import type { TreeFields } from '../../../tree/index.ts'
 
 /**
@@ -19,6 +20,11 @@ export class ShapePlan {
    * Inner helper declarations for nested schemas
    */
   public readonly helpers: string[]
+
+  /**
+   * Packets nested inside
+   */
+  public readonly nesting: Nesting
 
   /**
    * Helper function name by nested schema class
@@ -60,6 +66,7 @@ export class ShapePlan {
     this.parameters = parameters
     this.values = values
     this.helpers = []
+    this.nesting = new Nesting()
     this.helperNames = new Map<unknown, string>()
     this.nextHelper = 0
     this.nextConst = 0

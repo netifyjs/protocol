@@ -31,7 +31,6 @@ export class JsonWriteNested {
    * @param value local variable holding it
    * @param tag suffix for helper variables
    * @param sizeVar running size in the bound
-   * @param failReturn what a failed write returns
    * @param context compilation state
    * @param emitValue writes each of its fields
    */
@@ -40,7 +39,6 @@ export class JsonWriteNested {
     value: string,
     tag: string,
     sizeVar: string,
-    failReturn: string,
     context: JsonWriteContext,
     emitValue: WriteEmitter,
   ): WritePlan {
@@ -48,6 +46,7 @@ export class JsonWriteNested {
       type,
       type,
       JsonWriteNested.brace,
+      value,
       context,
       emitValue,
     )
@@ -59,7 +58,7 @@ export class JsonWriteNested {
         `if (nb_${tag} < 0) return -1`,
         `${sizeVar} += nb_${tag}`,
       ],
-      write: [`if (!${helper.write}(${value})) return ${failReturn}`],
+      write: [helper.write],
     }
   }
 
@@ -68,6 +67,7 @@ export class JsonWriteNested {
    * @param type nested packet class
    * @param owner what the functions are kept under
    * @param lead bytes in front of its first field
+   * @param value variable holding it
    * @param context compilation state
    * @param emitValue writes each of its fields
    */
@@ -75,19 +75,36 @@ export class JsonWriteNested {
     type: SchemaType<unknown>,
     owner: unknown,
     lead: Uint8Array,
+    value: string,
     context: JsonWriteContext,
     emitValue: WriteEmitter,
   ): WriteHelper {
-    const known = context.helperNames.get(owner)
-    if (known !== undefined) return known
+    const write = context.nesting.write(
+      owner,
+      value,
+      (id: number): readonly string[] =>
+        JsonWriteNested.steps(type, id, lead, context, emitValue),
+    )
 
+    return { bound: `bn_${String(context.nesting.numberOf(owner))}`, write }
+  }
+
+  /**
+   * Statements writing an object from `packet`, leaving its sizer behind
+   * @param type the packet class inside
+   * @param helperId number its variables carry
+   * @param lead bytes it opens with
+   * @param context compilation state
+   * @param emitValue writes a field
+   */
+  private static steps(
+    type: SchemaType<unknown>,
+    helperId: number,
+    lead: Uint8Array,
+    context: JsonWriteContext,
+    emitValue: WriteEmitter,
+  ): readonly string[] {
     const nestedSchema = type.schema
-    const helperId = context.nextHelper++
-    const boundName = `bn_${String(helperId)}`
-    const writeName = `wn_${String(helperId)}`
-    const helper: WriteHelper = { bound: boundName, write: writeName }
-    context.helperNames.set(owner, helper)
-
     const nestedBoundSteps: string[] = [
       "if (typeof packet !== 'object' || packet === null) return -1",
       `if (depth >= ${String(JsonWire.deepest)}) return -1`,
@@ -131,7 +148,6 @@ export class JsonWriteNested {
           subVar,
           `${subTag}_o`,
           'local',
-          'false',
           context,
         )
 
@@ -160,14 +176,7 @@ export class JsonWriteNested {
           )
         }
       } else {
-        const step = emitValue(
-          subField,
-          subVar,
-          subTag,
-          'local',
-          'false',
-          context,
-        )
+        const step = emitValue(subField, subVar, subTag, 'local', context)
 
         nestedFixed += 1 + rawKeyBytes.length + step.fixed
         if (step.bound.length > 0) {
@@ -188,14 +197,15 @@ export class JsonWriteNested {
 
     nestedBoundSteps.splice(3, 0, `let local = ${String(nestedFixed)}`)
     nestedBoundSteps.push('depth -= 1', 'return local')
-    nestedWriteSteps.push('target[at++] = 0x7d', 'depth -= 1', 'return true')
+    nestedWriteSteps.push('target[at++] = 0x7d', 'depth -= 1')
     context.boundHelpers.push(
-      [`function ${boundName}(packet) {`, ...nestedBoundSteps, '}'].join('\n'),
-    )
-    context.writeHelpers.push(
-      [`function ${writeName}(packet) {`, ...nestedWriteSteps, '}'].join('\n'),
+      [
+        `function bn_${String(helperId)}(packet) {`,
+        ...nestedBoundSteps,
+        '}',
+      ].join('\n'),
     )
 
-    return helper
+    return nestedWriteSteps
   }
 }

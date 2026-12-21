@@ -304,11 +304,69 @@ export class ShapeReaders {
   }
 
   /**
+   * Statements decoding a number held as a string
+   * @param field what the number can be
+   * @param value target variable name
+   * @param tag suffix for helper variables
+   * @param read name of its plain reader
+   */
+  public static emitReadNumberKey(
+    field: NumberField,
+    value: string,
+    tag: string,
+    read: string,
+  ): string {
+    const text = [
+      ShapeReaders.emitSlice(value, tag),
+      `try { ${value} = ${read}(${value}) } catch { return null }`,
+    ]
+    if (field.rules.length > 0) {
+      return [
+        ShapeReaders.emitStringHead(tag),
+        ...text,
+        `at += sl_${tag}`,
+      ].join('\n')
+    }
+
+    return [
+      ShapeReaders.emitStringHead(tag),
+      `${value} = Shape.readWhole(bytes, at, sl_${tag})`,
+      `if (${value} < ${String(Math.max(0, field.min))} || ${value} > ${String(field.max)}) {`,
+      ...text,
+      '}',
+      `at += sl_${tag}`,
+    ].join('\n')
+  }
+
+  /**
    * Statements decoding any MessagePack string into an existing variable
    * @param value target variable name
    * @param tag suffix for helper variables
    */
   public static emitReadRawString(value: string, tag: string): string {
+    return [
+      ShapeReaders.emitStringHead(tag),
+      ShapeReaders.emitSlice(value, tag),
+      `at += sl_${tag}`,
+    ].join('\n')
+  }
+
+  /**
+   * Statement taking a string's text once its length is known
+   * @param value target variable name
+   * @param tag suffix for helper variables
+   */
+  private static emitSlice(value: string, tag: string): string {
+    return Runtime.isBun
+      ? `${value} = sl_${tag} === 0 ? '' : runtimeBytes.utf8Slice(bytes, at, at + sl_${tag})`
+      : `${value} = sl_${tag} === 0 ? '' : sl_${tag} <= 24 ? Shape.readShortString(bytes, at, sl_${tag}) : runtimeBytes.utf8Slice(bytes, at, at + sl_${tag})`
+  }
+
+  /**
+   * Statements reading how long a MessagePack string is
+   * @param tag suffix for helper variables
+   */
+  private static emitStringHead(tag: string): string {
     return [
       'if (at >= end) return null',
       `const sh_${tag} = bytes[at++]`,
@@ -319,10 +377,6 @@ export class ShapeReaders {
       `else if (sh_${tag} === 0xdb) { if (at + 4 > end) return null; sl_${tag} = ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0; at += 4 }`,
       'else return null',
       `if (at + sl_${tag} > end) return null`,
-      Runtime.isBun
-        ? `${value} = sl_${tag} === 0 ? '' : runtimeBytes.utf8Slice(bytes, at, at + sl_${tag})`
-        : `${value} = sl_${tag} === 0 ? '' : sl_${tag} <= 24 ? Shape.readShortString(bytes, at, sl_${tag}) : runtimeBytes.utf8Slice(bytes, at, at + sl_${tag})`,
-      `at += sl_${tag}`,
     ].join('\n')
   }
 

@@ -1,6 +1,6 @@
 import type { Stash } from '../../../stash/index.ts'
+import type { Nesting } from '../../../nesting/index.ts'
 import type { TreeFields } from '../../../tree/index.ts'
-import type { WriteHelper } from '../helper/index.ts'
 
 /**
  * Shared state while compiling a JSON byte writer
@@ -32,21 +32,6 @@ export type JsonWriteContext = {
   readonly writeValues: unknown[]
 
   /**
-   * Write helper declarations for nested schemas
-   */
-  readonly writeHelpers: string[]
-
-  /**
-   * Bound and write helper names by nested schema class
-   */
-  readonly helperNames: Map<unknown, WriteHelper>
-
-  /**
-   * Counter for unique helper names
-   */
-  nextHelper: number
-
-  /**
    * Counter for unique static byte chunk names
    */
   nextChunk: number
@@ -55,6 +40,11 @@ export type JsonWriteContext = {
    * Plain writers for values with no byte writer
    */
   readonly fields: TreeFields
+
+  /**
+   * Packets nested inside
+   */
+  readonly nesting: Nesting
 
   /**
    * Carries values from the bound to the write

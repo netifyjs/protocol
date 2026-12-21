@@ -36,21 +36,18 @@ export class JsonReadVariants {
       const lead = JsonWire.encodeUtf8(
         `{${JSON.stringify(field.tag)}:${JSON.stringify(entry.name)}`,
       )
-      const helper = JsonReadNested.helper(
+      const step = JsonReadNested.read(
         entry.type,
         entry,
         lead,
+        value,
         context,
         emitValue,
       )
 
-      return `if (${JsonWire.emitByteCondition(lead)}) ${value} = ${helper}()`
+      return `if (${JsonWire.emitByteCondition(lead)}) {\n${step}\n}`
     })
 
-    return [
-      cases.join('\nelse '),
-      'else return null',
-      `if (${value} === null) return null`,
-    ].join('\n')
+    return [cases.join('\nelse '), 'else return null'].join('\n')
   }
 }

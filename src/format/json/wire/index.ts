@@ -19,6 +19,21 @@ export class JsonWire {
   public static readonly deepest: number = 256
 
   /**
+   * Longest text written a character at a time
+   */
+  public static readonly shortText: number = 64
+
+  /**
+   * Characters read before looking ahead for the end
+   */
+  public static readonly scannedText: number = 128
+
+  /**
+   * Shortest text parsed whole
+   */
+  public static readonly longText: number = 256
+
+  /**
    * Exact IEEE-754 powers of ten up to 1e15 for decimal float parsing
    */
   public static readonly pow10: readonly number[] = [
@@ -67,6 +82,19 @@ export class JsonWire {
     }
 
     return -1
+  }
+
+  /**
+   * Parses a quoted string, or null
+   * @param text the string with its quotes
+   */
+  public static parseText(text: string): string | null {
+    try {
+      const parsed: unknown = JSON.parse(text)
+      return typeof parsed === 'string' ? parsed : null
+    } catch {
+      return null
+    }
   }
 
   /**

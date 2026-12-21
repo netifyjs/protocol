@@ -1,5 +1,6 @@
 import { Runtime } from '@netifyjs/netify'
 
+import { DoubleWords } from '../../../double/index.ts'
 import { Compiled } from '../../../compiled/index.ts'
 import type { FieldType } from '../../../../field/base/index.ts'
 import { ChoiceField } from '../../../../field/choice/index.ts'
@@ -305,6 +306,7 @@ export class DecodeCompiler {
         'sf64',
         'si64',
         'su64',
+        'doubles',
       ],
       [
         type,
@@ -318,6 +320,7 @@ export class DecodeCompiler {
         ShapeBytes.scratchF64,
         ShapeBytes.scratchI64,
         ShapeBytes.scratchU64,
+        DoubleWords.scales,
       ],
     )
     if (maker !== null) plan.bind('make', maker)
@@ -363,7 +366,7 @@ export class DecodeCompiler {
       steps.push(`return ${build}`)
     }
 
-    const preamble = ['let at = start', 'let depth = 1', ...plan.helpers]
+    const preamble = ['let at = start', 'let depth = 1']
     if (gaps > 0) {
       preamble.push(`let missing = ${String(1 + entries.length)} - count`)
     }
@@ -374,7 +377,7 @@ export class DecodeCompiler {
       [
         'return function read(bytes, start, end, count) {',
         ...preamble,
-        ...steps,
+        plan.nesting.settle(steps),
         '}',
       ].join('\n'),
     )
@@ -516,10 +519,12 @@ export class DecodeCompiler {
     } else if (field.key instanceof NumberField) {
       const keyRead = `rk_${tag}`
       plan.bind(keyRead, plan.fields.keyReader(field.key))
-      keyStep = [
-        ShapeReaders.emitReadRawString(keyVar, `${tag}_mk`),
-        `try { ${keyVar} = ${keyRead}(${keyVar}) } catch { return null }`,
-      ].join('\n')
+      keyStep = ShapeReaders.emitReadNumberKey(
+        field.key,
+        keyVar,
+        `${tag}_mk`,
+        keyRead,
+      )
     } else {
       keyStep = DecodeCompiler.emitValue(field.key, keyVar, `${tag}_mk`, plan)
     }
@@ -575,93 +580,100 @@ export class DecodeCompiler {
     value: string,
     plan: ShapePlan,
   ): string | null {
-    let helper = plan.helperOf(field.type)
-    if (helper === undefined) {
-      const nestedSchema = field.type.schema
-      if (nestedSchema.entries.length > 0xffff) return null
+    if (field.type.schema.entries.length > 0xffff) return null
 
-      const helperId = plan.allocateHelperId()
-      helper = `rn_${String(helperId)}`
-      plan.registerHelper(field.type, helper)
+    return plan.nesting.read(
+      field.type,
+      value,
+      (id: number): readonly string[] =>
+        DecodeCompiler.nestedSteps(field, id, plan),
+    )
+  }
 
-      const nestedMaker = Packet.maker<unknown>(field.type)
-      const typeParam = `nt_${String(helperId)}`
-      const makerParam = `nm_${String(helperId)}`
-      const schemaParam = `ns_${String(helperId)}`
-      plan.bind(typeParam, field.type)
-      if (nestedMaker !== null) plan.bind(makerParam, nestedMaker)
-      if (nestedSchema.rules.length > 0) plan.bind(schemaParam, nestedSchema)
+  /**
+   * Statements reading a nested packet into `made`
+   * @param field nested schema field
+   * @param helperId number its variables carry
+   * @param plan compilation state
+   */
+  private static nestedSteps(
+    field: NestedField<unknown>,
+    helperId: number,
+    plan: ShapePlan,
+  ): readonly string[] {
+    const nestedSchema = field.type.schema
+    const nestedMaker = Packet.maker<unknown>(field.type)
+    const typeParam = `nt_${String(helperId)}`
+    const makerParam = `nm_${String(helperId)}`
+    const schemaParam = `ns_${String(helperId)}`
+    plan.bind(typeParam, field.type)
+    if (nestedMaker !== null) plan.bind(makerParam, nestedMaker)
+    if (nestedSchema.rules.length > 0) plan.bind(schemaParam, nestedSchema)
 
-      const count = nestedSchema.entries.length
-      const gaps = DecodeCompiler.gaps(nestedSchema)
-      const headerCheck =
-        gaps > 0
-          ? [
-              'if (at >= end) return null',
-              'const nh = bytes[at++]',
-              `let missing = ${String(count)}`,
-              'if ((nh & 0xf0) === 0x80) missing -= nh & 0x0f',
-              'else if (nh === 0xde) { if (at + 2 > end) return null; missing -= (bytes[at] << 8) | bytes[at + 1]; at += 2 }',
-              'else return null',
-            ].join('\n')
-          : count <= 15
-            ? `if (at >= end || bytes[at] !== ${String(0x80 | count)}) return null\nat += 1`
-            : `if (at + 3 > end || bytes[at] !== 0xde || bytes[at + 1] !== ${String((count >>> 8) & 0xff)} || bytes[at + 2] !== ${String(count & 0xff)}) return null\nat += 3`
-      const nestedSteps: string[] = [
-        `if (depth >= ${String(ShapeBytes.deepest)}) return null`,
-        headerCheck,
-        'depth += 1',
-      ]
-      const nestedFields: string[] = []
-      const nestedArgs: string[] = []
-      for (let index = 0; index < count; index++) {
-        const entry = nestedSchema.entries[index]
-        if (entry === undefined) continue
+    const count = nestedSchema.entries.length
+    const gaps = DecodeCompiler.gaps(nestedSchema)
+    const headerCheck =
+      gaps > 0
+        ? [
+            'if (at >= end) return null',
+            'const nh = bytes[at++]',
+            `let missing = ${String(count)}`,
+            'if ((nh & 0xf0) === 0x80) missing -= nh & 0x0f',
+            'else if (nh === 0xde) { if (at + 2 > end) return null; missing -= (bytes[at] << 8) | bytes[at + 1]; at += 2 }',
+            'else return null',
+          ].join('\n')
+        : count <= 15
+          ? `if (at >= end || bytes[at] !== ${String(0x80 | count)}) return null\nat += 1`
+          : `if (at + 3 > end || bytes[at] !== 0xde || bytes[at + 1] !== ${String((count >>> 8) & 0xff)} || bytes[at + 2] !== ${String(count & 0xff)}) return null\nat += 3`
+    const nestedSteps: string[] = [
+      `if (depth >= ${String(ShapeBytes.deepest)}) return null`,
+      headerCheck,
+      'depth += 1',
+    ]
+    const nestedFields: string[] = []
+    const nestedArgs: string[] = []
+    for (let index = 0; index < count; index++) {
+      const entry = nestedSchema.entries[index]
+      if (entry === undefined) continue
 
-        const encodedKey = ShapeBytes.encodeName(entry.name)
-        const fieldVar = `nv_${String(helperId)}_${String(index)}`
-        const step = DecodeCompiler.emitValue(
-          entry.field,
-          fieldVar,
-          `n${String(helperId)}_${String(index)}`,
-          plan,
-        )
-        nestedSteps.push(
-          DecodeCompiler.emitEntry(
-            entry.field,
-            encodedKey,
-            fieldVar,
-            step,
-            'missing',
-          ),
-        )
-        nestedFields.push(`${Compiled.key(entry.name)}: ${fieldVar}`)
-        nestedArgs.push(fieldVar)
-      }
-
-      if (gaps > 0) nestedSteps.push('if (missing !== 0) return null')
-
-      const build =
-        nestedMaker === null
-          ? `${typeParam}.from({ ${nestedFields.join(', ')} })`
-          : `new ${makerParam}(${nestedArgs.join(', ')})`
-      if (nestedSchema.rules.length > 0) {
-        nestedSteps.push(
-          'depth -= 1',
-          `const nested = ${build}`,
-          `if (${schemaParam}.breach(nested) !== null) return null`,
-          'return nested',
-        )
-      } else {
-        nestedSteps.push('depth -= 1', `return ${build}`)
-      }
-
-      plan.pushHelper(
-        [`function ${helper}() {`, ...nestedSteps, '}'].join('\n'),
+      const encodedKey = ShapeBytes.encodeName(entry.name)
+      const fieldVar = `nv_${String(helperId)}_${String(index)}`
+      const step = DecodeCompiler.emitValue(
+        entry.field,
+        fieldVar,
+        `n${String(helperId)}_${String(index)}`,
+        plan,
       )
+      nestedSteps.push(
+        DecodeCompiler.emitEntry(
+          entry.field,
+          encodedKey,
+          fieldVar,
+          step,
+          'missing',
+        ),
+      )
+      nestedFields.push(`${Compiled.key(entry.name)}: ${fieldVar}`)
+      nestedArgs.push(fieldVar)
     }
 
-    return `${value} = ${helper}()\nif (${value} === null) return null`
+    if (gaps > 0) nestedSteps.push('if (missing !== 0) return null')
+
+    const build =
+      nestedMaker === null
+        ? `${typeParam}.from({ ${nestedFields.join(', ')} })`
+        : `new ${makerParam}(${nestedArgs.join(', ')})`
+    if (nestedSchema.rules.length > 0) {
+      nestedSteps.push(
+        'depth -= 1',
+        `made = ${build}`,
+        `if (${schemaParam}.breach(made) !== null) return null`,
+      )
+    } else {
+      nestedSteps.push('depth -= 1', `made = ${build}`)
+    }
+
+    return nestedSteps
   }
 
   /**
@@ -675,155 +687,158 @@ export class DecodeCompiler {
     value: string,
     plan: ShapePlan,
   ): string | null {
-    let helper = plan.helperOf(field)
-    if (helper === undefined) {
-      if (!ShapeBytes.tagged(field)) return null
+    const tagBytes = ShapeBytes.tagBytes(field)
+    if (tagBytes === null) return null
 
-      const tagBytes = ShapeBytes.encodeKey(field.tag)
-      if (tagBytes === null) return null
+    return plan.nesting.read(field, value, (id: number): readonly string[] =>
+      DecodeCompiler.variantSteps(field, tagBytes, id, plan),
+    )
+  }
 
-      const helperId = plan.allocateHelperId()
-      helper = `rd_${String(helperId)}`
-      plan.registerHelper(field, helper)
+  /**
+   * Statements reading a discriminated union into `made`
+   * @param field discriminated union field
+   * @param tagBytes its tag as key bytes
+   * @param helperId number its variables carry
+   * @param plan compilation state
+   */
+  private static variantSteps(
+    field: DiscriminatedField<DiscriminatedVariants>,
+    tagBytes: Uint8Array,
+    helperId: number,
+    plan: ShapePlan,
+  ): readonly string[] {
+    const helperSteps: string[] = [
+      `if (depth >= ${String(ShapeBytes.deepest)}) return null`,
+      'if (at >= end) return null',
+      'const dh = bytes[at++]',
+      'let dc',
+      'if (dh >= 0x81 && dh <= 0x8f) dc = dh & 0x0f',
+      'else if (dh === 0xde) { if (at + 2 > end) return null; dc = (bytes[at] << 8) | bytes[at + 1]; at += 2 }',
+      'else return null',
+      ShapeReaders.emitKeyMatch(tagBytes),
+      'if (at >= end) return null',
+      'const nh = bytes[at++]',
+      'if ((nh & 0xe0) !== 0xa0) return null',
+      'const nl = nh & 0x1f',
+      'if (at + nl > end) return null',
+    ]
 
-      const helperSteps: string[] = [
-        `if (depth >= ${String(ShapeBytes.deepest)}) return null`,
-        'if (at >= end) return null',
-        'const dh = bytes[at++]',
-        'let dc',
-        'if (dh >= 0x81 && dh <= 0x8f) dc = dh & 0x0f',
-        'else if (dh === 0xde) { if (at + 2 > end) return null; dc = (bytes[at] << 8) | bytes[at + 1]; at += 2 }',
-        'else return null',
-        ShapeReaders.emitKeyMatch(tagBytes),
-        'if (at >= end) return null',
-        'const nh = bytes[at++]',
-        'if ((nh & 0xe0) !== 0xa0) return null',
-        'const nl = nh & 0x1f',
-        'if (at + nl > end) return null',
-      ]
-
-      const directMatch = field.entries.length <= 12
-      if (!directMatch) {
-        helperSteps.push(
-          Runtime.isBun
-            ? "const dn = nl === 0 ? '' : runtimeBytes.utf8Slice(bytes, at, at + nl)"
-            : "const dn = nl === 0 ? '' : nl <= 24 ? Shape.readShortString(bytes, at, nl) : runtimeBytes.utf8Slice(bytes, at, at + nl)",
-          'at += nl',
-          'switch (dn) {',
-        )
-      }
-
-      for (
-        let variantIndex = 0;
-        variantIndex < field.entries.length;
-        variantIndex++
-      ) {
-        const variant = field.entries[variantIndex]
-        if (variant === undefined) return null
-
-        const nameBytes = ShapeBytes.encodeKey(variant.name)
-        const variantSchema = variant.type.schema
-        const variantEntries = variantSchema.entries
-        const total = 1 + variantEntries.length
-        if (nameBytes === null || total > 0xffff) return null
-
-        const variantMaker = Packet.maker<unknown>(variant.type)
-        const typeParam = `rdt_${String(helperId)}_${String(variantIndex)}`
-        const makerParam = `rdm_${String(helperId)}_${String(variantIndex)}`
-        const schemaParam = `rds_${String(helperId)}_${String(variantIndex)}`
-        plan.bind(typeParam, variant.type)
-        if (variantMaker !== null) plan.bind(makerParam, variantMaker)
-        if (variantSchema.rules.length > 0)
-          plan.bind(schemaParam, variantSchema)
-
-        const gaps = DecodeCompiler.gaps(variantSchema)
-        const counts = gaps > 0 ? '<=' : '==='
-        const variantSteps: string[] = []
-        if (gaps > 0) variantSteps.push(`let missing = ${String(total)} - dc`)
-
-        if (directMatch) {
-          const rawNameLen = nameBytes.length - 1
-          const checks = [
-            `dc ${counts} ${String(total)}`,
-            `nl === ${String(rawNameLen)}`,
-          ]
-          for (let byteIndex = 0; byteIndex < rawNameLen; byteIndex++) {
-            checks.push(
-              `bytes[at + ${String(byteIndex)}] === ${String(nameBytes[byteIndex + 1] ?? 0)}`,
-            )
-          }
-
-          helperSteps.push(
-            `${variantIndex === 0 ? 'if' : 'else if'} (${checks.join(' && ')}) {`,
-            `at += ${String(rawNameLen)}`,
-            'depth += 1',
-          )
-        } else {
-          helperSteps.push(
-            `case ${Compiled.key(variant.name)}: {`,
-            `if (!(dc ${counts} ${String(total)})) return null`,
-            'depth += 1',
-          )
-        }
-
-        const variantFields: string[] = []
-        const variantArgs: string[] = []
-        for (let index = 0; index < variantEntries.length; index++) {
-          const entry = variantEntries[index]
-          if (entry === undefined) continue
-
-          const encodedKey = ShapeBytes.encodeName(entry.name)
-          const fieldVar = `dv_${String(helperId)}_${String(variantIndex)}_${String(index)}`
-          const step = DecodeCompiler.emitValue(
-            entry.field,
-            fieldVar,
-            `d${String(helperId)}_${String(variantIndex)}_${String(index)}`,
-            plan,
-          )
-          variantSteps.push(
-            DecodeCompiler.emitEntry(
-              entry.field,
-              encodedKey,
-              fieldVar,
-              step,
-              'missing',
-            ),
-          )
-          variantFields.push(`${Compiled.key(entry.name)}: ${fieldVar}`)
-          variantArgs.push(fieldVar)
-        }
-
-        if (gaps > 0) variantSteps.push('if (missing !== 0) return null')
-
-        const build =
-          variantMaker === null
-            ? `${typeParam}.from({ ${variantFields.join(', ')} })`
-            : `new ${makerParam}(${variantArgs.join(', ')})`
-        if (variantSchema.rules.length > 0) {
-          variantSteps.push(
-            'depth -= 1',
-            `const built = ${build}`,
-            `if (${schemaParam}.breach(built) !== null) return null`,
-            'return built',
-          )
-        } else {
-          variantSteps.push('depth -= 1', `return ${build}`)
-        }
-
-        helperSteps.push(...variantSteps, '}')
-      }
-
-      if (!directMatch) {
-        helperSteps.push('default: return null', '}')
-      } else {
-        helperSteps.push('return null')
-      }
-
-      plan.pushHelper(
-        [`function ${helper}() {`, ...helperSteps, '}'].join('\n'),
+    const directMatch = field.entries.length <= 12
+    if (!directMatch) {
+      helperSteps.push(
+        Runtime.isBun
+          ? "const dn = nl === 0 ? '' : runtimeBytes.utf8Slice(bytes, at, at + nl)"
+          : "const dn = nl === 0 ? '' : nl <= 24 ? Shape.readShortString(bytes, at, nl) : runtimeBytes.utf8Slice(bytes, at, at + nl)",
+        'at += nl',
+        'switch (dn) {',
       )
     }
 
-    return `${value} = ${helper}()\nif (${value} === null) return null`
+    for (
+      let variantIndex = 0;
+      variantIndex < field.entries.length;
+      variantIndex++
+    ) {
+      const variant = field.entries[variantIndex]
+      if (variant === undefined) continue
+
+      const nameBytes = ShapeBytes.encodeKey(variant.name)
+      const variantSchema = variant.type.schema
+      const variantEntries = variantSchema.entries
+      const total = 1 + variantEntries.length
+      if (nameBytes === null) continue
+
+      const variantMaker = Packet.maker<unknown>(variant.type)
+      const typeParam = `rdt_${String(helperId)}_${String(variantIndex)}`
+      const makerParam = `rdm_${String(helperId)}_${String(variantIndex)}`
+      const schemaParam = `rds_${String(helperId)}_${String(variantIndex)}`
+      plan.bind(typeParam, variant.type)
+      if (variantMaker !== null) plan.bind(makerParam, variantMaker)
+      if (variantSchema.rules.length > 0) plan.bind(schemaParam, variantSchema)
+
+      const gaps = DecodeCompiler.gaps(variantSchema)
+      const counts = gaps > 0 ? '<=' : '==='
+      const variantSteps: string[] = []
+      if (gaps > 0) variantSteps.push(`let missing = ${String(total)} - dc`)
+
+      if (directMatch) {
+        const rawNameLen = nameBytes.length - 1
+        const checks = [
+          `dc ${counts} ${String(total)}`,
+          `nl === ${String(rawNameLen)}`,
+        ]
+        for (let byteIndex = 0; byteIndex < rawNameLen; byteIndex++) {
+          checks.push(
+            `bytes[at + ${String(byteIndex)}] === ${String(nameBytes[byteIndex + 1] ?? 0)}`,
+          )
+        }
+
+        helperSteps.push(
+          `${variantIndex === 0 ? 'if' : 'else if'} (${checks.join(' && ')}) {`,
+          `at += ${String(rawNameLen)}`,
+          'depth += 1',
+        )
+      } else {
+        helperSteps.push(
+          `case ${Compiled.key(variant.name)}: {`,
+          `if (!(dc ${counts} ${String(total)})) return null`,
+          'depth += 1',
+        )
+      }
+
+      const variantFields: string[] = []
+      const variantArgs: string[] = []
+      for (let index = 0; index < variantEntries.length; index++) {
+        const entry = variantEntries[index]
+        if (entry === undefined) continue
+
+        const encodedKey = ShapeBytes.encodeName(entry.name)
+        const fieldVar = `dv_${String(helperId)}_${String(variantIndex)}_${String(index)}`
+        const step = DecodeCompiler.emitValue(
+          entry.field,
+          fieldVar,
+          `d${String(helperId)}_${String(variantIndex)}_${String(index)}`,
+          plan,
+        )
+        variantSteps.push(
+          DecodeCompiler.emitEntry(
+            entry.field,
+            encodedKey,
+            fieldVar,
+            step,
+            'missing',
+          ),
+        )
+        variantFields.push(`${Compiled.key(entry.name)}: ${fieldVar}`)
+        variantArgs.push(fieldVar)
+      }
+
+      if (gaps > 0) variantSteps.push('if (missing !== 0) return null')
+
+      const build =
+        variantMaker === null
+          ? `${typeParam}.from({ ${variantFields.join(', ')} })`
+          : `new ${makerParam}(${variantArgs.join(', ')})`
+      if (variantSchema.rules.length > 0) {
+        variantSteps.push(
+          'depth -= 1',
+          `made = ${build}`,
+          `if (${schemaParam}.breach(made) !== null) return null`,
+        )
+      } else {
+        variantSteps.push('depth -= 1', `made = ${build}`)
+      }
+
+      helperSteps.push(...variantSteps, ...(directMatch ? [] : ['break']), '}')
+    }
+
+    if (!directMatch) {
+      helperSteps.push('default: return null', '}')
+    } else {
+      helperSteps.push('else return null')
+    }
+
+    return helperSteps
   }
 }

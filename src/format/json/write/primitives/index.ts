@@ -5,6 +5,7 @@ import { BooleanField } from '../../../../field/boolean/index.ts'
 import { BytesField } from '../../../../field/bytes/index.ts'
 import { ChoiceField } from '../../../../field/choice/index.ts'
 import { DateField } from '../../../../field/date/index.ts'
+import { IsoDate } from '../../../../field/date/iso/index.ts'
 import { FlagsField } from '../../../../field/flags/index.ts'
 import { LiteralField } from '../../../../field/literal/index.ts'
 import { NumberField } from '../../../../field/number/index.ts'
@@ -51,7 +52,6 @@ export class JsonWritePrimitives {
    * @param value local variable holding the value
    * @param tag suffix for helper variables
    * @param sizeVar accumulator variable name for bound steps
-   * @param failReturn expression returned on escape fallback
    * @param context compilation state
    */
   public static emit(
@@ -59,7 +59,6 @@ export class JsonWritePrimitives {
     value: string,
     tag: string,
     sizeVar: string,
-    failReturn: string,
     context: JsonWriteContext,
   ): WritePlan | null {
     const fieldName = `f_${tag}`
@@ -178,22 +177,23 @@ export class JsonWritePrimitives {
           'target[at++] = 0x22',
           `const sl_${tag} = ${value}.length`,
           `if (sl_${tag} > 0) {`,
-          `if (sl_${tag} <= 256) {`,
+          `if (sl_${tag} <= ${String(JsonWire.shortText)}) {`,
           `const as_${tag} = at`,
           `let ac_${tag} = true`,
           `for (let i_${tag} = 0; i_${tag} < sl_${tag}; i_${tag}++) {`,
           `const c_${tag} = ${value}.charCodeAt(i_${tag})`,
-          `if (c_${tag} < 0x20 || c_${tag} === 0x22 || c_${tag} === 0x5c) return ${failReturn}`,
+          `if (c_${tag} < 0x20 || c_${tag} === 0x22 || c_${tag} === 0x5c) return -1`,
           `if (c_${tag} >= 0x80) { ac_${tag} = false; at = as_${tag}; break }`,
           `target[at++] = c_${tag}`,
           '}',
           `if (!ac_${tag}) {`,
-          `if (!plainText.test(${value})) return ${failReturn}`,
+          `if (!plainText.test(${value})) return -1`,
           `at += runtimeBytes.utf8Write(target, ${value}, at, 3 * sl_${tag})`,
           '}',
           '} else {',
-          `if (!plainText.test(${value})) return ${failReturn}`,
-          `at += runtimeBytes.utf8Write(target, ${value}, at, 3 * sl_${tag})`,
+          `const js_${tag} = JSON.stringify(${value})`,
+          `if (js_${tag}.length !== sl_${tag} + 2) return -1`,
+          `at += runtimeBytes.utf8Write(target, js_${tag}, at - 1, 3 * sl_${tag} + 2) - 2`,
           '}',
           '}',
           'target[at++] = 0x22',
@@ -229,6 +229,9 @@ export class JsonWritePrimitives {
     }
 
     if (field instanceof DateField) {
+      const isoParam = `iso_${tag}`
+      context.writeParameters.push(isoParam)
+      context.writeValues.push(IsoDate)
       return {
         fixed: 29,
         bound: [],
@@ -237,9 +240,8 @@ export class JsonWritePrimitives {
           `const dm_${tag} = ${value}.getTime()`,
           `if (!Number.isFinite(dm_${tag})) throw new Failure('Date is invalid')`,
           `if (dm_${tag} < ${String(field.minMs)} || dm_${tag} > ${String(field.maxMs)}) throw new Failure('Date is out of range')`,
-          `const ds_${tag} = ${value}.toISOString()`,
           'target[at++] = 0x22',
-          `for (let di_${tag} = 0; di_${tag} < ds_${tag}.length; di_${tag}++) target[at++] = ds_${tag}.charCodeAt(di_${tag})`,
+          `at = ${isoParam}.write(target, at, ${value})`,
           'target[at++] = 0x22',
         ],
       }

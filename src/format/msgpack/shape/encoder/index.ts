@@ -351,10 +351,7 @@ export class EncodeCompiler {
 
     steps.push('return at - offset')
 
-    const preamble =
-      plan.helpers.length > 0
-        ? ['let at = offset', 'let depth = 0', ...plan.helpers]
-        : ['let at = offset']
+    const preamble = ['let at = offset', 'let depth = 0']
     if (plan.stashes) {
       plan.bind('held', stash)
       preamble.push(
@@ -370,7 +367,7 @@ export class EncodeCompiler {
       [
         'return function write(packet, target, offset) {',
         ...preamble,
-        ...steps,
+        plan.nesting.settle(steps),
         '}',
       ].join('\n'),
     )
@@ -437,67 +434,75 @@ export class EncodeCompiler {
     value: string,
     plan: ShapePlan,
   ): string | null {
-    let helper = plan.helperOf(field.type)
-    if (helper === undefined) {
-      const nestedSchema = field.type.schema
-      const count = nestedSchema.entries.length
-      if (count > 0xffff) return null
+    if (field.type.schema.entries.length > 0xffff) return null
 
-      const helperId = plan.allocateHelperId()
-      helper = `wn_${String(helperId)}`
-      plan.registerHelper(field.type, helper)
+    return plan.nesting.write(
+      field.type,
+      value,
+      (id: number): readonly string[] =>
+        EncodeCompiler.nestedSteps(field, id, plan),
+    )
+  }
 
-      const nestedSteps: string[] = [
-        "if (typeof packet !== 'object' || packet === null) throw new Failure('Packet is invalid')",
-        `if (depth >= ${String(ShapeBytes.deepest)}) throw new Failure('Value is too deep')`,
-        'depth += 1',
-      ]
-      if (nestedSchema.rules.length > 0) {
-        const schemaParam = `ns_${String(helperId)}`
-        plan.bind(schemaParam, nestedSchema)
-        nestedSteps.push(
-          `const nr = ${schemaParam}.breach(packet)`,
-          'if (nr !== null) throw new Failure(nr)',
-        )
-      }
-
-      if (count <= 15) {
-        nestedSteps.push(`target[at++] = ${String(0x80 | count)}`)
-      } else {
-        nestedSteps.push(
-          'target[at++] = 0xde',
-          `target[at++] = ${String((count >>> 8) & 0xff)}`,
-          `target[at++] = ${String(count & 0xff)}`,
-        )
-      }
-
-      for (let index = 0; index < count; index++) {
-        const entry = nestedSchema.entries[index]
-        if (entry === undefined) continue
-
-        const encodedKey = ShapeBytes.encodeName(entry.name)
-        const subKey = Compiled.key(entry.name)
-        const subVar = `nv_${String(helperId)}_${String(index)}`
-        const step = EncodeCompiler.emitValue(
-          entry.field,
-          subVar,
-          `n${String(helperId)}_${String(index)}`,
-          plan,
-        )
-        nestedSteps.push(
-          `const ${subVar} = packet[${subKey}]`,
-          ...ShapeWriters.emitCopy(encodedKey, plan),
-          step,
-        )
-      }
-
-      nestedSteps.push('depth -= 1')
-      plan.pushHelper(
-        [`function ${helper}(packet) {`, ...nestedSteps, '}'].join('\n'),
+  /**
+   * Statements writing a nested packet from `packet`
+   * @param field nested schema field
+   * @param helperId number its variables carry
+   * @param plan compilation state
+   */
+  private static nestedSteps(
+    field: NestedField<unknown>,
+    helperId: number,
+    plan: ShapePlan,
+  ): readonly string[] {
+    const nestedSchema = field.type.schema
+    const count = nestedSchema.entries.length
+    const nestedSteps: string[] = [
+      "if (typeof packet !== 'object' || packet === null) throw new Failure('Packet is invalid')",
+      `if (depth >= ${String(ShapeBytes.deepest)}) throw new Failure('Value is too deep')`,
+      'depth += 1',
+    ]
+    if (nestedSchema.rules.length > 0) {
+      const schemaParam = `ns_${String(helperId)}`
+      plan.bind(schemaParam, nestedSchema)
+      nestedSteps.push(
+        `const nr = ${schemaParam}.breach(packet)`,
+        'if (nr !== null) throw new Failure(nr)',
       )
     }
 
-    return `${helper}(${value})`
+    if (count <= 15) {
+      nestedSteps.push(`target[at++] = ${String(0x80 | count)}`)
+    } else {
+      nestedSteps.push(
+        'target[at++] = 0xde',
+        `target[at++] = ${String((count >>> 8) & 0xff)}`,
+        `target[at++] = ${String(count & 0xff)}`,
+      )
+    }
+
+    for (let index = 0; index < count; index++) {
+      const entry = nestedSchema.entries[index]
+      if (entry === undefined) continue
+
+      const encodedKey = ShapeBytes.encodeName(entry.name)
+      const subKey = Compiled.key(entry.name)
+      const subVar = `nv_${String(helperId)}_${String(index)}`
+      const step = EncodeCompiler.emitValue(
+        entry.field,
+        subVar,
+        `n${String(helperId)}_${String(index)}`,
+        plan,
+      )
+      nestedSteps.push(
+        `const ${subVar} = packet[${subKey}]`,
+        ...ShapeWriters.emitCopy(encodedKey, plan),
+        step,
+      )
+    }
+
+    nestedSteps.push('depth -= 1')
+    return nestedSteps
   }
 
   /**
@@ -511,89 +516,94 @@ export class EncodeCompiler {
     value: string,
     plan: ShapePlan,
   ): string | null {
-    let helper = plan.helperOf(field)
-    if (helper === undefined) {
-      if (!ShapeBytes.tagged(field)) return null
+    const tagBytes = ShapeBytes.tagBytes(field)
+    if (tagBytes === null) return null
 
-      const tagBytes = ShapeBytes.encodeKey(field.tag)
-      if (tagBytes === null) return null
+    return plan.nesting.write(field, value, (id: number): readonly string[] =>
+      EncodeCompiler.variantSteps(field, tagBytes, id, plan),
+    )
+  }
 
-      const helperId = plan.allocateHelperId()
-      helper = `wd_${String(helperId)}`
-      plan.registerHelper(field, helper)
+  /**
+   * Statements writing a discriminated union from `packet`
+   * @param field discriminated union field
+   * @param tagBytes its tag as key bytes
+   * @param helperId number its variables carry
+   * @param plan compilation state
+   */
+  private static variantSteps(
+    field: DiscriminatedField<DiscriminatedVariants>,
+    tagBytes: Uint8Array,
+    helperId: number,
+    plan: ShapePlan,
+  ): readonly string[] {
+    const helperSteps: string[] = [
+      "if (typeof packet !== 'object' || packet === null) throw new Failure('Variant is unknown')",
+      `if (depth >= ${String(ShapeBytes.deepest)}) throw new Failure('Value is too deep')`,
+      'depth += 1',
+      'switch (packet.constructor) {',
+    ]
+    for (
+      let variantIndex = 0;
+      variantIndex < field.entries.length;
+      variantIndex++
+    ) {
+      const variant = field.entries[variantIndex]
+      if (variant === undefined) continue
 
-      const helperSteps: string[] = [
-        "if (typeof packet !== 'object' || packet === null) throw new Failure('Variant is unknown')",
-        `if (depth >= ${String(ShapeBytes.deepest)}) throw new Failure('Value is too deep')`,
-        'depth += 1',
-        'switch (packet.constructor) {',
-      ]
-      for (
-        let variantIndex = 0;
-        variantIndex < field.entries.length;
-        variantIndex++
-      ) {
-        const variant = field.entries[variantIndex]
-        if (variant === undefined) return null
+      const nameBytes = ShapeBytes.encodeKey(variant.name)
+      const variantSchema = variant.type.schema
+      const variantEntries = variantSchema.entries
+      const total = 1 + variantEntries.length
+      if (nameBytes === null) continue
 
-        const nameBytes = ShapeBytes.encodeKey(variant.name)
-        const variantSchema = variant.type.schema
-        const variantEntries = variantSchema.entries
-        const total = 1 + variantEntries.length
-        if (nameBytes === null || total > 0xffff) return null
+      const typeParam = `wdt_${String(helperId)}_${String(variantIndex)}`
+      plan.bind(typeParam, variant.type)
 
-        const typeParam = `wdt_${String(helperId)}_${String(variantIndex)}`
-        plan.bind(typeParam, variant.type)
-
-        const mapHeader =
-          total <= 15
-            ? Uint8Array.of(0x80 | total)
-            : Uint8Array.of(0xde, total >>> 8, total & 0xff)
-        const variantHead = ShapeBytes.join([mapHeader, tagBytes, nameBytes])
-        const variantSteps: string[] = []
-        if (variantSchema.rules.length > 0) {
-          const schemaParam = `wds_${String(helperId)}_${String(variantIndex)}`
-          plan.bind(schemaParam, variantSchema)
-          variantSteps.push(
-            `const dr = ${schemaParam}.breach(packet)`,
-            'if (dr !== null) throw new Failure(dr)',
-          )
-        }
-
-        variantSteps.push(...ShapeWriters.emitCopy(variantHead, plan))
-        for (let index = 0; index < variantEntries.length; index++) {
-          const entry = variantEntries[index]
-          if (entry === undefined) continue
-
-          const encodedKey = ShapeBytes.encodeName(entry.name)
-          const subKey = Compiled.key(entry.name)
-          const subVar = `dv_${String(helperId)}_${String(variantIndex)}_${String(index)}`
-          const step = EncodeCompiler.emitValue(
-            entry.field,
-            subVar,
-            `d${String(helperId)}_${String(variantIndex)}_${String(index)}`,
-            plan,
-          )
-          variantSteps.push(
-            `const ${subVar} = packet[${subKey}]`,
-            ...ShapeWriters.emitCopy(encodedKey, plan),
-            step,
-          )
-        }
-
-        helperSteps.push(`case ${typeParam}: {`, ...variantSteps, 'break', '}')
+      const mapHeader =
+        total <= 15
+          ? Uint8Array.of(0x80 | total)
+          : Uint8Array.of(0xde, total >>> 8, total & 0xff)
+      const variantHead = ShapeBytes.join([mapHeader, tagBytes, nameBytes])
+      const variantSteps: string[] = []
+      if (variantSchema.rules.length > 0) {
+        const schemaParam = `wds_${String(helperId)}_${String(variantIndex)}`
+        plan.bind(schemaParam, variantSchema)
+        variantSteps.push(
+          `const dr = ${schemaParam}.breach(packet)`,
+          'if (dr !== null) throw new Failure(dr)',
+        )
       }
 
-      helperSteps.push(
-        "default: throw new Failure('Variant is unknown')",
-        '}',
-        'depth -= 1',
-      )
-      plan.pushHelper(
-        [`function ${helper}(packet) {`, ...helperSteps, '}'].join('\n'),
-      )
+      variantSteps.push(...ShapeWriters.emitCopy(variantHead, plan))
+      for (let index = 0; index < variantEntries.length; index++) {
+        const entry = variantEntries[index]
+        if (entry === undefined) continue
+
+        const encodedKey = ShapeBytes.encodeName(entry.name)
+        const subKey = Compiled.key(entry.name)
+        const subVar = `dv_${String(helperId)}_${String(variantIndex)}_${String(index)}`
+        const step = EncodeCompiler.emitValue(
+          entry.field,
+          subVar,
+          `d${String(helperId)}_${String(variantIndex)}_${String(index)}`,
+          plan,
+        )
+        variantSteps.push(
+          `const ${subVar} = packet[${subKey}]`,
+          ...ShapeWriters.emitCopy(encodedKey, plan),
+          step,
+        )
+      }
+
+      helperSteps.push(`case ${typeParam}: {`, ...variantSteps, 'break', '}')
     }
 
-    return `${helper}(${value})`
+    helperSteps.push(
+      "default: throw new Failure('Variant is unknown')",
+      '}',
+      'depth -= 1',
+    )
+    return helperSteps
   }
 }

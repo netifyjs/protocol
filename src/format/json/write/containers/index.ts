@@ -43,7 +43,6 @@ export class JsonWriteContainers {
    * @param value variable it goes through
    * @param tag suffix for helper variables
    * @param sizeVar variable adding up the size
-   * @param failReturn expression returned on a fallback
    * @param context compilation state
    */
   private static readonly leaf = (
@@ -51,16 +50,15 @@ export class JsonWriteContainers {
     value: string,
     tag: string,
     sizeVar: string,
-    failReturn: string,
     context: JsonWriteContext,
   ): WritePlan | null =>
-    JsonWritePrimitives.emit(field, value, tag, sizeVar, failReturn, context)
+    JsonWritePrimitives.emit(field, value, tag, sizeVar, context)
 
   /**
    * How every family is written
    */
   private static readonly table: FamilyTable<
-    [string, string, string, string, JsonWriteContext, WriteEmitter],
+    [string, string, string, JsonWriteContext, WriteEmitter],
     WritePlan | null
   > = {
     number: JsonWriteContainers.leaf,
@@ -79,20 +77,12 @@ export class JsonWriteContainers {
       value: string,
       tag: string,
       sizeVar: string,
-      failReturn: string,
       context: JsonWriteContext,
       emitValue: WriteEmitter,
     ): WritePlan | null => {
       const fieldName = `f_${tag}`
       const itemVar = `li_${tag}`
-      const inner = emitValue(
-        field.item,
-        itemVar,
-        `${tag}_l`,
-        sizeVar,
-        failReturn,
-        context,
-      )
+      const inner = emitValue(field.item, itemVar, `${tag}_l`, sizeVar, context)
 
       context.writeParameters.push(fieldName)
       context.writeValues.push(field)
@@ -135,20 +125,12 @@ export class JsonWriteContainers {
       value: string,
       tag: string,
       sizeVar: string,
-      failReturn: string,
       context: JsonWriteContext,
       emitValue: WriteEmitter,
     ): WritePlan | null => {
       const fieldName = `f_${tag}`
       const itemVar = `si_${tag}`
-      const inner = emitValue(
-        field.item,
-        itemVar,
-        `${tag}_s`,
-        sizeVar,
-        failReturn,
-        context,
-      )
+      const inner = emitValue(field.item, itemVar, `${tag}_s`, sizeVar, context)
 
       context.writeParameters.push(fieldName)
       context.writeValues.push(field)
@@ -190,7 +172,6 @@ export class JsonWriteContainers {
       value: string,
       tag: string,
       sizeVar: string,
-      failReturn: string,
       context: JsonWriteContext,
       emitValue: WriteEmitter,
     ): WritePlan | null => {
@@ -212,7 +193,6 @@ export class JsonWriteContainers {
           itemVar,
           `${tag}_t${String(index)}`,
           sizeVar,
-          failReturn,
           context,
         )
 
@@ -243,7 +223,6 @@ export class JsonWriteContainers {
       value: string,
       tag: string,
       sizeVar: string,
-      failReturn: string,
       context: JsonWriteContext,
       emitValue: WriteEmitter,
     ): WritePlan | null => {
@@ -254,7 +233,6 @@ export class JsonWriteContainers {
         tag,
         fieldName,
         sizeVar,
-        failReturn,
         context,
         emitValue,
       )
@@ -265,36 +243,19 @@ export class JsonWriteContainers {
       value: string,
       tag: string,
       sizeVar: string,
-      failReturn: string,
       context: JsonWriteContext,
       emitValue: WriteEmitter,
     ): WritePlan | null =>
-      JsonWriteVariants.emit(
-        field,
-        value,
-        tag,
-        sizeVar,
-        failReturn,
-        context,
-        emitValue,
-      ),
+      JsonWriteVariants.emit(field, value, tag, sizeVar, context, emitValue),
     optional: (
       field: OptionalField<unknown>,
       value: string,
       tag: string,
       sizeVar: string,
-      failReturn: string,
       context: JsonWriteContext,
       emitValue: WriteEmitter,
     ): WritePlan | null => {
-      const inner = emitValue(
-        field.inner,
-        value,
-        `${tag}_o`,
-        sizeVar,
-        failReturn,
-        context,
-      )
+      const inner = emitValue(field.inner, value, `${tag}_o`, sizeVar, context)
 
       return {
         fixed: 0,
@@ -316,26 +277,16 @@ export class JsonWriteContainers {
       value: string,
       tag: string,
       sizeVar: string,
-      failReturn: string,
       context: JsonWriteContext,
       emitValue: WriteEmitter,
     ): WritePlan | null =>
-      JsonWriteNested.emit(
-        field.type,
-        value,
-        tag,
-        sizeVar,
-        failReturn,
-        context,
-        emitValue,
-      ),
+      JsonWriteNested.emit(field.type, value, tag, sizeVar, context, emitValue),
     json: JsonWriteContainers.none,
     transform: (
       field: TransformField<unknown, unknown>,
       value: string,
       tag: string,
       sizeVar: string,
-      failReturn: string,
       context: JsonWriteContext,
       emitValue: WriteEmitter,
     ): WritePlan | null =>
@@ -344,7 +295,6 @@ export class JsonWriteContainers {
         value,
         tag,
         sizeVar,
-        failReturn,
         context,
         emitValue,
       ),
@@ -353,11 +303,10 @@ export class JsonWriteContainers {
       value: string,
       tag: string,
       sizeVar: string,
-      failReturn: string,
       context: JsonWriteContext,
       emitValue: WriteEmitter,
     ): WritePlan | null =>
-      emitValue(field.inner, value, `${tag}_d`, sizeVar, failReturn, context),
+      emitValue(field.inner, value, `${tag}_d`, sizeVar, context),
     custom: JsonWriteContainers.none,
   }
 
@@ -374,7 +323,6 @@ export class JsonWriteContainers {
    * @param value local variable holding the value
    * @param tag suffix for helper variables
    * @param sizeVar accumulator variable name for bound steps
-   * @param failReturn expression returned on escape fallback
    * @param context compilation state
    * @param emitValue recursive field write emitter
    */
@@ -383,25 +331,15 @@ export class JsonWriteContainers {
     value: string,
     tag: string,
     sizeVar: string,
-    failReturn: string,
     context: JsonWriteContext,
     emitValue: WriteEmitter,
   ): WritePlan | null {
     if (TreeRepeats.whole(field)) return null
 
     return FieldFamily.run<
-      [string, string, string, string, JsonWriteContext, WriteEmitter],
+      [string, string, string, JsonWriteContext, WriteEmitter],
       WritePlan | null
-    >(
-      JsonWriteContainers.table,
-      field,
-      value,
-      tag,
-      sizeVar,
-      failReturn,
-      context,
-      emitValue,
-    )
+    >(JsonWriteContainers.table, field, value, tag, sizeVar, context, emitValue)
   }
 
   /**
@@ -410,7 +348,6 @@ export class JsonWriteContainers {
    * @param value local variable holding it
    * @param tag suffix for helper variables
    * @param sizeVar running size in the bound
-   * @param failReturn what a failed write returns
    * @param context compilation state
    * @param emitValue writes the wire value
    */
@@ -419,7 +356,6 @@ export class JsonWriteContainers {
     value: string,
     tag: string,
     sizeVar: string,
-    failReturn: string,
     context: JsonWriteContext,
     emitValue: WriteEmitter,
   ): WritePlan {
@@ -429,14 +365,7 @@ export class JsonWriteContainers {
     context.boundValues.push(field)
     context.stashes = true
 
-    const inner = emitValue(
-      field.inner,
-      wireVar,
-      `${tag}_w`,
-      sizeVar,
-      failReturn,
-      context,
-    )
+    const inner = emitValue(field.inner, wireVar, `${tag}_w`, sizeVar, context)
     return {
       fixed: inner.fixed,
       bound: [
@@ -456,7 +385,6 @@ export class JsonWriteContainers {
    * @param tag suffix for helper variables
    * @param fieldName bound parameter name holding the field
    * @param sizeVar accumulator variable name for bound steps
-   * @param failReturn expression returned on escape fallback
    * @param context compilation state
    * @param emitValue recursive field write emitter
    */
@@ -466,7 +394,6 @@ export class JsonWriteContainers {
     tag: string,
     fieldName: string,
     sizeVar: string,
-    failReturn: string,
     context: JsonWriteContext,
     emitValue: WriteEmitter,
   ): WritePlan | null {
@@ -483,20 +410,12 @@ export class JsonWriteContainers {
       return null
     }
 
-    const keyPlan = emitValue(
-      keyField,
-      keyVar,
-      `${tag}_mk`,
-      sizeVar,
-      failReturn,
-      context,
-    )
+    const keyPlan = emitValue(keyField, keyVar, `${tag}_mk`, sizeVar, context)
     const valPlan = emitValue(
       field.value,
       valVar,
       `${tag}_mv`,
       sizeVar,
-      failReturn,
       context,
     )
 

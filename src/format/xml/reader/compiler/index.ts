@@ -264,14 +264,10 @@ export class XmlReadCompiler {
         const lead = XmlScanner.textEncoder.encode(
           XmlShape.write(field.tag, entry.name),
         )
-        const helper = XmlReadCompiler.emitHelper(entry.type, state)
-        return `if (${XmlReadScalars.emitByteCondition(lead)}) { at += ${String(lead.length)}; ${value} = ${helper}() }`
+        const step = XmlReadCompiler.emitNested(entry.type, value, state)
+        return `if (${XmlReadScalars.emitByteCondition(lead)}) {\nat += ${String(lead.length)}\n${step}\n}`
       })
-      return [
-        cases.join('\nelse '),
-        'else return null',
-        `if (${value} === null) return null`,
-      ].join('\n')
+      return [cases.join('\nelse '), 'else return null'].join('\n')
     },
     optional: XmlReadCompiler.none,
     nested: (
@@ -279,10 +275,7 @@ export class XmlReadCompiler {
       value: string,
       tag: string,
       state: XmlReadState,
-    ): string | null => {
-      const helper = XmlReadCompiler.emitHelper(field.type, state)
-      return `${value} = ${helper}()\nif (${value} === null) return null`
-    },
+    ): string | null => XmlReadCompiler.emitNested(field.type, value, state),
     json: XmlReadCompiler.none,
     transform: (
       field: TransformField<unknown, unknown>,
@@ -364,14 +357,14 @@ export class XmlReadCompiler {
       steps.push(`return ${build}`)
     }
 
-    const preamble = ['let at = start', 'let depth = 2', ...state.helpers]
+    const preamble = ['let at = start', 'let depth = 2']
     return Compiled.build<XmlByteReader>(
       state.parameters,
       state.values,
       [
         'return function readBytes(bytes, start, end) {',
         ...preamble,
-        ...steps,
+        state.nesting.settle(steps),
         '}',
       ].join('\n'),
     )
@@ -585,20 +578,33 @@ export class XmlReadCompiler {
   }
 
   /**
-   * Name of the function reading a nested packet's fields
+   * Statements reading a nested packet's fields into a variable
    * @param type nested packet class
+   * @param value variable to fill
    * @param state compilation state
    */
-  private static emitHelper(
+  private static emitNested(
     type: SchemaType<unknown>,
+    value: string,
     state: XmlReadState,
   ): string {
-    const known = state.helperFor(type)
-    if (known !== undefined) return known
+    return state.nesting.read(type, value, (id: number): readonly string[] =>
+      XmlReadCompiler.nestedSteps(type, id, state),
+    )
+  }
 
+  /**
+   * Statements reading a nested packet's fields into `made`
+   * @param type nested packet class
+   * @param helperId number its variables carry
+   * @param state compilation state
+   */
+  private static nestedSteps(
+    type: SchemaType<unknown>,
+    helperId: number,
+    state: XmlReadState,
+  ): readonly string[] {
     const nestedSchema = type.schema
-    const helperId = state.allocateHelper(type)
-    const helper = `rn_${String(helperId)}`
 
     const nestedMaker = Packet.maker<unknown>(type)
     const typeParam = `nt_${String(helperId)}`
@@ -635,16 +641,13 @@ export class XmlReadCompiler {
     if (nestedSchema.rules.length > 0) {
       nestedSteps.push(
         'depth -= 1',
-        `const nested = ${build}`,
-        `if (${schemaParam}.breach(nested) !== null) return null`,
-        'return nested',
+        `made = ${build}`,
+        `if (${schemaParam}.breach(made) !== null) return null`,
       )
     } else {
-      nestedSteps.push('depth -= 1', `return ${build}`)
+      nestedSteps.push('depth -= 1', `made = ${build}`)
     }
 
-    state.addHelper([`function ${helper}() {`, ...nestedSteps, '}'].join('\n'))
-
-    return helper
+    return nestedSteps
   }
 }

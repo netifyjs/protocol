@@ -1,5 +1,6 @@
 import { ByteBuf, Runtime, type RuntimeBytes } from '@netifyjs/netify'
 
+import { DoubleWords } from '../../../double/index.ts'
 import type {
   DiscriminatedField,
   DiscriminatedVariants,
@@ -107,16 +108,44 @@ export class ShapeBytes {
   }
 
   /**
-   * Whether a tag and its variant names are all short strings
+   * A tag's key, or null if its variants can't be read by shape
    * @param field the discriminated field
    */
-  public static tagged(
+  public static tagBytes(
     field: DiscriminatedField<DiscriminatedVariants>,
-  ): boolean {
-    return [
-      field.tag,
-      ...field.entries.map((entry): string => entry.name),
-    ].every((text: string): boolean => ShapeBytes.encodeKey(text) !== null)
+  ): Uint8Array | null {
+    const fits = field.entries.every(
+      (entry): boolean =>
+        ShapeBytes.encodeKey(entry.name) !== null &&
+        entry.type.schema.entries.length < 0xffff,
+    )
+
+    return fits ? ShapeBytes.encodeKey(field.tag) : null
+  }
+
+  /**
+   * Reads up to nine digits as a whole number, or -1
+   * @param bytes what came in
+   * @param at index to read from
+   * @param length how many bytes it fills
+   */
+  public static readWhole(
+    bytes: Uint8Array,
+    at: number,
+    length: number,
+  ): number {
+    let value = (bytes[at] ?? 0) - 48
+    if (length === 0 || length > 9 || value < 0 || value > 9) return -1
+    if (value === 0 && length > 1) return -1
+
+    for (let index = at + 1; index < at + length; index++) {
+      const digit = (bytes[index] ?? 0) - 48
+      if (digit < 0 || digit > 9) return -1
+
+      value = value * 10 + digit
+    }
+
+    return value
   }
 
   /**
@@ -416,8 +445,16 @@ export class ShapeBytes {
     target: string,
   ): string {
     if (ShapeBytes.hostLittle) {
-      const view = kind === 'f64' ? 'sf64' : kind === 'i64' ? 'si64' : 'su64'
-      return `su32[1] = (bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]; su32[0] = (bytes[at + 4] << 24) | (bytes[at + 5] << 16) | (bytes[at + 6] << 8) | bytes[at + 7]; ${target} = ${view}[0]; at += 8`
+      const high =
+        '(bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]'
+      const low =
+        '(bytes[at + 4] << 24) | (bytes[at + 5] << 16) | (bytes[at + 6] << 8) | bytes[at + 7]'
+      if (kind === 'f64') {
+        return `${DoubleWords.emit(high, low, target)}\nat += 8`
+      }
+
+      const view = kind === 'i64' ? 'si64' : 'su64'
+      return `su32[1] = ${high}; su32[0] = ${low}; ${target} = ${view}[0]; at += 8`
     }
 
     const method =

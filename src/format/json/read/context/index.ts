@@ -1,3 +1,4 @@
+import type { Nesting } from '../../../nesting/index.ts'
 import type { TreeFields } from '../../../tree/index.ts'
 
 /**
@@ -15,22 +16,12 @@ export type JsonReadContext = {
   readonly values: unknown[]
 
   /**
-   * Inner helper declarations for nested schemas
-   */
-  readonly helpers: string[]
-
-  /**
-   * Helper function name by nested schema class
-   */
-  readonly helperNames: Map<unknown, string>
-
-  /**
-   * Counter for unique helper names
-   */
-  nextHelper: number
-
-  /**
    * Plain readers for values with no byte reader
    */
   readonly fields: TreeFields
+
+  /**
+   * Packets nested inside
+   */
+  readonly nesting: Nesting
 }
