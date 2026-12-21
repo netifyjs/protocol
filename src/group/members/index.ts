@@ -15,6 +15,11 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
   private readonly protocol: Protocol
 
   /**
+   * Whether every message member has the same kind of codec
+   */
+  public uniform: boolean
+
+  /**
    * Policy guard for unwritable members, or null
    */
   public readonly slow: SlowConsumerGuard | null
@@ -60,11 +65,6 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
   private messageCodecs: (PacketCodec | null)[] | null
 
   /**
-   * Representative codec shared by every framed direct member, or null
-   */
-  private uniformDirect: PacketCodec | null
-
-  /**
    * Cached flat snapshot of reliable UDP peer sessions, or null
    */
   private peerList: Session<U>[] | null
@@ -81,6 +81,7 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
   public constructor(protocol: Protocol, slow: SlowConsumerGuard | null) {
     this.protocol = protocol
     this.slow = slow
+    this.uniform = false
     this.streams = new Set<Session<U>>()
     this.messages = new Set<Session<U>>()
     this.peers = new Set<Session<U>>()
@@ -88,7 +89,6 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
     this.streamChannelList = null
     this.messageList = null
     this.messageCodecs = null
-    this.uniformDirect = null
     this.peerList = null
     this.byChannel = slow === null ? null : new Map<Channel, Session<U>>()
     this.detachChannel = (channel: Channel): void => {
@@ -169,7 +169,6 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
       this.messages.add(session)
       this.messageList = null
       this.messageCodecs = null
-      this.uniformDirect = null
     } else {
       this.streams.add(session)
       this.streamList = null
@@ -205,7 +204,6 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
     if (this.messages.delete(session)) {
       this.messageList = null
       this.messageCodecs = null
-      this.uniformDirect = null
       this.byChannel?.delete(session.channel)
       this.slow?.forget(session.channel)
       session.untrackGroup(this)
@@ -267,12 +265,15 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
   }
 
   /**
-   * Representative direct codec shared by all framed members, or null
+   * Whether a member keeps up well enough to be sent more
+   * @param channel member's connection
    */
-  public uniformDirectCodec(): PacketCodec | null {
-    if (this.messageCodecs === null) this.syncMessages()
+  public admits(channel: Channel): boolean {
+    const slow = this.slow
+    if (slow === null) return true
+    if (channel.isWritable && !slow.isTracked(channel)) return true
 
-    return this.uniformDirect
+    return slow.check(channel, this.detachChannel)
   }
 
   /**
@@ -290,40 +291,16 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
    */
   private syncMessages(): void {
     const list = Array.from<Session<U>>(this.messages)
-    const codecs = new Array<PacketCodec | null>(list.length)
-    let uniform: PacketCodec | null = null
-    let uniformClass: unknown = null
-    let uniformValid = list.length > 0
-
-    for (let index = 0; index < list.length; index++) {
-      const session = list[index]
-      const codec =
-        session === undefined ? null : PacketCodec.on(session.channel)
-      codecs[index] = codec
-      if (!uniformValid) continue
-
-      if (
-        codec === null ||
-        !codec.directFrame() ||
-        codec.protocol !== this.protocol
-      ) {
-        uniformValid = false
-        uniform = null
-        continue
-      }
-
-      const codecClass: unknown = codec.constructor
-      if (uniformClass === null) {
-        uniformClass = codecClass
-        uniform = codec
-      } else if (codecClass !== uniformClass) {
-        uniformValid = false
-        uniform = null
-      }
-    }
 
     this.messageList = list
+    const codecs = list.map((session: Session<U>): PacketCodec | null =>
+      PacketCodec.on(session.channel),
+    )
+    const owner: unknown = codecs[0]?.constructor
+
     this.messageCodecs = codecs
-    this.uniformDirect = uniformValid ? uniform : null
+    this.uniform = codecs.every(
+      (codec: PacketCodec | null): boolean => codec?.constructor === owner,
+    )
   }
 }

@@ -135,6 +135,10 @@ export class RouteGuards {
 
     const seen = this.labels.get(base) ?? 0
     this.labels.set(base, seen + 1)
-    return plan(seen === 0 ? base : `${base}#${String(seen)}`, this.slots++)
+    return plan(
+      seen === 0 ? base : `${base}#${String(seen)}`,
+      this.slots++,
+      this,
+    )
   }
 }

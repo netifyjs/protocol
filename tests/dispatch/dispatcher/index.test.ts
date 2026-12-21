@@ -600,6 +600,42 @@ describe('PacketDispatcher', (): void => {
     expect<number[]>(session.meters).toEqual([42])
   })
 
+  test.each<[number]>([[1], [2], [3], [4]])(
+    'keeps each packet its own context past the end of %i layers',
+    async (count: number): Promise<void> => {
+      const contexts: MiddlewareContext<unknown>[] = []
+      const dispatcher = PacketDispatcher.of<unknown>().add<First>(new First())
+      for (let index = 0; index < count; index++) {
+        dispatcher.use(
+          (
+            context: MiddlewareContext<unknown>,
+            next: () => void | Promise<void>,
+          ): void | Promise<void> => {
+            if (index === 0) contexts.push(context)
+            return next()
+          },
+        )
+      }
+
+      const packets = [new Ping(), new Ping()]
+      const sessions = packets.map((packet: Ping): Session => {
+        const channel = quietChannel()
+        channel.pipeline.addLast<PacketDispatcher>('dispatcher', dispatcher)
+        channel.activate()
+        channel.receive(packet, 1)
+        return Session.of<unknown>(channel)
+      })
+      await Bun.sleep(0)
+
+      expect<number>(contexts.length).toBe(2)
+      for (const [index, context] of contexts.entries()) {
+        expect<boolean>(context.session === sessions[index]).toBe(true)
+        expect<boolean>(context.packet === packets[index]).toBe(true)
+        expect<string>(context.route).toBe('First.ping')
+      }
+    },
+  )
+
   test('runs pre-composed 1, 2 and 3 middleware layers and blocks repeated next calls', (): void => {
     const order: string[] = []
     const makeLayer =

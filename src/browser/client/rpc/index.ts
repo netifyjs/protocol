@@ -1,8 +1,7 @@
 import { DecoderError } from '@netifyjs/netify/errors'
 
-import { Arrive, Move } from '../../../handoff/packets/index.ts'
-import { Hello, Refused, Welcome } from '../../../handshake/packets/index.ts'
-import { RpcReply, RpcRequest } from '../../../rpc/packets/index.ts'
+import { ReservedPackets } from '../../../dispatch/reserved/index.ts'
+import { type RpcReply, RpcRequest } from '../../../rpc/packets/index.ts'
 import type { BrowserWire } from '../../terms/wire/index.ts'
 import type { BrowserAskOptions } from '../ask/index.ts'
 import type { PendingCall } from '../pending/index.ts'
@@ -240,15 +239,7 @@ export class ClientRpc {
       return
     }
 
-    if (
-      decoded instanceof RpcRequest ||
-      decoded instanceof RpcReply ||
-      decoded instanceof Hello ||
-      decoded instanceof Welcome ||
-      decoded instanceof Refused ||
-      decoded instanceof Move ||
-      decoded instanceof Arrive
-    ) {
+    if (ReservedPackets.has(decoded)) {
       entry.reject(new Error('Reply is invalid'))
       return
     }

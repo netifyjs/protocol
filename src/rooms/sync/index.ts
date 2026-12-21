@@ -1,5 +1,6 @@
-import type { RuntimeTimeout, ShardLink } from '@netifyjs/netify'
+import type { ShardLink } from '@netifyjs/netify'
 
+import { ShardSync, type SyncTarget } from '../../shards/index.ts'
 import { RoomFrame } from '../frame/index.ts'
 import { RemoteRooms } from '../remote/index.ts'
 import type { RoomDirectory } from '../room/index.ts'
@@ -8,17 +9,7 @@ import type { RoomDirectory } from '../room/index.ts'
  * Bridges room membership interest and encoded broadcasts across cluster shards
  * @class
  */
-export class RoomSync<U = unknown> {
-  /**
-   * Milliseconds before retrying a shard that did not answer sync
-   */
-  private static readonly retryDelay: number = 1000
-
-  /**
-   * Link error message for a shard with no room handler
-   */
-  private static readonly absent: string = 'Topic has no handler'
-
+export class RoomSync<U = unknown> implements SyncTarget<boolean> {
   /**
    * Shard link bridging rooms across nodes
    */
@@ -60,44 +51,14 @@ export class RoomSync<U = unknown> {
   private readonly dataTopic: string
 
   /**
-   * Remote shards whose room list has not arrived yet
-   */
-  private readonly unsyncedShards: Set<number>
-
-  /**
-   * Shards waiting for a sync retry
-   */
-  private readonly owed: Set<number>
-
-  /**
    * Reusable shard target list for cross-shard broadcasts
    */
   private readonly targets: number[]
 
   /**
-   * Handles a dropped connection to another shard
+   * Keeps every shard's rooms in step
    */
-  private readonly lost: (shard: number) => void
-
-  /**
-   * Syncs room lists with a newly joined shard
-   */
-  private readonly joined: (shard: number) => void
-
-  /**
-   * Forgets a shard that left the cluster
-   */
-  private readonly left: (shard: number) => void
-
-  /**
-   * Retry timer for unsynced shards, or null
-   */
-  private timer: RuntimeTimeout | null
-
-  /**
-   * Whether this cluster bridge has been closed
-   */
-  private closed: boolean
+  private readonly sync: ShardSync<boolean>
 
   /**
    * @param link shard link bridging rooms across nodes
@@ -120,59 +81,27 @@ export class RoomSync<U = unknown> {
     this.topicsTopic = `${topicPrefix}topics`
     this.changeTopic = `${topicPrefix}topic`
     this.syncTopic = `${topicPrefix}sync`
+    this.sync = new ShardSync<boolean>(link, this.syncTopic, this)
     this.dataTopic = `${topicPrefix}data`
-    this.unsyncedShards = new Set<number>()
-    this.owed = new Set<number>()
     this.targets = []
-    this.timer = null
-    this.closed = false
-    this.lost = (shard: number): void => {
-      if (this.closed || shard === this.link.id) return
-
-      this.remote.clearShard(shard)
-      if (this.link.has(shard)) {
-        this.unsyncedShards.add(shard)
-      }
-
-      this.owe(shard)
-    }
-    this.joined = (shard: number): void => {
-      if (this.closed || shard === this.link.id || !this.link.has(shard)) {
-        return
-      }
-
-      if (!this.remote.hasShard(shard)) {
-        this.unsyncedShards.add(shard)
-      }
-
-      this.sync(shard)
-    }
-    this.left = (shard: number): void => {
-      if (this.closed) return
-
-      this.remote.clearShard(shard)
-      this.unsyncedShards.delete(shard)
-      this.owed.delete(shard)
-    }
-
     link
       .onBytes(this.dataTopic, (payload: Uint8Array, from: number): void => {
-        if (this.closed || from === this.link.id || !this.link.has(from)) return
+        if (!this.sync.accepts(from)) return
 
         this.deliverRemote(payload)
       })
       .on(this.topicsTopic, (data: unknown, from: number): void => {
-        if (this.closed || from === this.link.id || !this.link.has(from)) return
+        if (!this.sync.accepts(from)) return
 
         this.setRemoteRooms(from, data)
       })
       .on(this.changeTopic, (data: unknown, from: number): void => {
-        if (this.closed || from === this.link.id || !this.link.has(from)) return
+        if (!this.sync.accepts(from)) return
 
-        this.remote.updateShard(from, data)
+        if (!this.remote.updateShard(from, data)) this.overflow(from)
       })
       .handle(this.syncTopic, (data: unknown, from: number): boolean => {
-        if (this.closed || from === this.link.id || !this.link.has(from)) {
+        if (!this.sync.accepts(from)) {
           return false
         }
 
@@ -180,16 +109,8 @@ export class RoomSync<U = unknown> {
         link.send(from, this.topicsTopic, this.directory.names())
         return true
       })
-      .watch(this.lost)
-      .onJoin(this.joined)
-      .onLeave(this.left)
 
-    for (const shard of link.members) {
-      if (shard !== link.id) {
-        this.unsyncedShards.add(shard)
-        this.sync(shard)
-      }
-    }
+    this.sync.start()
   }
 
   /**
@@ -197,9 +118,9 @@ export class RoomSync<U = unknown> {
    * @param room target room name
    */
   public hasTargets(room: string): boolean {
-    if (this.closed || !this.link.isOpen) return false
+    if (!this.sync.live) return false
 
-    return this.remote.hasTargets(room) || this.unsyncedShards.size > 0
+    return this.remote.hasTargets(room) || this.sync.unsynced.size > 0
   }
 
   /**
@@ -208,14 +129,14 @@ export class RoomSync<U = unknown> {
    * @param bytes pre-encoded packet bytes
    */
   public relay(room: string, bytes: Uint8Array): void {
-    if (this.closed || !this.link.isOpen) return
+    if (!this.sync.live) return
 
     const targets = this.targets
     targets.length = 0
     this.remote.collectTargets(room, targets)
 
-    if (this.unsyncedShards.size > 0) {
-      for (const shard of this.unsyncedShards) targets.push(shard)
+    if (this.sync.unsynced.size > 0) {
+      for (const shard of this.sync.unsynced) targets.push(shard)
     }
 
     if (targets.length === 0) return
@@ -229,7 +150,7 @@ export class RoomSync<U = unknown> {
    * @param joined whether local members are now in the room
    */
   public announce(room: string, joined: boolean): void {
-    if (this.closed || !this.link.isOpen || this.link.members.length < 2) return
+    if (!this.sync.hasPeers) return
 
     this.link.broadcast(this.changeTopic, [room, joined])
   }
@@ -238,7 +159,7 @@ export class RoomSync<U = unknown> {
    * Tells peer shards this shard no longer hosts any rooms
    */
   public announceEmpty(): void {
-    if (this.closed || !this.link.isOpen || this.link.members.length < 2) return
+    if (!this.sync.hasPeers) return
 
     this.link.broadcast(this.topicsTopic, [])
   }
@@ -255,94 +176,61 @@ export class RoomSync<U = unknown> {
    * @param hadLocalRooms whether this shard currently hosts any rooms
    */
   public close(hadLocalRooms: boolean): void {
-    if (this.closed) return
-
-    if (this.link.isOpen && this.link.members.length >= 2 && hadLocalRooms) {
+    if (this.sync.hasPeers && hadLocalRooms) {
       this.link.broadcast(this.topicsTopic, [])
     }
 
-    this.closed = true
-    if (this.timer !== null) clearTimeout(this.timer)
-    this.timer = null
+    this.sync.close()
 
     this.link
       .offBytes(this.dataTopic)
       .off(this.topicsTopic)
       .off(this.changeTopic)
       .unhandle(this.syncTopic)
-      .unwatch(this.lost)
-      .offJoin(this.joined)
-      .offLeave(this.left)
 
     this.remote.clear()
-    this.unsyncedShards.clear()
-    this.owed.clear()
     this.frame.clearInbound()
   }
 
   /**
-   * Swaps room lists with another shard
-   * @param shard peer shard id
+   * Rooms this shard hosts right now
    */
-  private sync(shard: number): void {
-    if (
-      this.closed ||
-      !this.link.isOpen ||
-      shard === this.link.id ||
-      !this.link.has(shard)
-    ) {
-      return
-    }
-
-    this.link
-      .request<boolean>(shard, this.syncTopic, this.directory.names())
-      .then((accepted: boolean): void => {
-        if (this.closed) return
-        if (!accepted) this.unsyncedShards.delete(shard)
-      })
-      .catch((error: unknown): void => {
-        if (this.closed) return
-
-        const absent =
-          error instanceof Error && error.message === RoomSync.absent
-        if (absent) this.unsyncedShards.delete(shard)
-        else this.owe(shard)
-      })
+  public snapshot(): readonly string[] {
+    return this.directory.names()
   }
 
   /**
-   * Schedules a sync retry for a shard that failed to reply
-   * @param shard peer shard id
+   * Whether a shard's rooms are known
+   * @param shard remote shard id
    */
-  private owe(shard: number): void {
-    if (
-      this.closed ||
-      !this.link.isOpen ||
-      shard === this.link.id ||
-      !this.link.has(shard)
-    ) {
-      return
-    }
-
-    this.owed.add(shard)
-    if (this.timer !== null) return
-
-    this.timer = setTimeout((): void => {
-      this.timer = null
-      this.retry()
-    }, RoomSync.retryDelay)
-    this.timer.unref()
+  public knows(shard: number): boolean {
+    return this.remote.hasShard(shard)
   }
 
   /**
-   * Retries sync against every queued shard
+   * Leaves out a shard that turned the snapshot away
+   * @param shard remote shard id
+   * @param reply whether it took the snapshot
    */
-  private retry(): void {
-    if (this.closed || !this.link.isOpen) return
+  public accept(shard: number, reply: boolean): void {
+    if (!reply) this.sync.unsynced.delete(shard)
+  }
 
-    const owed = [...this.owed]
-    this.owed.clear()
-    for (const shard of owed) this.sync(shard)
+  /**
+   * Drops a shard's rooms
+   * @param shard remote shard id
+   */
+  public forget(shard: number): void {
+    this.remote.clearShard(shard)
+  }
+
+  /**
+   * Sends every room to a shard with more of them than the limit
+   * @param shard remote shard id
+   */
+  private overflow(shard: number): void {
+    this.remote.clearShard(shard)
+    this.sync.unsynced.add(shard)
   }
 
   /**
@@ -351,11 +239,10 @@ export class RoomSync<U = unknown> {
    * @param data room name list from the remote shard
    */
   private setRemoteRooms(shard: number, data: unknown): void {
-    if (this.closed || shard === this.link.id || !this.link.has(shard)) return
-    if (!Array.isArray(data)) return
+    if (!this.sync.accepts(shard) || !Array.isArray(data)) return
 
-    this.unsyncedShards.delete(shard)
-    this.remote.setShard(shard, data)
+    if (this.remote.setShard(shard, data)) this.sync.unsynced.delete(shard)
+    else this.overflow(shard)
   }
 
   /**
@@ -363,7 +250,7 @@ export class RoomSync<U = unknown> {
    * @param payload length-prefixed room name followed by encoded packet bytes
    */
   private deliverRemote(payload: Uint8Array): void {
-    if (this.closed || this.directory.size === 0) return
+    if (this.directory.size === 0) return
 
     const nameLength = this.frame.readNameLength(payload)
     if (nameLength === 0) return

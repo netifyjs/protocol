@@ -1166,3 +1166,47 @@ test('evicts quiet keys behind saturated head entries at capacity', (): void => 
     )
   }
 })
+
+test('keeps limits apart for two dispatchers on one connection', (): void => {
+  const heard: string[] = []
+
+  /**
+   * One login an hour
+   * @class
+   */
+  class Door {
+    /**
+     * Notes the login
+     */
+    @on<Login>(Login)
+    @Guards.limit<Login>(1, 'hour')
+    public login(): void {
+      heard.push('login')
+    }
+  }
+
+  /**
+   * Plenty of chat a second
+   * @class
+   */
+  class Hall {
+    /**
+     * Notes the line
+     */
+    @on<Chat>(Chat)
+    @Guards.limit<Chat>(1000, 'second')
+    public chat(): void {
+      heard.push('chat')
+    }
+  }
+
+  const channel = EmbeddedChannel.of(
+    PacketDispatcher.of().add<Door>(new Door()),
+    PacketDispatcher.of().add<Hall>(new Hall()),
+  )
+  const line = Chat.of({ room: 1, text: 'hi' })
+  const login = Login.of({ name: 'ada' })
+  channel.writeInbound(line, login, line, login)
+
+  expect<string[]>(heard).toEqual(['chat', 'login', 'chat'])
+})

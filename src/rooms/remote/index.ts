@@ -4,11 +4,6 @@
  */
 export class RemoteRooms {
   /**
-   * Safety cap on tracked remote rooms per peer if maxRooms is unlimited
-   */
-  private static readonly defaultMaxRemoteRooms: number = 65536
-
-  /**
    * Maximum room name length, 0 for unlimited
    */
   private readonly maxNameLength: number
@@ -29,13 +24,12 @@ export class RemoteRooms {
   private readonly remoteByRoom: Map<string, Set<number>>
 
   /**
-   * @param maxRooms local room cap used to bound remote shards, 0 for default cap
+   * @param maxRooms local room cap that bounds each shard, 0 for unlimited
    * @param maxNameLength maximum room name length, 0 for unlimited
    */
   public constructor(maxRooms: number, maxNameLength: number) {
     this.maxNameLength = maxNameLength
-    this.remoteRoomLimit =
-      maxRooms > 0 ? maxRooms : RemoteRooms.defaultMaxRemoteRooms
+    this.remoteRoomLimit = maxRooms > 0 ? maxRooms : Infinity
     this.remoteRooms = new Map<number, Set<string>>()
     this.remoteByRoom = new Map<string, Set<number>>()
   }
@@ -70,20 +64,21 @@ export class RemoteRooms {
   }
 
   /**
-   * Replaces a remote shard's tracked room set and reverse index entries
+   * Replaces a shard's rooms and says whether they fit
    * @param shard remote shard id
    * @param data room name list from the remote shard
    */
-  public setShard(shard: number, data: readonly unknown[]): void {
+  public setShard(shard: number, data: readonly unknown[]): boolean {
     this.clearShard(shard)
 
     const next = new Set<string>()
     for (const entry of data) {
       if (!this.isValidName(entry)) continue
-      if (next.size >= this.remoteRoomLimit) break
 
       next.add(entry)
     }
+
+    if (next.size > this.remoteRoomLimit) return false
 
     this.remoteRooms.set(shard, next)
     for (const room of next) {
@@ -95,25 +90,28 @@ export class RemoteRooms {
 
       shards.add(shard)
     }
+
+    return true
   }
 
   /**
-   * Applies an incremental remote room join or leave
+   * Applies one room change and says whether it fitted
    * @param shard remote shard id
    * @param data tuple of room name and joined flag
    */
-  public updateShard(shard: number, data: unknown): void {
-    if (!Array.isArray(data) || data.length < 2) return
+  public updateShard(shard: number, data: unknown): boolean {
+    if (!Array.isArray(data) || data.length < 2) return true
 
     const room: unknown = data[0]
     const joined: unknown = data[1]
-    if (!this.isValidName(room) || typeof joined !== 'boolean') return
+    if (!this.isValidName(room) || typeof joined !== 'boolean') return true
 
     const wanted = this.remoteRooms.get(shard)
-    if (wanted === undefined) return
+    if (wanted === undefined) return true
 
     if (joined) {
-      if (wanted.has(room) || wanted.size >= this.remoteRoomLimit) return
+      if (wanted.has(room)) return true
+      if (wanted.size >= this.remoteRoomLimit) return false
 
       wanted.add(room)
       let shards = this.remoteByRoom.get(room)
@@ -123,16 +121,18 @@ export class RemoteRooms {
       }
 
       shards.add(shard)
-      return
+      return true
     }
 
-    if (!wanted.delete(room)) return
+    if (!wanted.delete(room)) return true
 
     const shards = this.remoteByRoom.get(room)
     if (shards !== undefined) {
       shards.delete(shard)
       if (shards.size === 0) this.remoteByRoom.delete(room)
     }
+
+    return true
   }
 
   /**

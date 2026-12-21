@@ -1,10 +1,9 @@
 import { ByteBuf, DecoderError, type HandlerContext } from '@netifyjs/netify'
 
-import { Arrive, Move } from '../../../handoff/packets/index.ts'
-import { Hello, Refused, Welcome } from '../../../handshake/packets/index.ts'
 import type { Protocol } from '../../../protocol/index.ts'
-import { RpcReply, RpcRequest } from '../../../rpc/packets/index.ts'
+import { RpcReply, type RpcRequest } from '../../../rpc/packets/index.ts'
 import { Blocked, Invalid } from '../../event/index.ts'
+import { ReservedPackets } from '../../reserved/index.ts'
 import type { Session } from '../../session/client/index.ts'
 import { EventDispatch } from '../events/index.ts'
 import type { MiddlewareChain } from '../middleware/index.ts'
@@ -132,15 +131,7 @@ export class RpcDispatch {
       return
     }
 
-    if (
-      inner instanceof RpcRequest ||
-      inner instanceof RpcReply ||
-      inner instanceof Hello ||
-      inner instanceof Welcome ||
-      inner instanceof Refused ||
-      inner instanceof Move ||
-      inner instanceof Arrive
-    ) {
+    if (ReservedPackets.has(inner)) {
       this.replyError(session, request.id, 'Packet is reserved')
       return
     }
@@ -164,36 +155,16 @@ export class RpcDispatch {
     }
 
     if (outcome instanceof Promise) {
-      const channel = context.channel
-      const shared = EventDispatch.shared(channel)
-      const paused = channel.isActive && !shared
-      const serializePeer = shared && session.peer !== null
-
-      if (paused) channel.pauseReads()
-      if (serializePeer) session.beginWork()
-
-      outcome.then(
+      const answered = outcome.then(
         (value: unknown): void => {
-          try {
-            this.finish(context, session, protocol, request.id, value)
-          } catch (error) {
-            context.fireExceptionCaught(error)
-          } finally {
-            if (paused) channel.resumeReads()
-            else if (serializePeer) this.events.drainPeer(context, session)
-          }
+          this.finish(context, session, protocol, request.id, value)
         },
         (error: unknown): void => {
-          try {
-            this.fail(context, session, terms.exposeErrors, request.id, error)
-          } catch (failure) {
-            context.fireExceptionCaught(failure)
-          } finally {
-            if (paused) channel.resumeReads()
-            else if (serializePeer) this.events.drainPeer(context, session)
-          }
+          this.fail(context, session, terms.exposeErrors, request.id, error)
         },
       )
+
+      this.events.hold(context, answered, session)
       return
     }
 

@@ -1,28 +1,27 @@
-import { EncoderError } from '@netifyjs/netify'
-
 import type { Session } from '../../dispatch/session/index.ts'
 import type { Protocol } from '../../protocol/index.ts'
 import { ReliableCodec } from '../../reliable/index.ts'
 import type { GroupMembers } from '../members/index.ts'
+import type { GroupPayload } from '../payload/index.ts'
 
 /**
- * Relays encoded packets to reliable UDP peer members
+ * Relays to reliable UDP peers on the packet's lane
  * @class
  */
 export class PeerSender<U = unknown> {
   /**
-   * Turns packets into bytes and inspects wire headers
+   * Finds the packet type of encoded bytes
    */
   private readonly protocol: Protocol
 
   /**
-   * Group membership and cached peer lists
+   * Who's in the group
    */
   private readonly members: GroupMembers<U>
 
   /**
-   * @param protocol turns packets into bytes
-   * @param members group membership and cached peer lists
+   * @param protocol finds the packet type of encoded bytes
+   * @param members who's in the group
    */
   public constructor(protocol: Protocol, members: GroupMembers<U>) {
     this.protocol = protocol
@@ -30,129 +29,73 @@ export class PeerSender<U = unknown> {
   }
 
   /**
-   * Relays an encoded packet to reliable UDP peers
-   * @param packet packet instance for lane lookup
-   * @param bytes pre-encoded packet bytes
+   * Sends to every peer and counts them
+   * @param payload what everyone hears
    * @param except a member to leave out, or null
    */
-  public sendPacket(
-    packet: object,
-    bytes: Uint8Array,
-    except: Session<U> | null,
-  ): number {
-    let lastChannel: unknown = null
-    let lastCodec: ReliableCodec | null = null
-    let lastLane = 0
-    let count = 0
-
-    for (const session of this.members.peerSessions()) {
-      if (session === except) continue
-
-      const channel = session.channel
-      if (channel !== lastChannel) {
-        lastChannel = channel
-        lastCodec = ReliableCodec.on(channel)
-        lastLane = lastCodec === null ? 0 : lastCodec.laneOf(packet)
-      }
-
-      if (lastCodec !== null && PeerSender.relay(session, lastLane, bytes)) {
-        count += 1
-      }
-    }
-
-    return count
+  public send(payload: GroupPayload, except: Session<U> | null): number {
+    return this.deliver(payload, except, null)
   }
 
   /**
-   * Resolves a lane from wire headers once and relays bytes to reliable UDP peers
-   * @param bytes pre-encoded packet bytes
-   * @param except a member to leave out, or null
-   */
-  public sendEncoded(bytes: Uint8Array, except: Session<U> | null): number {
-    let inspected = false
-    let type: unknown = null
-    let lastChannel: unknown = null
-    let lastCodec: ReliableCodec | null = null
-    let lastLane = 0
-    let count = 0
-
-    for (const session of this.members.peerSessions()) {
-      if (session === except) continue
-
-      const channel = session.channel
-      if (channel !== lastChannel) {
-        lastChannel = channel
-        lastCodec = ReliableCodec.on(channel)
-        if (lastCodec !== null) {
-          if (!lastCodec.hasLanes) {
-            lastLane = lastCodec.defaultLane
-          } else {
-            if (!inspected) {
-              inspected = true
-              type = this.protocol.packetType(bytes)
-            }
-
-            lastLane =
-              type === null
-                ? lastCodec.defaultLane
-                : lastCodec.laneForType(type)
-          }
-        } else {
-          lastLane = 0
-        }
-      }
-
-      if (lastCodec !== null && PeerSender.relay(session, lastLane, bytes)) {
-        count += 1
-      }
-    }
-
-    return count
-  }
-
-  /**
-   * Lazily encodes and relays a packet to matching reliable UDP peers
-   * @param packet what matching peers hear
-   * @param bytes already encoded wire bytes, or null
-   * @param predicate chooses which peers receive the packet
+   * Sends to the peers a predicate picks
+   * @param payload what they hear
+   * @param predicate chooses who receives it
    */
   public sendWhere(
-    packet: object,
-    bytes: Uint8Array | null,
+    payload: GroupPayload,
     predicate: (session: Session<U>) => boolean,
   ): void {
-    let encoded = bytes
-    let lastChannel: unknown = null
-    let lastCodec: ReliableCodec | null = null
-    let lastLane = 0
-
-    for (const session of this.members.peerSessions()) {
-      if (!session.active || !predicate(session)) continue
-
-      encoded ??= this.encodePacket(packet)
-
-      const channel = session.channel
-      if (channel !== lastChannel) {
-        lastChannel = channel
-        lastCodec = ReliableCodec.on(channel)
-        lastLane = lastCodec === null ? 0 : lastCodec.laneOf(packet)
-      }
-
-      if (lastCodec !== null) {
-        PeerSender.relay(session, lastLane, encoded)
-      }
-    }
+    this.deliver(payload, null, predicate)
   }
 
   /**
-   * Encodes a packet with the group protocol
-   * @param packet what's being sent
+   * Looks a lane up once per socket and relays to its peers
+   * @param payload what they hear
+   * @param except a member to leave out, or null
+   * @param predicate chooses who receives it, or null
    */
-  private encodePacket(packet: object): Uint8Array {
-    const bytes = this.protocol.encode(packet)
-    if (bytes === null) throw new EncoderError('Packet is unknown')
+  private deliver(
+    payload: GroupPayload,
+    except: Session<U> | null,
+    predicate: ((session: Session<U>) => boolean) | null,
+  ): number {
+    let channel: unknown = null
+    let codec: ReliableCodec | null = null
+    let lane = 0
+    let count = 0
 
-    return bytes
+    for (const session of this.members.peerSessions()) {
+      if (session === except) continue
+      if (predicate !== null && (!session.active || !predicate(session))) {
+        continue
+      }
+
+      if (session.channel !== channel) {
+        channel = session.channel
+        codec = ReliableCodec.on(session.channel)
+        lane = codec === null ? 0 : this.laneOf(codec, payload)
+      }
+
+      if (codec !== null && PeerSender.relay(session, lane, payload.bytes)) {
+        count += 1
+      }
+    }
+
+    return count
+  }
+
+  /**
+   * Lane a payload travels on
+   * @param codec codec on the peers' socket
+   * @param payload what they hear
+   */
+  private laneOf(codec: ReliableCodec, payload: GroupPayload): number {
+    if (payload.packet !== null) return codec.laneOf(payload.packet)
+    if (!codec.hasLanes) return codec.defaultLane
+
+    const type = this.protocol.packetType(payload.bytes)
+    return type === null ? codec.defaultLane : codec.laneForType(type)
   }
 
   /**

@@ -1,3 +1,5 @@
+import { ConsoleLogger, type Logger } from '@netifyjs/netify'
+
 import type { Session } from '../../dispatch/session/index.ts'
 import { ResumeExpiry } from '../expiry/index.ts'
 import type { SessionResumeOptions } from '../options/index.ts'
@@ -77,6 +79,7 @@ export class SessionResume<U = unknown> {
    * @param maxBufferBytes maximum buffered bytes per session
    * @param maxSessions hard cap on tracked sessions, 0 for unlimited
    * @param onExpire optional callback fired on expiry, or null
+   * @param logger hears about failed expiry callbacks
    */
   private constructor(
     secret: Uint8Array,
@@ -85,6 +88,7 @@ export class SessionResume<U = unknown> {
     maxBufferBytes: number,
     maxSessions: number,
     onExpire: ((user: U | null, sessionId: string) => void) | null,
+    logger: Logger,
   ) {
     this.token = new ResumeToken(secret)
     this.ttlMs = ttlMs
@@ -92,9 +96,13 @@ export class SessionResume<U = unknown> {
     this.maxBufferBytes = maxBufferBytes
     this.maxSessions = maxSessions
     this.closed = false
-    this.store = new ResumeStore<U>(onExpire, (session: Session<U>): void => {
-      this.detach(session)
-    })
+    this.store = new ResumeStore<U>(
+      onExpire,
+      (session: Session<U>): void => {
+        this.detach(session)
+      },
+      logger,
+    )
   }
 
   /**
@@ -115,6 +123,7 @@ export class SessionResume<U = unknown> {
       options.maxBufferBytes ?? SessionResume.defaultMaxBufferBytes,
       options.maxSessions ?? SessionResume.defaultMaxSessions,
       options.onExpire ?? null,
+      options.logger ?? new ConsoleLogger(),
     )
   }
 

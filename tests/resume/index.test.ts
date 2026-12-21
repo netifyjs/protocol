@@ -16,6 +16,7 @@ import {
   type ResumeResult,
   type SessionLink,
 } from '../../src/index.ts'
+import { Notes } from '../fixtures/tally/index.ts'
 
 /**
  * Simple packet used for outbound replay verification
@@ -361,6 +362,7 @@ test('enforces timer cap, token length bounds, active issue guard, pipeline batc
   maxTtl.close()
 
   const expiredUsers: (string | null)[] = []
+  const notes = new Notes()
   const resume = SessionResume.of<string>({
     /**
      * Signing secret
@@ -382,6 +384,10 @@ test('enforces timer cap, token length bounds, active issue guard, pipeline batc
       expiredUsers.push(user)
       throw new Error('Callback exploded')
     },
+    /**
+     * Keeps the failures
+     */
+    logger: notes,
   })
 
   try {
@@ -467,6 +473,9 @@ test('enforces timer cap, token length bounds, active issue guard, pipeline batc
     expect<number>(resume.parked).toBe(0)
     expect<boolean>(expiredUsers.includes('first-expired')).toBe(true)
     expect<boolean>(expiredUsers.includes('second-expired')).toBe(true)
+    expect<string[]>(notes.warnings).toContain(
+      'Expiry callback failed: Callback exploded',
+    )
   } finally {
     resume.close()
   }
