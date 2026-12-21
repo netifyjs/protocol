@@ -186,38 +186,12 @@ export class HandoffHandler {
     try {
       ok = await allowed
     } catch (cause) {
-      session.finishArrival()
-      if (!session.active) {
-        if (session.markClosed()) {
-          this.events.emit(context, session, Closed.now())
-        }
-
-        return
-      }
-
-      EventDispatch.hangUp(
-        context,
-        session,
-        new Error('Arrival failed', { cause }),
-      )
+      this.abandon(context, session, new Error('Arrival failed', { cause }))
       return
     }
 
     if (!ok) {
-      session.finishArrival()
-      if (!session.active) {
-        if (session.markClosed()) {
-          this.events.emit(context, session, Closed.now())
-        }
-
-        return
-      }
-
-      EventDispatch.hangUp(
-        context,
-        session,
-        new Error('Too many arrival attempts'),
-      )
+      this.abandon(context, session, new Error('Too many arrival attempts'))
       return
     }
 
@@ -241,20 +215,7 @@ export class HandoffHandler {
     try {
       landing = await handoff.land(token)
     } catch (cause) {
-      session.finishArrival()
-      if (!session.active) {
-        if (session.markClosed()) {
-          this.events.emit(context, session, Closed.now())
-        }
-
-        return
-      }
-
-      EventDispatch.hangUp(
-        context,
-        session,
-        new Error('Arrival failed', { cause }),
-      )
+      this.abandon(context, session, new Error('Arrival failed', { cause }))
       return
     }
 
@@ -292,6 +253,26 @@ export class HandoffHandler {
         new Error('Claim failed', { cause: landing.cause }),
       )
     }
+  }
+
+  /**
+   * Gives up on an arrival and hangs up
+   * @param context the connection
+   * @param session the player's new connection
+   * @param reason what went wrong
+   */
+  private abandon<U>(
+    context: HandlerContext,
+    session: Session<U>,
+    reason: Error,
+  ): void {
+    session.finishArrival()
+    if (session.active) {
+      EventDispatch.hangUp(context, session, reason)
+      return
+    }
+
+    if (session.markClosed()) this.events.emit(context, session, Closed.now())
   }
 
   /**

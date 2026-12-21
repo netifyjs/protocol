@@ -1,9 +1,8 @@
 import { ByteBuf, DecoderError } from '@netifyjs/netify'
 
-import { Arrive, Move } from '../../../handoff/packets/index.ts'
-import { Hello, Refused, Welcome } from '../../../handshake/packets/index.ts'
-import { RpcReply, RpcRequest } from '../../../rpc/packets/index.ts'
+import { type RpcReply, RpcRequest } from '../../../rpc/packets/index.ts'
 import { Rpc, type AskOptions } from '../../../rpc/terms/index.ts'
+import { ReservedPackets } from '../../reserved/index.ts'
 import type { Session } from '../client/index.ts'
 import type { PendingCall } from '../pending/index.ts'
 
@@ -245,17 +244,7 @@ export class SessionRpc {
     }
 
     buffer.clearBacking()
-    if (
-      decoded === null ||
-      remaining > 0 ||
-      decoded instanceof RpcRequest ||
-      decoded instanceof RpcReply ||
-      decoded instanceof Hello ||
-      decoded instanceof Welcome ||
-      decoded instanceof Refused ||
-      decoded instanceof Move ||
-      decoded instanceof Arrive
-    ) {
+    if (decoded === null || remaining > 0 || ReservedPackets.has(decoded)) {
       entry.reject(new Error('Reply is invalid'))
       return
     }
