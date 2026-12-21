@@ -17,7 +17,7 @@ import { TextField } from '../../../field/text/index.ts'
 import { TupleField } from '../../../field/tuple/index.ts'
 import { UuidField } from '../../../field/uuid/index.ts'
 import { Packet } from '../../../packet/index.ts'
-import type { SchemaType } from '../../../schema/index.ts'
+import type { Schema, SchemaEntry, SchemaType } from '../../../schema/index.ts'
 import { ShapeBytes } from '../bytes/index.ts'
 import { ShapePlan } from '../plan/index.ts'
 import { ShapeReaders } from '../readers/index.ts'
@@ -25,7 +25,12 @@ import { ShapeReaders } from '../readers/index.ts'
 /**
  * Reads a packet straight off MessagePack map entries, or null
  */
-type Decode<P> = (bytes: Uint8Array, start: number, end: number) => P | null
+type Decode<P> = (
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  count: number,
+) => P | null
 
 /**
  * Compiles direct schema-order MessagePack decoders
@@ -93,12 +98,16 @@ export class DecodeCompiler {
       )
       if (step === null) return null
 
-      steps.push(ShapeReaders.emitKeyMatch(key), `let ${valueName}`, step)
+      steps.push(
+        DecodeCompiler.emitEntry(entry.field, key, valueName, step, 'missing'),
+      )
       fields.push(`${Compiled.key(entry.name)}: ${valueName}`)
       args.push(valueName)
     }
 
+    const gaps = DecodeCompiler.gaps(schema)
     steps.push('if (at !== end) return null')
+    if (gaps > 0) steps.push('if (missing !== 0) return null')
     const build =
       maker === null
         ? `type.from({ ${fields.join(', ')} })`
@@ -114,16 +123,66 @@ export class DecodeCompiler {
     }
 
     const preamble = ['let at = start', 'let depth = 1', ...plan.helpers]
+    if (gaps > 0) {
+      preamble.push(`let missing = ${String(1 + entries.length)} - count`)
+    }
+
     return Compiled.build<Decode<P>>(
       plan.parameters,
       plan.values,
       [
-        'return function read(bytes, start, end) {',
+        'return function read(bytes, start, end, count) {',
         ...preamble,
         ...steps,
         '}',
       ].join('\n'),
     )
+  }
+
+  /**
+   * How many fields of a packet can be left out
+   * @param schema fields in wire order
+   */
+  public static gaps(schema: Schema): number {
+    return schema.entries.filter((entry: SchemaEntry): boolean =>
+      DecodeCompiler.omittable(entry.field),
+    ).length
+  }
+
+  /**
+   * Whether a field can be left out of its map
+   * @param field what it holds
+   */
+  private static omittable(field: FieldType<unknown>): boolean {
+    return field instanceof OptionalField && field.rules.length === 0
+  }
+
+  /**
+   * Statements for one key of a map and its value
+   * @param field what it holds
+   * @param key its name, encoded
+   * @param value variable that receives it
+   * @param step statements reading the value
+   * @param missing variable counting the keys left out
+   */
+  private static emitEntry(
+    field: FieldType<unknown>,
+    key: Uint8Array,
+    value: string,
+    step: string,
+    missing: string,
+  ): string {
+    if (!DecodeCompiler.omittable(field)) {
+      return [ShapeReaders.emitKeyMatch(key), `let ${value}`, step].join('\n')
+    }
+
+    return [
+      `let ${value} = null`,
+      `if (${ShapeReaders.emitKeyTest(key)}) ${missing} -= 1`,
+      `else { at += ${String(key.length)}`,
+      step,
+      '}',
+    ].join('\n')
   }
 
   /**
@@ -433,10 +492,20 @@ export class DecodeCompiler {
       if (nestedSchema.rules.length > 0) plan.bind(schemaParam, nestedSchema)
 
       const count = nestedSchema.entries.length
+      const gaps = DecodeCompiler.gaps(nestedSchema)
       const headerCheck =
-        count <= 15
-          ? `if (at >= end || bytes[at] !== ${String(0x80 | count)}) return null\nat += 1`
-          : `if (at + 3 > end || bytes[at] !== 0xde || bytes[at + 1] !== ${String((count >>> 8) & 0xff)} || bytes[at + 2] !== ${String(count & 0xff)}) return null\nat += 3`
+        gaps > 0
+          ? [
+              'if (at >= end) return null',
+              'const nh = bytes[at++]',
+              `let missing = ${String(count)}`,
+              'if ((nh & 0xf0) === 0x80) missing -= nh & 0x0f',
+              'else if (nh === 0xde) { if (at + 2 > end) return null; missing -= (bytes[at] << 8) | bytes[at + 1]; at += 2 }',
+              'else return null',
+            ].join('\n')
+          : count <= 15
+            ? `if (at >= end || bytes[at] !== ${String(0x80 | count)}) return null\nat += 1`
+            : `if (at + 3 > end || bytes[at] !== 0xde || bytes[at + 1] !== ${String((count >>> 8) & 0xff)} || bytes[at + 2] !== ${String(count & 0xff)}) return null\nat += 3`
       const nestedSteps: string[] = [
         `if (depth >= ${String(ShapeBytes.deepest)}) return null`,
         headerCheck,
@@ -461,13 +530,19 @@ export class DecodeCompiler {
         if (step === null) return null
 
         nestedSteps.push(
-          ShapeReaders.emitKeyMatch(encodedKey),
-          `let ${fieldVar}`,
-          step,
+          DecodeCompiler.emitEntry(
+            entry.field,
+            encodedKey,
+            fieldVar,
+            step,
+            'missing',
+          ),
         )
         nestedFields.push(`${Compiled.key(entry.name)}: ${fieldVar}`)
         nestedArgs.push(fieldVar)
       }
+
+      if (gaps > 0) nestedSteps.push('if (missing !== 0) return null')
 
       const build =
         nestedMaker === null
@@ -562,11 +637,15 @@ export class DecodeCompiler {
         if (variantSchema.rules.length > 0)
           plan.bind(schemaParam, variantSchema)
 
+        const gaps = DecodeCompiler.gaps(variantSchema)
+        const counts = gaps > 0 ? '<=' : '==='
         const variantSteps: string[] = []
+        if (gaps > 0) variantSteps.push(`let missing = ${String(total)} - dc`)
+
         if (directMatch) {
           const rawNameLen = nameBytes.length - 1
           const checks = [
-            `dc === ${String(total)}`,
+            `dc ${counts} ${String(total)}`,
             `nl === ${String(rawNameLen)}`,
           ]
           for (let byteIndex = 0; byteIndex < rawNameLen; byteIndex++) {
@@ -583,7 +662,7 @@ export class DecodeCompiler {
         } else {
           helperSteps.push(
             `case ${Compiled.key(variant.name)}: {`,
-            `if (dc !== ${String(total)}) return null`,
+            `if (!(dc ${counts} ${String(total)})) return null`,
             'depth += 1',
           )
         }
@@ -607,13 +686,19 @@ export class DecodeCompiler {
           if (step === null) return null
 
           variantSteps.push(
-            ShapeReaders.emitKeyMatch(encodedKey),
-            `let ${fieldVar}`,
-            step,
+            DecodeCompiler.emitEntry(
+              entry.field,
+              encodedKey,
+              fieldVar,
+              step,
+              'missing',
+            ),
           )
           variantFields.push(`${Compiled.key(entry.name)}: ${fieldVar}`)
           variantArgs.push(fieldVar)
         }
+
+        if (gaps > 0) variantSteps.push('if (missing !== 0) return null')
 
         const build =
           variantMaker === null

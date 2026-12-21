@@ -207,13 +207,21 @@ export class ShapeReaders {
    * @param key pre-encoded bytes
    */
   public static emitKeyMatch(key: Uint8Array): string {
+    return `if (${ShapeReaders.emitKeyTest(key)}) return null\nat += ${String(key.length)}`
+  }
+
+  /**
+   * Condition that holds for any bytes but the pre-encoded ones
+   * @param key pre-encoded bytes
+   */
+  public static emitKeyTest(key: Uint8Array): string {
     const length = key.length
     const checks: string[] = [`at + ${String(length)} > end`]
     for (let index = 0; index < length; index++) {
       checks.push(`bytes[at + ${String(index)}] !== ${String(key[index] ?? 0)}`)
     }
 
-    return `if (${checks.join(' || ')}) return null\nat += ${String(length)}`
+    return checks.join(' || ')
   }
 
   /**

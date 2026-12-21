@@ -17,7 +17,12 @@ type Encode = (packet: object, target: Uint8Array, offset: number) => number
 /**
  * Reads a packet straight off MessagePack map entries, or null
  */
-type Decode<P> = (bytes: Uint8Array, start: number, end: number) => P | null
+type Decode<P> = (
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  count: number,
+) => P | null
 
 /**
  * Compiled direct MessagePack codec for supported schemas
@@ -28,6 +33,11 @@ export class MessagePackShape<P = object> {
    * Total entries in the wire map, packet tag included
    */
   public readonly entries: number
+
+  /**
+   * Fewest map entries it reads
+   */
+  public readonly fewest: number
 
   /**
    * Constant upper bound in bytes for fixed-size schemas, or -1
@@ -51,6 +61,7 @@ export class MessagePackShape<P = object> {
 
   /**
    * @param entries total entries in the wire map
+   * @param fewest entries left once every optional is gone
    * @param fixedBound constant upper bound in bytes, or -1
    * @param measurer computes an upper bound on the body size, or null
    * @param encoder writes the body straight into a target array
@@ -58,12 +69,14 @@ export class MessagePackShape<P = object> {
    */
   private constructor(
     entries: number,
+    fewest: number,
     fixedBound: number,
     measurer: Bound | null,
     encoder: Encode,
     decoder: Decode<P> | null,
   ) {
     this.entries = entries
+    this.fewest = fewest
     this.fixedBound = fixedBound
     this.measurer = measurer
     this.encoder = encoder
@@ -118,6 +131,7 @@ export class MessagePackShape<P = object> {
     const decoder = DecodeCompiler.compile<P>(keyBytes, type)
     return new MessagePackShape<P>(
       total,
+      total - DecodeCompiler.gaps(schema),
       fixedBound,
       measurer,
       encoder,
@@ -198,8 +212,14 @@ export class MessagePackShape<P = object> {
    * @param bytes backing buffer
    * @param start first byte after the packet name
    * @param end index just past the packet
+   * @param count entries its map header gives
    */
-  public read(bytes: Uint8Array, start: number, end: number): P | null {
-    return this.decoder === null ? null : this.decoder(bytes, start, end)
+  public read(
+    bytes: Uint8Array,
+    start: number,
+    end: number,
+    count: number = this.entries,
+  ): P | null {
+    return this.decoder === null ? null : this.decoder(bytes, start, end, count)
   }
 }

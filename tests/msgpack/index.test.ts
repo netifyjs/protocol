@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { expect, spyOn, test } from 'bun:test'
 
 import {
   BinaryWebSocketFrame,
@@ -592,4 +592,72 @@ test('enforces container nesting depth in compiled MessagePack byte readers', ()
   expect<() => object>((): object => deepProtocol.read(deepTuple)).toThrow(
     'Packet is too deep',
   )
+})
+
+test('reads packets with optionals left out straight off the bytes', (): void => {
+  /**
+   * Optionals at both ends of a nested packet
+   * @class
+   */
+  class Tag extends Packet.of({
+    colour: Field.optional<string>(Field.string()),
+    id: Field.uint8(),
+    note: Field.optional<string>(Field.string()),
+  }) {}
+
+  /**
+   * Optionals at every level
+   * @class
+   */
+  class Profile extends Packet.of({
+    title: Field.optional<string>(Field.string()),
+    level: Field.uint8(),
+    tag: Field.packet<Tag>(Tag),
+    kind: Field.discriminated('kind', { tag: Tag, chat: Chat }),
+    guild: Field.optional<number>(Field.uint8()),
+  }) {}
+
+  const protocol = MessagePackProtocol.of().add<Profile>('profile', Profile)
+  const reader = spyOn(MessagePackReader.prototype, 'readRange')
+  const cases: readonly (readonly [object, object, object])[] = [
+    [{}, { id: 1 }, { id: 2 }],
+    [{ title: 'sir' }, { colour: 'red', id: 1 }, { id: 2, note: 'x' }],
+    [{ guild: 3 }, { id: 1, note: null }, { colour: 'red', id: 2, note: 'x' }],
+  ]
+
+  for (const [top, tag, kind] of cases) {
+    const { title = null, guild = null } = top as Partial<Profile>
+    const raw = {
+      type: 'profile',
+      ...(title === null ? {} : { title }),
+      level: 9,
+      tag,
+      kind: { kind: 'tag', ...kind },
+      ...(guild === null ? {} : { guild }),
+    }
+    const blank = { colour: null, note: null }
+
+    expect<object>(protocol.read(encode(raw))).toEqual(
+      Profile.from({
+        title,
+        level: 9,
+        tag: Tag.from({ ...blank, ...tag }),
+        kind: Tag.from({ ...blank, ...kind }),
+        guild,
+      }),
+    )
+  }
+
+  expect<number>(reader.mock.calls.length).toBe(0)
+  reader.mockRestore()
+
+  const whole = { type: 'profile', level: 9, tag: { id: 1 } }
+  expect<() => object>((): object => protocol.read(encode(whole))).toThrow(
+    'Field is missing',
+  )
+  expect<() => object>((): object =>
+    protocol.read(
+      encode({ ...whole, kind: { kind: 'tag', id: 2, other: null } }),
+    ),
+  ).toThrow('Field is unknown')
 })
