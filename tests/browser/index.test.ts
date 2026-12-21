@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
 
 import {
+  ByteBuf,
   ShardLink,
   ShardMap,
   WebSocketBootstrap,
@@ -1913,4 +1914,45 @@ test('guards custom shard resolvers, repeated unsubscribes, flags and trusted ty
   const childStderr = await new Response(child.stderr).text()
   expect<string>(childStderr).toBe('')
   expect<number>(childCode).toBe(0)
+})
+
+test('takes trailing bytes behind a default or a transform', (): void => {
+  const rest = Field.bytes({ prefix: 0 })
+
+  /**
+   * Room and whatever follows
+   * @class
+   */
+  class Fallback extends Packet.of({
+    room: Field.uint8(),
+    rest: Field.default<Uint8Array>(rest, new Uint8Array()),
+  }) {}
+
+  /**
+   * Room and whatever follows, held as text
+   * @class
+   */
+  class Turned extends Packet.of({
+    room: Field.uint8(),
+    rest: Field.transform<Uint8Array, string>(rest, {
+      decode: (wire: Uint8Array): string => new TextDecoder().decode(wire),
+      encode: (value: string): Uint8Array => new TextEncoder().encode(value),
+    }),
+  }) {}
+
+  const browser = BrowserProtocol.binary({ length: 2, opcode: 1 })
+    .add<Fallback>(1, Fallback)
+    .add<Turned>(2, Turned)
+  const server = BinaryProtocol.of({ length: 2, opcode: 1 })
+    .add<Fallback>(1, Fallback)
+    .add<Turned>(2, Turned)
+
+  for (const packet of [
+    Fallback.of({ room: 5, rest: Uint8Array.of(7, 8) }),
+    Turned.of({ room: 5, rest: 'hi' }),
+  ]) {
+    const bytes = browser.encode(packet)
+
+    expect<unknown>(server.decode(ByteBuf.wrap(bytes))).toEqual(packet)
+  }
 })

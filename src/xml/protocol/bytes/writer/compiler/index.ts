@@ -2,15 +2,19 @@ import { EncoderError, Runtime, type RuntimeBytes } from '@netifyjs/netify'
 
 import { Compiled } from '../../../../../compiled/index.ts'
 import type { FieldType } from '../../../../../field/base/index.ts'
-import {
+import type {
   DiscriminatedField,
-  type DiscriminatedVariants,
+  DiscriminatedVariants,
 } from '../../../../../field/discriminated/index.ts'
-import { FallbackField } from '../../../../../field/fallback/index.ts'
-import { NestedField } from '../../../../../field/nested/index.ts'
+import type { FallbackField } from '../../../../../field/fallback/index.ts'
+import {
+  type FamilyTable,
+  FieldFamily,
+} from '../../../../../field/family/index.ts'
+import type { NestedField } from '../../../../../field/nested/index.ts'
 import { OptionalField } from '../../../../../field/optional/index.ts'
-import { TransformField } from '../../../../../field/transform/index.ts'
-import { UnionField } from '../../../../../field/union/index.ts'
+import type { TransformField } from '../../../../../field/transform/index.ts'
+import type { UnionField } from '../../../../../field/union/index.ts'
 import type { SchemaEntry, SchemaType } from '../../../../../schema/index.ts'
 import type { TreeFields, TreeWrite } from '../../../../../tree/index.ts'
 import { XmlShape } from '../../../../shape/index.ts'
@@ -35,6 +39,176 @@ export class XmlWriteCompiler {
    * Cached runtime byte helpers
    */
   private static readonly runtimeBytes: RuntimeBytes = Runtime.current.bytes
+
+  /**
+   * Families left to an island
+   */
+  private static readonly none = (): null => null
+
+  /**
+   * Writes values with nothing inside
+   * @param field what it holds
+   * @param value variable it goes through
+   * @param tag suffix for helper variables
+   * @param sizeVar variable adding up the size
+   * @param failReturn expression returned on a fallback
+   * @param state compilation state
+   */
+  private static readonly leaf = (
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    sizeVar: string,
+    failReturn: string,
+    state: XmlWriteState,
+  ): XmlWritePlan | null =>
+    XmlWriteScalars.emit(field, value, tag, sizeVar, failReturn, state)
+
+  /**
+   * Writes values holding several others
+   * @param field what it holds
+   * @param value variable it goes through
+   * @param tag suffix for helper variables
+   * @param sizeVar variable adding up the size
+   * @param failReturn expression returned on a fallback
+   * @param state compilation state
+   */
+  private static readonly collection = (
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    sizeVar: string,
+    failReturn: string,
+    state: XmlWriteState,
+  ): XmlWritePlan | null =>
+    XmlWriteCollections.emit(
+      field,
+      value,
+      tag,
+      sizeVar,
+      failReturn,
+      state,
+      XmlWriteCompiler.emitValue,
+    )
+
+  /**
+   * How every family is written
+   */
+  private static readonly table: FamilyTable<
+    [string, string, string, string, XmlWriteState],
+    XmlWritePlan | null
+  > = {
+    number: XmlWriteCompiler.leaf,
+    quantized: XmlWriteCompiler.leaf,
+    bigint: XmlWriteCompiler.leaf,
+    boolean: XmlWriteCompiler.leaf,
+    text: XmlWriteCompiler.leaf,
+    bytes: XmlWriteCompiler.leaf,
+    uuid: XmlWriteCompiler.leaf,
+    flags: XmlWriteCompiler.leaf,
+    date: XmlWriteCompiler.leaf,
+    choice: XmlWriteCompiler.leaf,
+    literal: XmlWriteCompiler.leaf,
+    list: XmlWriteCompiler.collection,
+    set: XmlWriteCompiler.collection,
+    tuple: XmlWriteCompiler.collection,
+    map: XmlWriteCompiler.collection,
+    union: (
+      field: UnionField<unknown>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      failReturn: string,
+      state: XmlWriteState,
+    ): XmlWritePlan | null => {
+      const plans = field.members.map(
+        (member: FieldType<unknown>, index: number): XmlWritePlan =>
+          XmlWriteElement.emit(
+            XmlFrame.of(`_${String(index)}`),
+            member,
+            value,
+            `${tag}_u${String(index)}`,
+            sizeVar,
+            failReturn,
+            state,
+            XmlWriteCompiler.emitValue,
+          ),
+      )
+      return state.picked(field, value, tag, sizeVar, plans)
+    },
+    discriminated: (
+      field: DiscriminatedField<DiscriminatedVariants>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      failReturn: string,
+      state: XmlWriteState,
+    ): XmlWritePlan | null =>
+      XmlWriteCompiler.emitVariants(
+        field,
+        value,
+        tag,
+        sizeVar,
+        failReturn,
+        state,
+      ),
+    optional: XmlWriteCompiler.none,
+    nested: (
+      field: NestedField<unknown>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      failReturn: string,
+      state: XmlWriteState,
+    ): XmlWritePlan | null => {
+      const helperId = XmlWriteCompiler.emitHelper(field.type, state)
+      return {
+        fixed: 0,
+        bound: [
+          `const nb_${tag} = bn_${String(helperId)}(${value})`,
+          `if (nb_${tag} < 0) return -1`,
+          `${sizeVar} += nb_${tag}`,
+        ],
+        write: [`if (!wn_${String(helperId)}(${value})) return ${failReturn}`],
+      }
+    },
+    json: XmlWriteCompiler.none,
+    transform: (
+      field: TransformField<unknown, unknown>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      failReturn: string,
+      state: XmlWriteState,
+    ): XmlWritePlan | null =>
+      state.encoded(field, value, tag, (wire: string): XmlWritePlan =>
+        XmlWriteCompiler.emitValue(
+          field.inner,
+          wire,
+          `${tag}_w`,
+          sizeVar,
+          failReturn,
+          state,
+        ),
+      ),
+    fallback: (
+      field: FallbackField<unknown>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      failReturn: string,
+      state: XmlWriteState,
+    ): XmlWritePlan | null =>
+      XmlWriteCompiler.emitValue(
+        field.inner,
+        value,
+        `${tag}_d`,
+        sizeVar,
+        failReturn,
+        state,
+      ),
+    custom: XmlWriteCompiler.none,
+  }
 
   /**
    * Static helper only
@@ -259,93 +433,10 @@ export class XmlWriteCompiler {
     failReturn: string,
     state: XmlWriteState,
   ): XmlWritePlan | null {
-    const scalar = XmlWriteScalars.emit(
-      field,
-      value,
-      tag,
-      sizeVar,
-      failReturn,
-      state,
-    )
-    if (scalar !== null) return scalar
-
-    const collection = XmlWriteCollections.emit(
-      field,
-      value,
-      tag,
-      sizeVar,
-      failReturn,
-      state,
-      XmlWriteCompiler.emitValue,
-    )
-    if (collection !== null) return collection
-
-    if (FallbackField.is(field)) {
-      return XmlWriteCompiler.emitValue(
-        field.inner,
-        value,
-        `${tag}_d`,
-        sizeVar,
-        failReturn,
-        state,
-      )
-    }
-
-    if (TransformField.is(field)) {
-      return state.encoded(field, value, tag, (wire: string): XmlWritePlan =>
-        XmlWriteCompiler.emitValue(
-          field.inner,
-          wire,
-          `${tag}_w`,
-          sizeVar,
-          failReturn,
-          state,
-        ),
-      )
-    }
-
-    if (field instanceof UnionField) {
-      const plans = field.members.map(
-        (member: FieldType<unknown>, index: number): XmlWritePlan =>
-          XmlWriteElement.emit(
-            XmlFrame.of(`_${String(index)}`),
-            member,
-            value,
-            `${tag}_u${String(index)}`,
-            sizeVar,
-            failReturn,
-            state,
-            XmlWriteCompiler.emitValue,
-          ),
-      )
-      return state.picked(field, value, tag, sizeVar, plans)
-    }
-
-    if (field instanceof NestedField) {
-      const helperId = XmlWriteCompiler.emitHelper(field.type, state)
-      return {
-        fixed: 0,
-        bound: [
-          `const nb_${tag} = bn_${String(helperId)}(${value})`,
-          `if (nb_${tag} < 0) return -1`,
-          `${sizeVar} += nb_${tag}`,
-        ],
-        write: [`if (!wn_${String(helperId)}(${value})) return ${failReturn}`],
-      }
-    }
-
-    if (DiscriminatedField.is(field)) {
-      return XmlWriteCompiler.emitVariants(
-        field,
-        value,
-        tag,
-        sizeVar,
-        failReturn,
-        state,
-      )
-    }
-
-    return null
+    return FieldFamily.run<
+      [string, string, string, string, XmlWriteState],
+      XmlWritePlan | null
+    >(XmlWriteCompiler.table, field, value, tag, sizeVar, failReturn, state)
   }
 
   /**

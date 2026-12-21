@@ -2,17 +2,24 @@ import { Runtime, type RuntimeBytes } from '@netifyjs/netify'
 
 import { Compiled } from '../../../../../compiled/index.ts'
 import type { FieldType } from '../../../../../field/base/index.ts'
-import { DiscriminatedField } from '../../../../../field/discriminated/index.ts'
+import type {
+  DiscriminatedField,
+  DiscriminatedVariants,
+} from '../../../../../field/discriminated/index.ts'
 import { FallbackField } from '../../../../../field/fallback/index.ts'
-import { ListField } from '../../../../../field/list/index.ts'
-import { MapField } from '../../../../../field/map/index.ts'
-import { NestedField } from '../../../../../field/nested/index.ts'
+import {
+  type FamilyTable,
+  FieldFamily,
+} from '../../../../../field/family/index.ts'
+import type { ListField } from '../../../../../field/list/index.ts'
+import type { MapField } from '../../../../../field/map/index.ts'
+import type { NestedField } from '../../../../../field/nested/index.ts'
 import { OptionalField } from '../../../../../field/optional/index.ts'
-import { SetField } from '../../../../../field/set/index.ts'
+import type { SetField } from '../../../../../field/set/index.ts'
 import { TextField } from '../../../../../field/text/index.ts'
-import { TransformField } from '../../../../../field/transform/index.ts'
-import { TupleField } from '../../../../../field/tuple/index.ts'
-import { UnionField } from '../../../../../field/union/index.ts'
+import type { TransformField } from '../../../../../field/transform/index.ts'
+import type { TupleField } from '../../../../../field/tuple/index.ts'
+import type { UnionField } from '../../../../../field/union/index.ts'
 import { Packet } from '../../../../../packet/index.ts'
 import type { SchemaEntry, SchemaType } from '../../../../../schema/index.ts'
 import type { TreeFields } from '../../../../../tree/index.ts'
@@ -39,6 +46,262 @@ export class XmlReadCompiler {
    * Cached runtime byte helpers
    */
   private static readonly runtimeBytes: RuntimeBytes = Runtime.current.bytes
+
+  /**
+   * Families left to an island
+   */
+  private static readonly none = (): null => null
+
+  /**
+   * Reads values with nothing inside
+   * @param field what it holds
+   * @param value variable it goes through
+   * @param tag suffix for helper variables
+   * @param state compilation state
+   */
+  private static readonly leaf = (
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    state: XmlReadState,
+  ): string | null => XmlReadScalars.emit(field, value, tag, state)
+
+  /**
+   * How every family is read
+   */
+  private static readonly table: FamilyTable<
+    [string, string, XmlReadState],
+    string | null
+  > = {
+    number: XmlReadCompiler.leaf,
+    quantized: XmlReadCompiler.leaf,
+    bigint: XmlReadCompiler.leaf,
+    boolean: XmlReadCompiler.leaf,
+    text: XmlReadCompiler.leaf,
+    bytes: XmlReadCompiler.leaf,
+    uuid: XmlReadCompiler.leaf,
+    flags: XmlReadCompiler.leaf,
+    date: XmlReadCompiler.leaf,
+    choice: XmlReadCompiler.leaf,
+    literal: XmlReadCompiler.leaf,
+    list: (
+      field: ListField<unknown>,
+      value: string,
+      tag: string,
+      state: XmlReadState,
+    ): string | null => {
+      const itemVar = `li_${tag}`
+      const itemStep = XmlReadCompiler.emitEach(
+        XmlFrame.item,
+        field.item,
+        itemVar,
+        `${tag}_l`,
+        state,
+      )
+      const maxLine =
+        field.max === null
+          ? ''
+          : `if (${value}.length >= ${String(field.max)}) return null`
+      const minLine =
+        field.min === 0
+          ? ''
+          : `if (${value}.length < ${String(field.min)}) return null`
+      return [
+        `${value} = []`,
+        'depth += 1',
+        `while (${XmlReadElement.starts(XmlFrame.item, field.item)}) {`,
+        `if (depth > ${String(XmlScanner.deepest)}) return null`,
+        maxLine,
+        itemStep,
+        `${value}.push(${itemVar})`,
+        '}',
+        'depth -= 1',
+        minLine,
+      ]
+        .filter((line: string): boolean => line.length > 0)
+        .join('\n')
+    },
+    set: (
+      field: SetField<unknown>,
+      value: string,
+      tag: string,
+      state: XmlReadState,
+    ): string | null => {
+      const itemVar = `si_${tag}`
+      const itemStep = XmlReadCompiler.emitEach(
+        XmlFrame.item,
+        field.item,
+        itemVar,
+        `${tag}_s`,
+        state,
+      )
+      const maxLine =
+        field.max === null
+          ? ''
+          : `if (${value}.size >= ${String(field.max)}) return null`
+      const minLine =
+        field.min === 0
+          ? ''
+          : `if (${value}.size < ${String(field.min)}) return null`
+      return [
+        `${value} = new Set()`,
+        'depth += 1',
+        `while (${XmlReadElement.starts(XmlFrame.item, field.item)}) {`,
+        `if (depth > ${String(XmlScanner.deepest)}) return null`,
+        maxLine,
+        itemStep,
+        `if (${value}.has(${itemVar})) return null`,
+        `${value}.add(${itemVar})`,
+        '}',
+        'depth -= 1',
+        minLine,
+      ]
+        .filter((line: string): boolean => line.length > 0)
+        .join('\n')
+    },
+    tuple: (
+      field: TupleField<readonly unknown[]>,
+      value: string,
+      tag: string,
+      state: XmlReadState,
+    ): string | null => {
+      const steps: string[] =
+        field.items.length > 0
+          ? [
+              `if (depth >= ${String(XmlScanner.deepest)}) return null`,
+              'depth += 1',
+            ]
+          : []
+      const vars: string[] = []
+      for (let index = 0; index < field.items.length; index++) {
+        const itemField = field.items[index]
+        if (itemField === undefined) continue
+
+        const itemVar = `ti_${tag}_${String(index)}`
+        steps.push(
+          `let ${itemVar}`,
+          XmlReadElement.emit(
+            XmlFrame.item,
+            itemField,
+            itemVar,
+            `${tag}_t${String(index)}`,
+            state,
+            XmlReadCompiler.emitValue,
+          ),
+        )
+        vars.push(itemVar)
+      }
+
+      if (field.items.length > 0) steps.push('depth -= 1')
+      steps.push(`${value} = [${vars.join(', ')}]`)
+      return steps.join('\n')
+    },
+    map: (
+      field: MapField<unknown, unknown>,
+      value: string,
+      tag: string,
+      state: XmlReadState,
+    ): string | null => {
+      const keyVar = `mk_${tag}`
+      const valVar = `mv_${tag}`
+      const keyStep = XmlReadCompiler.emitValue(
+        field.key,
+        keyVar,
+        `${tag}_mk`,
+        state,
+      )
+      const valStep = XmlReadElement.emit(
+        XmlFrame.pair,
+        field.value,
+        valVar,
+        `${tag}_mv`,
+        state,
+        XmlReadCompiler.emitValue,
+      )
+      const entryOpen = XmlScanner.textEncoder.encode('<item><item>')
+      const maxLine =
+        field.max === null
+          ? ''
+          : `if (${value}.size >= ${String(field.max)}) return null`
+      const minLine =
+        field.min === 0
+          ? ''
+          : `if (${value}.size < ${String(field.min)}) return null`
+      return [
+        `${value} = new Map()`,
+        'depth += 2',
+        `while (${XmlReadScalars.emitByteCondition(entryOpen)}) {`,
+        `if (depth > ${String(XmlScanner.deepest)}) return null`,
+        maxLine,
+        `at += ${String(entryOpen.length)}`,
+        `let ${keyVar}`,
+        keyStep,
+        `if (${keyVar} === '__proto__') return null`,
+        `let ${valVar}`,
+        valStep,
+        `if (${value}.has(${keyVar})) return null`,
+        `${value}.set(${keyVar}, ${valVar})`,
+        '}',
+        'depth -= 2',
+        minLine,
+      ]
+        .filter((line: string): boolean => line.length > 0)
+        .join('\n')
+    },
+    union: (
+      field: UnionField<unknown>,
+      value: string,
+      tag: string,
+      state: XmlReadState,
+    ): string | null => XmlReadCompiler.emitUnion(field, value, tag, state),
+    discriminated: (
+      field: DiscriminatedField<DiscriminatedVariants>,
+      value: string,
+      tag: string,
+      state: XmlReadState,
+    ): string | null => {
+      const cases = field.entries.map((entry): string => {
+        const lead = XmlScanner.textEncoder.encode(
+          XmlShape.write(field.tag, entry.name),
+        )
+        const helper = XmlReadCompiler.emitHelper(entry.type, state)
+        return `if (${XmlReadScalars.emitByteCondition(lead)}) { at += ${String(lead.length)}; ${value} = ${helper}() }`
+      })
+      return [
+        cases.join('\nelse '),
+        'else return null',
+        `if (${value} === null) return null`,
+      ].join('\n')
+    },
+    optional: XmlReadCompiler.none,
+    nested: (
+      field: NestedField<unknown>,
+      value: string,
+      tag: string,
+      state: XmlReadState,
+    ): string | null => {
+      const helper = XmlReadCompiler.emitHelper(field.type, state)
+      return `${value} = ${helper}()\nif (${value} === null) return null`
+    },
+    json: XmlReadCompiler.none,
+    transform: (
+      field: TransformField<unknown, unknown>,
+      value: string,
+      tag: string,
+      state: XmlReadState,
+    ): string | null =>
+      state.decoded(field, value, tag, (wire: string): string =>
+        XmlReadCompiler.emitValue(field.inner, wire, `${tag}_w`, state),
+      ),
+    fallback: (
+      field: FallbackField<unknown>,
+      value: string,
+      tag: string,
+      state: XmlReadState,
+    ): string | null =>
+      XmlReadCompiler.emitValue(field.inner, value, `${tag}_d`, state),
+    custom: XmlReadCompiler.none,
+  }
 
   /**
    * Static helper only
@@ -232,192 +495,13 @@ export class XmlReadCompiler {
     tag: string,
     state: XmlReadState,
   ): string | null {
-    const scalar = XmlReadScalars.emit(field, value, tag, state)
-    if (scalar !== null) return scalar
-
-    if (field instanceof ListField) {
-      const itemVar = `li_${tag}`
-      const itemStep = XmlReadCompiler.emitEach(
-        XmlFrame.item,
-        field.item,
-        itemVar,
-        `${tag}_l`,
-        state,
-      )
-      const maxLine =
-        field.max === null
-          ? ''
-          : `if (${value}.length >= ${String(field.max)}) return null`
-      const minLine =
-        field.min === 0
-          ? ''
-          : `if (${value}.length < ${String(field.min)}) return null`
-      return [
-        `${value} = []`,
-        'depth += 1',
-        `while (${XmlReadElement.starts(XmlFrame.item, field.item)}) {`,
-        `if (depth > ${String(XmlScanner.deepest)}) return null`,
-        maxLine,
-        itemStep,
-        `${value}.push(${itemVar})`,
-        '}',
-        'depth -= 1',
-        minLine,
-      ]
-        .filter((line: string): boolean => line.length > 0)
-        .join('\n')
-    }
-
-    if (field instanceof SetField) {
-      const itemVar = `si_${tag}`
-      const itemStep = XmlReadCompiler.emitEach(
-        XmlFrame.item,
-        field.item,
-        itemVar,
-        `${tag}_s`,
-        state,
-      )
-      const maxLine =
-        field.max === null
-          ? ''
-          : `if (${value}.size >= ${String(field.max)}) return null`
-      const minLine =
-        field.min === 0
-          ? ''
-          : `if (${value}.size < ${String(field.min)}) return null`
-      return [
-        `${value} = new Set()`,
-        'depth += 1',
-        `while (${XmlReadElement.starts(XmlFrame.item, field.item)}) {`,
-        `if (depth > ${String(XmlScanner.deepest)}) return null`,
-        maxLine,
-        itemStep,
-        `if (${value}.has(${itemVar})) return null`,
-        `${value}.add(${itemVar})`,
-        '}',
-        'depth -= 1',
-        minLine,
-      ]
-        .filter((line: string): boolean => line.length > 0)
-        .join('\n')
-    }
-
-    if (TupleField.is(field)) {
-      const steps: string[] =
-        field.items.length > 0
-          ? [
-              `if (depth >= ${String(XmlScanner.deepest)}) return null`,
-              'depth += 1',
-            ]
-          : []
-      const vars: string[] = []
-      for (let index = 0; index < field.items.length; index++) {
-        const itemField = field.items[index]
-        if (itemField === undefined) continue
-
-        const itemVar = `ti_${tag}_${String(index)}`
-        steps.push(
-          `let ${itemVar}`,
-          XmlReadElement.emit(
-            XmlFrame.item,
-            itemField,
-            itemVar,
-            `${tag}_t${String(index)}`,
-            state,
-            XmlReadCompiler.emitValue,
-          ),
-        )
-        vars.push(itemVar)
-      }
-
-      if (field.items.length > 0) steps.push('depth -= 1')
-      steps.push(`${value} = [${vars.join(', ')}]`)
-      return steps.join('\n')
-    }
-
-    if (field instanceof MapField) {
-      const keyVar = `mk_${tag}`
-      const valVar = `mv_${tag}`
-      const keyStep = XmlReadCompiler.emitValue(
-        field.key,
-        keyVar,
-        `${tag}_mk`,
-        state,
-      )
-      const valStep = XmlReadElement.emit(
-        XmlFrame.pair,
-        field.value,
-        valVar,
-        `${tag}_mv`,
-        state,
-        XmlReadCompiler.emitValue,
-      )
-      const entryOpen = XmlScanner.textEncoder.encode('<item><item>')
-      const maxLine =
-        field.max === null
-          ? ''
-          : `if (${value}.size >= ${String(field.max)}) return null`
-      const minLine =
-        field.min === 0
-          ? ''
-          : `if (${value}.size < ${String(field.min)}) return null`
-      return [
-        `${value} = new Map()`,
-        'depth += 2',
-        `while (${XmlReadScalars.emitByteCondition(entryOpen)}) {`,
-        `if (depth > ${String(XmlScanner.deepest)}) return null`,
-        maxLine,
-        `at += ${String(entryOpen.length)}`,
-        `let ${keyVar}`,
-        keyStep,
-        `if (${keyVar} === '__proto__') return null`,
-        `let ${valVar}`,
-        valStep,
-        `if (${value}.has(${keyVar})) return null`,
-        `${value}.set(${keyVar}, ${valVar})`,
-        '}',
-        'depth -= 2',
-        minLine,
-      ]
-        .filter((line: string): boolean => line.length > 0)
-        .join('\n')
-    }
-
-    if (FallbackField.is(field)) {
-      return XmlReadCompiler.emitValue(field.inner, value, `${tag}_d`, state)
-    }
-
-    if (TransformField.is(field)) {
-      return state.decoded(field, value, tag, (wire: string): string =>
-        XmlReadCompiler.emitValue(field.inner, wire, `${tag}_w`, state),
-      )
-    }
-
-    if (field instanceof UnionField) {
-      return XmlReadCompiler.emitUnion(field, value, tag, state)
-    }
-
-    if (field instanceof NestedField) {
-      const helper = XmlReadCompiler.emitHelper(field.type, state)
-      return `${value} = ${helper}()\nif (${value} === null) return null`
-    }
-
-    if (DiscriminatedField.is(field)) {
-      const cases = field.entries.map((entry): string => {
-        const lead = XmlScanner.textEncoder.encode(
-          XmlShape.write(field.tag, entry.name),
-        )
-        const helper = XmlReadCompiler.emitHelper(entry.type, state)
-        return `if (${XmlReadScalars.emitByteCondition(lead)}) { at += ${String(lead.length)}; ${value} = ${helper}() }`
-      })
-      return [
-        cases.join('\nelse '),
-        'else return null',
-        `if (${value} === null) return null`,
-      ].join('\n')
-    }
-
-    return null
+    return FieldFamily.run<[string, string, XmlReadState], string | null>(
+      XmlReadCompiler.table,
+      field,
+      value,
+      tag,
+      state,
+    )
   }
 
   /**

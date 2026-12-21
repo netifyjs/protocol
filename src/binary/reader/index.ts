@@ -7,6 +7,7 @@ import {
 } from '@netifyjs/netify'
 
 import type { PrefixSize } from '../../field/text/index.ts'
+import { UuidField } from '../../field/uuid/index.ts'
 
 /**
  * Reads the fields of one packet straight off its bytes, never past its end
@@ -536,6 +537,13 @@ export class PacketReader {
     }
 
     return PacketReader.runtimeBytes.utf8Slice(bytes, at, finish)
+  }
+
+  /**
+   * A UUID
+   */
+  public uuid(): string {
+    return UuidField.readBytes(this.source, this.take(UuidField.byteLength))
   }
 
   /**

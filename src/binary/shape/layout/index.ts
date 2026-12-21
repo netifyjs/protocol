@@ -1,11 +1,18 @@
 import type { Endian } from '@netifyjs/netify'
 
+import { BinaryFieldInspector } from '../../../bytes/inspect/index.ts'
+import type { Read } from '../../../bytes/read/index.ts'
+import { BinaryFieldReaders } from '../../../bytes/readers/index.ts'
+import { BinaryTraits } from '../../../bytes/traits/index.ts'
+import type { Write } from '../../../bytes/write/index.ts'
+import { BinaryFieldWriters } from '../../../bytes/writers/index.ts'
 import type { FieldType } from '../../../field/base/index.ts'
 import type { SchemaEntry, SchemaType } from '../../../schema/index.ts'
 import { Stash } from '../../../stash/index.ts'
 import type { PacketReader } from '../../reader/index.ts'
 import type { PacketWriter } from '../../writer/index.ts'
 import type { Bound } from '../bound/index.ts'
+import { BinaryCarry } from '../carry/index.ts'
 import type { Decode } from '../decode/index.ts'
 import { DirectBits } from '../direct/bits/index.ts'
 import type { DirectRead } from '../direct/read/index.ts'
@@ -13,22 +20,17 @@ import { DirectReadCompiler } from '../direct/reader/index.ts'
 import type { DirectWrite } from '../direct/write/index.ts'
 import { DirectWriteCompiler } from '../direct/writer/index.ts'
 import type { Encode } from '../encode/index.ts'
-import { BinaryFieldInspector } from '../inspect/index.ts'
 import { BinaryShapePlan } from '../plan/index.ts'
-import type { Read } from '../read/index.ts'
-import { BinaryFieldReaders } from '../readers/index.ts'
 import type { ShapeResolver } from '../resolver/index.ts'
 import type { Size } from '../size/index.ts'
 import { BinaryFieldSizers } from '../sizers/index.ts'
-import type { BinaryUnit } from '../unit/index.ts'
-import type { Write } from '../write/index.ts'
-import { BinaryFieldWriters } from '../writers/index.ts'
+import type { SizedUnit } from '../unit/index.ts'
 
 /**
  * A packet's schema turned into binary read and write steps
  * @class
  */
-export class BinaryShape<P> implements BinaryUnit<P> {
+export class BinaryShape<P> implements SizedUnit<P> {
   /**
    * Handed to packets with nothing to carry
    */
@@ -64,12 +66,7 @@ export class BinaryShape<P> implements BinaryUnit<P> {
   /**
    * Bytes the fields of a fixed width take together
    */
-  public fixed: number
-
-  /**
-   * Whether the packet has a static non-recursive wire size
-   */
-  public fixedOnly: boolean
+  private fixed: number
 
   /**
    * Names of the fields whose size depends on their value
@@ -131,7 +128,6 @@ export class BinaryShape<P> implements BinaryUnit<P> {
     this.reads = []
     this.writes = []
     this.fixed = 0
-    this.fixedOnly = false
     this.varied = []
     this.variedFields = []
     this.sizes = []
@@ -139,7 +135,7 @@ export class BinaryShape<P> implements BinaryUnit<P> {
     this.encoder = BinaryShape.unready
     this.measurer = BinaryShape.unready
     this.exact = true
-    this.carries = BinaryFieldInspector.carries(type)
+    this.carries = BinaryCarry.packet(type)
     this.stash = new Stash()
     this.endian = endian
   }
@@ -173,7 +169,7 @@ export class BinaryShape<P> implements BinaryUnit<P> {
 
     const resolve: ShapeResolver = (
       nested: SchemaType<unknown>,
-    ): BinaryUnit<unknown> => BinaryShape.of<unknown>(nested, known, endian)
+    ): SizedUnit<unknown> => BinaryShape.of<unknown>(nested, known, endian)
 
     for (const entry of type.schema.entries) shape.compile(entry, resolve)
 
@@ -287,10 +283,10 @@ export class BinaryShape<P> implements BinaryUnit<P> {
     this.names.push(entry.name)
     this.reads.push(BinaryFieldReaders.compile(entry.field, resolve))
     this.writes.push(BinaryFieldWriters.compile(entry.field, resolve))
-    this.exact &&= BinaryFieldInspector.exact(
+    this.exact &&= BinaryTraits.of(
       entry.field,
       new Set<unknown>([this.type]),
-    )
+    ).exact
 
     if (typeof size === 'number') {
       this.fixed += size
@@ -306,7 +302,6 @@ export class BinaryShape<P> implements BinaryUnit<P> {
    * Compiles the read, write and size steps into one function each
    */
   private seal(): void {
-    this.fixedOnly = this.varied.length === 0 && Number.isFinite(this.fixed)
     this.decoder = BinaryShapePlan.compileDecode<P>(
       this.type,
       this.names,

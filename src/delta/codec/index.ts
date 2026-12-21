@@ -1,25 +1,26 @@
 import { ByteBuf, DecoderError, EncoderError } from '@netifyjs/netify'
 
 import { PacketReader } from '../../binary/reader/index.ts'
-import type { WireCache } from '../../binary/shape/cache/index.ts'
 import { BinaryShape, type DirectRead } from '../../binary/shape/index.ts'
-import type { Read } from '../../binary/shape/read/index.ts'
-import { BinaryFieldReaders } from '../../binary/shape/readers/index.ts'
-import type { ShapeResolver } from '../../binary/shape/resolver/index.ts'
-import type { BinaryUnit } from '../../binary/shape/unit/index.ts'
-import type { Write } from '../../binary/shape/write/index.ts'
-import { BinaryFieldWriters } from '../../binary/shape/writers/index.ts'
 import { PacketWriter } from '../../binary/writer/index.ts'
+import type { Read } from '../../bytes/read/index.ts'
+import { BinaryFieldReaders } from '../../bytes/readers/index.ts'
+import type { BinaryResolver } from '../../bytes/resolver/index.ts'
+import type { BinaryUnit } from '../../bytes/unit/index.ts'
+import type { Write } from '../../bytes/write/index.ts'
+import { BinaryFieldWriters } from '../../bytes/writers/index.ts'
 import { TransformField } from '../../field/transform/index.ts'
 import { Packet } from '../../packet/index.ts'
 import type { SchemaEntry, SchemaType } from '../../schema/index.ts'
 import type { DeltaApplier } from '../applier/index.ts'
+import type { WireCache } from '../cache/index.ts'
 import type { FieldEqual } from '../comparator/index.ts'
 import type { DeltaDiffer } from '../differ/index.ts'
 import { FieldEquality } from '../equal/index.ts'
 import type { PacketMaker } from '../maker/index.ts'
 import type { DeltaMerger } from '../merger/index.ts'
 import { DeltaPlan } from '../plan/index.ts'
+import { DeltaWriter } from '../writer/index.ts'
 
 /**
  * Dirty-field bitmask delta encoder and decoder over a packet schema
@@ -87,16 +88,6 @@ export class DeltaCodec<P extends object> {
   private readonly reads: readonly Read[]
 
   /**
-   * Compiled field writers aligned with schema entries
-   */
-  private readonly writes: readonly Write[]
-
-  /**
-   * Positional constructor for plain packet subclasses, or null
-   */
-  private readonly maker: PacketMaker<P> | null
-
-  /**
    * Compiled sparse patch applier for plain packet subclasses, or null
    */
   private readonly applier: DeltaApplier<P> | null
@@ -107,24 +98,14 @@ export class DeltaCodec<P extends object> {
   private readonly merger: DeltaMerger<P> | null
 
   /**
-   * Compiled unrolled diff encoder over schema fields, or null
+   * Compiled unrolled diff encoder over schema fields
    */
-  private readonly differ: DeltaDiffer<P> | null
+  private readonly differ: DeltaDiffer<P>
 
   /**
-   * Compiled direct full-snapshot reader, or null
+   * Compiled direct full-snapshot reader
    */
-  private readonly fastRead: DirectRead<P> | null
-
-  /**
-   * Reusable positional scratch array used as a fallback under strict CSP, or null
-   */
-  private readonly scratch: unknown[] | null
-
-  /**
-   * Equality comparators aligned with schema entries
-   */
-  private readonly comparators: readonly FieldEqual[]
+  private readonly fastRead: DirectRead<P>
 
   /**
    * Wire caches shared between transform equality checks and writers
@@ -182,19 +163,12 @@ export class DeltaCodec<P extends object> {
     this.entries = type.schema.entries
     this.shape = shape
     this.reads = reads
-    this.writes = writes
     this.maskWidth = maskWidth
     this.validMask = validMask
-    this.maker = maker
     this.applier = applier
     this.merger = merger
     this.differ = differ
     this.fastRead = fastRead
-    this.scratch =
-      maker !== null && (applier === null || merger === null)
-        ? new Array<unknown>(type.schema.entries.length)
-        : null
-    this.comparators = comparators
     this.transformCaches = transformCaches
     this.writer = new PacketWriter(DeltaCodec.writerLimit, 'big')
     this.reader = new PacketReader('big')
@@ -227,7 +201,7 @@ export class DeltaCodec<P extends object> {
       )
     }
 
-    const resolve: ShapeResolver = (
+    const resolve: BinaryResolver = (
       nested: SchemaType<unknown>,
     ): BinaryUnit<unknown> => BinaryShape.of<unknown>(nested, knownShapes)
     const maskWidth: 1 | 2 | 4 = count <= 8 ? 1 : count <= 16 ? 2 : 4
@@ -248,7 +222,7 @@ export class DeltaCodec<P extends object> {
           wire: undefined,
         }
         transformCaches.push(cache)
-        writes.push(BinaryFieldWriters.compile(entry.field, resolve, cache))
+        writes.push(DeltaWriter.transform(entry.field, resolve, cache))
         comparators.push(FieldEquality.of(entry.field, seen, cache))
       } else {
         writes.push(BinaryFieldWriters.compile(entry.field, resolve))
@@ -307,10 +281,7 @@ export class DeltaCodec<P extends object> {
 
     if (this.transformCaches.length > 0) {
       try {
-        mask =
-          this.differ !== null
-            ? this.differ(previous, next, trustedPrevious, this.writer)
-            : this.diffFallback(previous, next, trustedPrevious)
+        mask = this.differ(previous, next, trustedPrevious, this.writer)
 
         if (this.hasSchemaRules) {
           const breach = this.type.schema.breach(next)
@@ -320,10 +291,7 @@ export class DeltaCodec<P extends object> {
         this.clearTransformCaches()
       }
     } else {
-      mask =
-        this.differ !== null
-          ? this.differ(previous, next, trustedPrevious, this.writer)
-          : this.diffFallback(previous, next, trustedPrevious)
+      mask = this.differ(previous, next, trustedPrevious, this.writer)
 
       if (this.hasSchemaRules) {
         const breach = this.type.schema.breach(next)
@@ -336,39 +304,6 @@ export class DeltaCodec<P extends object> {
     this.writer.put(0, 1, DeltaCodec.deltaMode)
     this.writer.put(1, this.maskWidth, mask)
     return this.writer.copy()
-  }
-
-  /**
-   * Fallback loop diffing fields under strict CSP
-   * @param previous baseline packet state
-   * @param next updated packet state
-   * @param trustedPrevious whether the baseline is a trusted class instance
-   */
-  private diffFallback(previous: P, next: P, trustedPrevious: boolean): number {
-    const entries = this.entries
-    const previousRecord = previous as Readonly<Record<string, unknown>>
-    const nextRecord = next as Readonly<Record<string, unknown>>
-    let mask = 0
-
-    for (let index = 0; index < entries.length; index++) {
-      const entry = entries[index]
-      const equal = this.comparators[index]
-      const write = this.writes[index]
-      if (entry === undefined || equal === undefined || write === undefined) {
-        continue
-      }
-
-      const nextValue = nextRecord[entry.name]
-      if (!equal(previousRecord[entry.name], nextValue)) {
-        mask = (mask | (1 << index)) >>> 0
-        write(nextValue, this.writer)
-      } else if (!trustedPrevious) {
-        const reason = entry.field.refusal(nextValue)
-        if (reason !== null) throw new EncoderError(reason)
-      }
-    }
-
-    return mask
   }
 
   /**
@@ -392,25 +327,7 @@ export class DeltaCodec<P extends object> {
       throw new DecoderError('Delta mode is invalid')
     }
 
-    if (this.fastRead !== null) {
-      return this.fastRead(bytes, 1, bytes.length)
-    }
-
-    const buffer = ByteBuf.wrapInto(bytes, this.buffer)
-    buffer.readerIndex = 1
-    this.reader.begin(buffer, bytes.length)
-
-    try {
-      const packet = this.shape.read(this.reader)
-      if (this.reader.remaining !== 0) {
-        throw new DecoderError('Packet has bytes left over')
-      }
-
-      return packet
-    } finally {
-      this.reader.reset()
-      buffer.clearBacking()
-    }
+    return this.fastRead(bytes, 1, bytes.length)
   }
 
   /**
@@ -445,32 +362,6 @@ export class DeltaCodec<P extends object> {
       let packet: P
       if (this.applier !== null) {
         packet = this.applier(base, mask, this.reader)
-      } else if (this.maker !== null) {
-        const baseRecord = base as Readonly<Record<string, unknown>>
-        const entries = this.entries
-        const count = entries.length
-        const values = this.scratch ?? new Array<unknown>(count)
-
-        try {
-          for (let index = 0; index < count; index++) {
-            const entry = entries[index]
-            const read = this.reads[index]
-            if (entry === undefined || read === undefined) continue
-
-            values[index] =
-              (mask & (1 << index)) !== 0
-                ? read(this.reader)
-                : baseRecord[entry.name]
-          }
-
-          if (this.reader.remaining !== 0) {
-            throw new DecoderError('Packet has bytes left over')
-          }
-
-          packet = new this.maker(...values)
-        } finally {
-          values.fill(undefined)
-        }
       } else {
         const baseRecord = base as Readonly<Record<string, unknown>>
         const entries = this.entries
@@ -524,26 +415,6 @@ export class DeltaCodec<P extends object> {
     const patchRecord = changes as Readonly<Record<string, unknown>>
     const entries = this.entries
     const count = entries.length
-
-    if (this.maker !== null) {
-      const values = this.scratch ?? new Array<unknown>(count)
-      try {
-        for (let index = 0; index < count; index++) {
-          const entry = entries[index]
-          if (entry === undefined) continue
-
-          const name = entry.name
-          const next = Object.hasOwn(patchRecord, name)
-            ? patchRecord[name]
-            : undefined
-          values[index] = next !== undefined ? next : baseRecord[name]
-        }
-
-        return new this.maker(...values)
-      } finally {
-        values.fill(undefined)
-      }
-    }
 
     const values: Record<string, unknown> = {}
     for (let index = 0; index < count; index++) {

@@ -231,13 +231,14 @@ export class JsonByteWriter {
     failReturn: string,
     context: JsonWriteContext,
   ): WritePlan {
-    const plan = JsonByteWriter.emitBody(
+    const plan = JsonWriteContainers.emit(
       field,
       value,
       tag,
       sizeVar,
       failReturn,
       context,
+      JsonByteWriter.emitDelegate,
     )
     if (plan === null) {
       return JsonWriteIsland.emit(field, value, tag, sizeVar, context)
@@ -257,43 +258,5 @@ export class JsonByteWriter {
         `if (rr_${tag} !== null) throw new Failure(rr_${tag})`,
       ],
     }
-  }
-
-  /**
-   * Unwrapped bound and write statements for one JSON field value, or null
-   * @param field what it holds
-   * @param value local variable holding the value
-   * @param tag suffix for helper variables
-   * @param sizeVar accumulator variable name for bound steps
-   * @param failReturn expression returned on escape fallback
-   * @param context compilation state
-   */
-  private static emitBody(
-    field: FieldType<unknown>,
-    value: string,
-    tag: string,
-    sizeVar: string,
-    failReturn: string,
-    context: JsonWriteContext,
-  ): WritePlan | null {
-    const primitive = JsonWritePrimitives.emit(
-      field,
-      value,
-      tag,
-      sizeVar,
-      failReturn,
-      context,
-    )
-    if (primitive !== null) return primitive
-
-    return JsonWriteContainers.emit(
-      field,
-      value,
-      tag,
-      sizeVar,
-      failReturn,
-      context,
-      JsonByteWriter.emitDelegate,
-    )
   }
 }

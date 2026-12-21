@@ -6,18 +6,21 @@ import {
 } from '@netifyjs/netify'
 
 import type { FieldType } from '../../field/base/index.ts'
-import { CustomField } from '../../field/custom/index.ts'
-import { DiscriminatedField } from '../../field/discriminated/index.ts'
-import { FallbackField } from '../../field/fallback/index.ts'
-import { FlagsField } from '../../field/flags/index.ts'
-import { ListField } from '../../field/list/index.ts'
-import { MapField } from '../../field/map/index.ts'
-import { NestedField } from '../../field/nested/index.ts'
-import { OptionalField } from '../../field/optional/index.ts'
-import { SetField } from '../../field/set/index.ts'
-import { TransformField } from '../../field/transform/index.ts'
-import { TupleField } from '../../field/tuple/index.ts'
-import { UnionField } from '../../field/union/index.ts'
+import type {
+  DiscriminatedField,
+  DiscriminatedVariants,
+} from '../../field/discriminated/index.ts'
+import type { FallbackField } from '../../field/fallback/index.ts'
+import { type FamilyTable, FieldFamily } from '../../field/family/index.ts'
+import type { FlagsField } from '../../field/flags/index.ts'
+import type { ListField } from '../../field/list/index.ts'
+import type { MapField } from '../../field/map/index.ts'
+import type { NestedField } from '../../field/nested/index.ts'
+import type { OptionalField } from '../../field/optional/index.ts'
+import type { SetField } from '../../field/set/index.ts'
+import type { TransformField } from '../../field/transform/index.ts'
+import type { TupleField } from '../../field/tuple/index.ts'
+import type { UnionField } from '../../field/union/index.ts'
 import type { SchemaType } from '../../schema/index.ts'
 import { TreeTag } from '../../tree/tag/index.ts'
 
@@ -133,6 +136,187 @@ export class XmlShape {
    * Each field's converter by element name
    */
   private readonly fields: Map<string, Convert>
+
+  /**
+   * Families held as text
+   */
+  private static readonly held = (): Convert => XmlShape.text
+
+  /**
+   * How every family is lifted out of its element
+   */
+  private static readonly table: FamilyTable<
+    [Map<unknown, XmlShape>],
+    Convert
+  > = {
+    number: XmlShape.held,
+    quantized: XmlShape.held,
+    bigint: XmlShape.held,
+    boolean: XmlShape.held,
+    text: XmlShape.held,
+    bytes: XmlShape.held,
+    uuid: XmlShape.held,
+    flags: (field: FlagsField<string>): Convert => {
+      const allowed = new Set<string>()
+      for (const name of field.names) {
+        if (!XmlShape.valid(name)) throw new Error('Flag name is invalid')
+        allowed.add(name)
+      }
+
+      return (value: RuntimeXmlValue): Record<string, string> => {
+        const children = XmlShape.children(value)
+        const out: Record<string, string> = {}
+
+        for (const name in children) {
+          if (!allowed.has(name)) throw new DecoderError('Field is unknown')
+
+          const child = children[name]
+          if (child === undefined || Array.isArray(child)) {
+            throw new DecoderError('Field is repeated')
+          }
+
+          out[name] = XmlShape.text(child)
+        }
+
+        return out
+      }
+    },
+    date: XmlShape.held,
+    choice: XmlShape.held,
+    literal: XmlShape.held,
+    list: (
+      field: ListField<unknown>,
+      known: Map<unknown, XmlShape>,
+    ): Convert => {
+      const item = XmlShape.converter(field.item, known)
+      return (value: RuntimeXmlValue): unknown[] =>
+        XmlShape.items(value, 'List is invalid').map(item)
+    },
+    set: (field: SetField<unknown>, known: Map<unknown, XmlShape>): Convert => {
+      const item = XmlShape.converter(field.item, known)
+      return (value: RuntimeXmlValue): unknown[] =>
+        XmlShape.items(value, 'Set is invalid').map(item)
+    },
+    tuple: (
+      field: TupleField<readonly unknown[]>,
+      known: Map<unknown, XmlShape>,
+    ): Convert => {
+      const items = field.items.map((item: FieldType<unknown>): Convert =>
+        XmlShape.converter(item, known),
+      )
+      return (value: RuntimeXmlValue): unknown[] => {
+        const children = XmlShape.items(value, 'Tuple is invalid')
+        if (children.length !== items.length) {
+          throw new DecoderError('Tuple is invalid')
+        }
+
+        return children.map((child: RuntimeXmlValue, index: number): unknown =>
+          items[index]?.(child),
+        )
+      }
+    },
+    map: (
+      field: MapField<unknown, unknown>,
+      known: Map<unknown, XmlShape>,
+    ): Convert => XmlShape.mapConverter(field, known),
+    union: (
+      field: UnionField<unknown>,
+      known: Map<unknown, XmlShape>,
+    ): Convert => {
+      const members = field.members.map((member: FieldType<unknown>): Convert =>
+        XmlShape.converter(member, known),
+      )
+      return (value: RuntimeXmlValue): TreeTag => {
+        const children = XmlShape.children(value)
+        const [name, extra] = Object.keys(children)
+        const index = name === undefined ? -1 : XmlShape.tagIndex(name)
+        const member = members[index]
+        const child = name === undefined ? undefined : children[name]
+        if (
+          extra !== undefined ||
+          member === undefined ||
+          child === undefined ||
+          Array.isArray(child)
+        ) {
+          throw new DecoderError('Union is invalid')
+        }
+
+        return TreeTag.of(index, member(child))
+      }
+    },
+    discriminated: (
+      field: DiscriminatedField<DiscriminatedVariants>,
+      known: Map<unknown, XmlShape>,
+    ): Convert => {
+      if (!XmlShape.valid(field.tag)) throw new Error('Tag name is invalid')
+
+      const shapes = new Map<string, XmlShape>()
+      for (const entry of field.entries) {
+        shapes.set(entry.name, XmlShape.of(entry.type, known))
+      }
+
+      const tag = field.tag
+      return (value: RuntimeXmlValue): Record<string, unknown> => {
+        const children = XmlShape.children(value)
+        const rawTag = Object.hasOwn(children, tag) ? children[tag] : undefined
+        if (rawTag === undefined) {
+          throw new DecoderError('Variant is unknown')
+        }
+
+        if (Array.isArray(rawTag)) {
+          throw new DecoderError('Field is repeated')
+        }
+
+        const tagName = XmlShape.text(rawTag)
+        const shape = shapes.get(tagName)
+        if (shape === undefined) throw new DecoderError('Variant is unknown')
+        if (XmlShape.depth >= XmlShape.deepest) {
+          throw new DecoderError('Packet is too deep')
+        }
+
+        XmlShape.depth += 1
+        try {
+          const out = shape.read(children, tag)
+          out[tag] = tagName
+          return out
+        } finally {
+          XmlShape.depth -= 1
+        }
+      }
+    },
+    optional: (
+      field: OptionalField<unknown>,
+      known: Map<unknown, XmlShape>,
+    ): Convert => XmlShape.nullable(XmlShape.converter(field.inner, known)),
+    nested: (
+      field: NestedField<unknown>,
+      known: Map<unknown, XmlShape>,
+    ): Convert => {
+      const shape = XmlShape.of(field.type, known)
+      return (value: RuntimeXmlValue): unknown => {
+        if (XmlShape.depth >= XmlShape.deepest) {
+          throw new DecoderError('Packet is too deep')
+        }
+
+        XmlShape.depth += 1
+        try {
+          return shape.read(value)
+        } finally {
+          XmlShape.depth -= 1
+        }
+      }
+    },
+    json: XmlShape.held,
+    transform: (
+      field: TransformField<unknown, unknown>,
+      known: Map<unknown, XmlShape>,
+    ): Convert => XmlShape.converter(field.inner, known),
+    fallback: (
+      field: FallbackField<unknown>,
+      known: Map<unknown, XmlShape>,
+    ): Convert => XmlShape.converter(field.inner, known),
+    custom: (): Convert => XmlShape.nullable(XmlShape.text),
+  }
 
   /**
    * @param fields each field's converter by element name
@@ -302,149 +486,11 @@ export class XmlShape {
     field: FieldType<unknown>,
     known: Map<unknown, XmlShape>,
   ): Convert {
-    if (field instanceof NestedField) {
-      const shape = XmlShape.of(field.type, known)
-      return (value: RuntimeXmlValue): unknown => {
-        if (XmlShape.depth >= XmlShape.deepest) {
-          throw new DecoderError('Packet is too deep')
-        }
-
-        XmlShape.depth += 1
-        try {
-          return shape.read(value)
-        } finally {
-          XmlShape.depth -= 1
-        }
-      }
-    }
-
-    if (field instanceof ListField) {
-      const item = XmlShape.converter(field.item, known)
-      return (value: RuntimeXmlValue): unknown[] =>
-        XmlShape.items(value, 'List is invalid').map(item)
-    }
-
-    if (field instanceof SetField) {
-      const item = XmlShape.converter(field.item, known)
-      return (value: RuntimeXmlValue): unknown[] =>
-        XmlShape.items(value, 'Set is invalid').map(item)
-    }
-
-    if (FlagsField.is(field)) {
-      const allowed = new Set<string>()
-      for (const name of field.names) {
-        if (!XmlShape.valid(name)) throw new Error('Flag name is invalid')
-        allowed.add(name)
-      }
-
-      return (value: RuntimeXmlValue): Record<string, string> => {
-        const children = XmlShape.children(value)
-        const out: Record<string, string> = {}
-
-        for (const name in children) {
-          if (!allowed.has(name)) throw new DecoderError('Field is unknown')
-
-          const child = children[name]
-          if (child === undefined || Array.isArray(child)) {
-            throw new DecoderError('Field is repeated')
-          }
-
-          out[name] = XmlShape.text(child)
-        }
-
-        return out
-      }
-    }
-
-    if (DiscriminatedField.is(field)) {
-      if (!XmlShape.valid(field.tag)) throw new Error('Tag name is invalid')
-
-      const shapes = new Map<string, XmlShape>()
-      for (const entry of field.entries) {
-        shapes.set(entry.name, XmlShape.of(entry.type, known))
-      }
-
-      const tag = field.tag
-      return (value: RuntimeXmlValue): Record<string, unknown> => {
-        const children = XmlShape.children(value)
-        const rawTag = Object.hasOwn(children, tag) ? children[tag] : undefined
-        if (rawTag === undefined) {
-          throw new DecoderError('Variant is unknown')
-        }
-
-        if (Array.isArray(rawTag)) {
-          throw new DecoderError('Field is repeated')
-        }
-
-        const tagName = XmlShape.text(rawTag)
-        const shape = shapes.get(tagName)
-        if (shape === undefined) throw new DecoderError('Variant is unknown')
-        if (XmlShape.depth >= XmlShape.deepest) {
-          throw new DecoderError('Packet is too deep')
-        }
-
-        XmlShape.depth += 1
-        try {
-          const out = shape.read(children, tag)
-          out[tag] = tagName
-          return out
-        } finally {
-          XmlShape.depth -= 1
-        }
-      }
-    }
-
-    if (FallbackField.is(field) || TransformField.is(field)) {
-      return XmlShape.converter(field.inner, known)
-    }
-
-    if (field instanceof OptionalField) {
-      return XmlShape.nullable(XmlShape.converter(field.inner, known))
-    }
-
-    if (field instanceof CustomField) return XmlShape.nullable(XmlShape.text)
-
-    if (TupleField.is(field)) {
-      const items = field.items.map((item: FieldType<unknown>): Convert =>
-        XmlShape.converter(item, known),
-      )
-      return (value: RuntimeXmlValue): unknown[] => {
-        const children = XmlShape.items(value, 'Tuple is invalid')
-        if (children.length !== items.length) {
-          throw new DecoderError('Tuple is invalid')
-        }
-
-        return children.map((child: RuntimeXmlValue, index: number): unknown =>
-          items[index]?.(child),
-        )
-      }
-    }
-
-    if (field instanceof MapField) return XmlShape.mapConverter(field, known)
-    if (field instanceof UnionField) {
-      const members = field.members.map((member: FieldType<unknown>): Convert =>
-        XmlShape.converter(member, known),
-      )
-      return (value: RuntimeXmlValue): TreeTag => {
-        const children = XmlShape.children(value)
-        const [name, extra] = Object.keys(children)
-        const index = name === undefined ? -1 : XmlShape.tagIndex(name)
-        const member = members[index]
-        const child = name === undefined ? undefined : children[name]
-        if (
-          extra !== undefined ||
-          member === undefined ||
-          child === undefined ||
-          Array.isArray(child)
-        ) {
-          throw new DecoderError('Union is invalid')
-        }
-
-        return TreeTag.of(index, member(child))
-      }
-    }
-
-    return XmlShape.text
+    return FieldFamily.run<[Map<unknown, XmlShape>], Convert>(
+      XmlShape.table,
+      field,
+      known,
+    )
   }
 
   /**

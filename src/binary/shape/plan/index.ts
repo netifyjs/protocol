@@ -1,5 +1,8 @@
 import { DecoderError, EncoderError } from '@netifyjs/netify'
 
+import type { Read } from '../../../bytes/read/index.ts'
+import { BinaryTraits } from '../../../bytes/traits/index.ts'
+import type { Write } from '../../../bytes/write/index.ts'
 import { Compiled } from '../../../compiled/index.ts'
 import type { FieldType } from '../../../field/base/index.ts'
 import { BigIntField } from '../../../field/bigint/index.ts'
@@ -11,6 +14,7 @@ import { MapField } from '../../../field/map/index.ts'
 import { NestedField } from '../../../field/nested/index.ts'
 import { NumberField } from '../../../field/number/index.ts'
 import { OptionalField } from '../../../field/optional/index.ts'
+import { FieldParts } from '../../../field/parts/index.ts'
 import { SetField } from '../../../field/set/index.ts'
 import { TextField } from '../../../field/text/index.ts'
 import { TupleField } from '../../../field/tuple/index.ts'
@@ -20,11 +24,8 @@ import type { Bound } from '../bound/index.ts'
 import type { Decode } from '../decode/index.ts'
 import { DirectBits } from '../direct/bits/index.ts'
 import type { Encode } from '../encode/index.ts'
-import { BinaryFieldInspector } from '../inspect/index.ts'
-import type { Read } from '../read/index.ts'
 import type { Size } from '../size/index.ts'
 import type { BoundWalk } from '../walk/index.ts'
-import type { Write } from '../write/index.ts'
 
 /**
  * Compiles packet-level read, write and bound functions from field steps
@@ -326,7 +327,7 @@ export class BinaryShapePlan {
       )
     }
 
-    const fixed = BinaryFieldInspector.most(field)
+    const fixed = BinaryTraits.of(field).most
     if (fixed !== null) {
       return fixed === 0 ? [] : [`total += ${String(fixed)}`]
     }
@@ -344,7 +345,7 @@ export class BinaryShapePlan {
     }
 
     if (field instanceof OptionalField) {
-      const innerFixed = BinaryFieldInspector.most(field.inner)
+      const innerFixed = BinaryTraits.of(field.inner).most
       if (innerFixed !== null) {
         return [`total += ${value} === null ? 1 : ${String(1 + innerFixed)}`]
       }
@@ -362,7 +363,7 @@ export class BinaryShapePlan {
     }
 
     if (field instanceof ListField) {
-      const itemFixed = BinaryFieldInspector.most(field.item)
+      const itemFixed = BinaryTraits.of(field.item).most
       if (itemFixed !== null) {
         return [
           `total += ${String(field.prefix)} + (Array.isArray(${value}) ? ${value}.length * ${String(itemFixed)} : 0)`,
@@ -391,7 +392,7 @@ export class BinaryShapePlan {
     }
 
     if (field instanceof SetField) {
-      const itemFixed = BinaryFieldInspector.most(field.item)
+      const itemFixed = BinaryTraits.of(field.item).most
       if (itemFixed !== null) {
         return [
           `total += ${String(field.prefix)} + (${value} instanceof Set ? ${value}.size * ${String(itemFixed)} : 0)`,
@@ -419,8 +420,8 @@ export class BinaryShapePlan {
     }
 
     if (field instanceof MapField) {
-      const keyFixed = BinaryFieldInspector.most(field.key)
-      const valFixed = BinaryFieldInspector.most(field.value)
+      const keyFixed = BinaryTraits.of(field.key).most
+      const valFixed = BinaryTraits.of(field.value).most
       if (keyFixed !== null && valFixed !== null) {
         return [
           `total += ${String(field.prefix)} + (${value} instanceof Map ? ${value}.size * ${String(keyFixed + valFixed)} : 0)`,
@@ -475,7 +476,7 @@ export class BinaryShapePlan {
         const item = field.items[index]
         if (item === undefined) continue
 
-        const itemFixed = BinaryFieldInspector.most(item)
+        const itemFixed = BinaryTraits.of(item).most
         if (itemFixed !== null) {
           fixedTotal += itemFixed
           continue
@@ -511,7 +512,7 @@ export class BinaryShapePlan {
       if (field.type.schema.entries.length > 16) return null
       if (walk.fields >= BinaryShapePlan.mostFields) return null
 
-      const subDepth = BinaryFieldInspector.staticDepth(field.type)
+      const subDepth = FieldParts.depth(field.type)
       if (subDepth === null || depth + 1 + subDepth >= DirectBits.deepest) {
         return null
       }
@@ -524,7 +525,7 @@ export class BinaryShapePlan {
         const entry = field.type.schema.entries[index]
         if (entry === undefined) continue
 
-        const entryFixed = BinaryFieldInspector.most(entry.field)
+        const entryFixed = BinaryTraits.of(entry.field).most
         if (entryFixed !== null) {
           fixedTotal += entryFixed
           continue

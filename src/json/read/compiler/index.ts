@@ -11,7 +11,6 @@ import type { JsonReadContext } from '../context/index.ts'
 import type { ReadEmitter } from '../emitter/index.ts'
 import { JsonReadGap } from '../gap/index.ts'
 import { JsonReadIsland } from '../island/index.ts'
-import { JsonReadPrimitives } from '../primitives/index.ts'
 import type { ByteReader } from '../reader/index.ts'
 
 /**
@@ -152,42 +151,7 @@ export class JsonByteReader {
     container: 'object' | 'array',
     context: JsonReadContext,
   ): string {
-    const code = JsonByteReader.emitBody(field, value, tag, container, context)
-    if (code === null) return JsonReadIsland.emit(field, value, tag, context)
-    if (field.rules.length === 0) return code
-
-    const ruleParam = `rf_${tag}`
-    context.parameters.push(ruleParam)
-    context.values.push(field)
-    return `${code}\nif (${ruleParam}.breach(${value}) !== null) return null`
-  }
-
-  /**
-   * Unwrapped read statements for one JSON field value, or null
-   * @param field what it holds
-   * @param value target variable name
-   * @param tag suffix for helper variables
-   * @param container enclosing delimiter context
-   * @param context compilation state
-   */
-  private static emitBody(
-    field: FieldType<unknown>,
-    value: string,
-    tag: string,
-    container: 'object' | 'array',
-    context: JsonReadContext,
-  ): string | null {
-    const endByte = container === 'object' ? 0x7d : 0x5d
-    const primitive = JsonReadPrimitives.emit(
-      field,
-      value,
-      tag,
-      endByte,
-      context,
-    )
-    if (primitive !== null) return primitive
-
-    return JsonReadContainers.emit(
+    const code = JsonReadContainers.emit(
       field,
       value,
       tag,
@@ -195,5 +159,12 @@ export class JsonByteReader {
       context,
       JsonByteReader.emitDelegate,
     )
+    if (code === null) return JsonReadIsland.emit(field, value, tag, context)
+    if (field.rules.length === 0) return code
+
+    const ruleParam = `rf_${tag}`
+    context.parameters.push(ruleParam)
+    context.values.push(field)
+    return `${code}\nif (${ruleParam}.breach(${value}) !== null) return null`
   }
 }

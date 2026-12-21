@@ -6,6 +6,7 @@ import {
   type Endian,
 } from '@netifyjs/netify'
 
+import { BinaryTraits } from '../../../bytes/traits/index.ts'
 import {
   SchemaDescriber,
   type ProtocolDescription,
@@ -247,9 +248,10 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
     if (reason !== null) throw new Error(reason)
 
     const shape = BinaryShape.of<P>(type, this.shapes, this.endian)
+    const most = BinaryTraits.packet(type).most
     let fixedRoom = -1
-    if (shape.fixedOnly) {
-      const raw = this.opcodeSize + shape.fixed
+    if (most !== null) {
+      const raw = this.opcodeSize + most
       if (this.compressed === null) {
         fixedRoom = this.lengthSize + raw
       } else if (raw < this.compressed.config.threshold) {

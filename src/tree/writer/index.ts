@@ -1,31 +1,30 @@
 import { EncoderError } from '@netifyjs/netify/errors'
 
 import type { FieldType } from '../../field/base/index.ts'
-import { BigIntField } from '../../field/bigint/index.ts'
-import { BooleanField } from '../../field/boolean/index.ts'
-import { BytesField } from '../../field/bytes/index.ts'
-import { ChoiceField } from '../../field/choice/index.ts'
-import { CustomField } from '../../field/custom/index.ts'
-import { DateField } from '../../field/date/index.ts'
+import type { BigIntField } from '../../field/bigint/index.ts'
+import type { BooleanField } from '../../field/boolean/index.ts'
+import type { BytesField } from '../../field/bytes/index.ts'
+import type { CustomField } from '../../field/custom/index.ts'
+import type { DateField } from '../../field/date/index.ts'
 import {
   DiscriminatedField,
   type DiscriminatedVariants,
 } from '../../field/discriminated/index.ts'
-import { FallbackField } from '../../field/fallback/index.ts'
+import type { FallbackField } from '../../field/fallback/index.ts'
+import { type FamilyTable, FieldFamily } from '../../field/family/index.ts'
 import { FlagsField } from '../../field/flags/index.ts'
-import { JsonField } from '../../field/json/index.ts'
+import type { JsonField } from '../../field/json/index.ts'
 import { ListField } from '../../field/list/index.ts'
-import { LiteralField } from '../../field/literal/index.ts'
+import type { LiteralField, LiteralValue } from '../../field/literal/index.ts'
 import { MapField } from '../../field/map/index.ts'
-import { NestedField } from '../../field/nested/index.ts'
-import { NumberField } from '../../field/number/index.ts'
+import type { NestedField } from '../../field/nested/index.ts'
+import type { NumberField } from '../../field/number/index.ts'
 import { OptionalField } from '../../field/optional/index.ts'
-import { QuantizedField } from '../../field/quantized/index.ts'
+import type { QuantizedField } from '../../field/quantized/index.ts'
 import { SetField } from '../../field/set/index.ts'
-import { TextField } from '../../field/text/index.ts'
 import { TransformField } from '../../field/transform/index.ts'
 import { TupleField } from '../../field/tuple/index.ts'
-import { UnionField } from '../../field/union/index.ts'
+import type { UnionField } from '../../field/union/index.ts'
 import { UuidField } from '../../field/uuid/index.ts'
 import { TreeBytes } from '../bytes/index.ts'
 import { TreeContainers } from '../containers/index.ts'
@@ -57,6 +56,126 @@ type VariantTarget = {
  * @class
  */
 export class TreeWriter {
+  /**
+   * How every family is written
+   */
+  private static readonly table: FamilyTable<
+    [TreeStyle, TreeResolver],
+    TreeWrite
+  > = {
+    number: (field: NumberField, style: TreeStyle): TreeWrite =>
+      style.text ? TreeLeaves.print : TreeLeaves.same,
+    quantized: (field: QuantizedField, style: TreeStyle): TreeWrite =>
+      style.text
+        ? (value: unknown): string => String(field.quantize(value as number))
+        : (value: unknown): number => field.quantize(value as number),
+    bigint: (field: BigIntField, style: TreeStyle): TreeWrite =>
+      style.text || !style.bigints ? TreeLeaves.print : TreeLeaves.same,
+    boolean: (field: BooleanField, style: TreeStyle): TreeWrite =>
+      style.text ? TreeLeaves.print : TreeLeaves.same,
+    text: (): TreeWrite => TreeLeaves.same,
+    bytes: (field: BytesField, style: TreeStyle): TreeWrite =>
+      style.bytes ? TreeLeaves.same : TreeBytes.writer,
+    uuid: (field: UuidField, style: TreeStyle): TreeWrite => {
+      if (style.bytes && !style.text) {
+        return (value: unknown): Uint8Array => {
+          const bytes = new Uint8Array(UuidField.byteLength)
+          UuidField.writeBytes(value as string, bytes, 0)
+          return bytes
+        }
+      }
+
+      return (value: unknown): string => UuidField.normalise(value as string)
+    },
+    flags: (field: FlagsField<string>, style: TreeStyle): TreeWrite =>
+      TreeLeaves.flagsWriter(field, style, false),
+    date: (field: DateField, style: TreeStyle): TreeWrite =>
+      style.bytes && !style.text
+        ? (value: unknown): number => (value as Date).getTime()
+        : (value: unknown): string => (value as Date).toISOString(),
+    choice: (): TreeWrite => TreeLeaves.same,
+    literal: (
+      field: LiteralField<LiteralValue>,
+      style: TreeStyle,
+    ): TreeWrite => (style.text ? TreeLeaves.print : TreeLeaves.same),
+    list: (
+      field: ListField<unknown>,
+      style: TreeStyle,
+      resolve: TreeResolver,
+    ): TreeWrite =>
+      TreeContainers.plainListWriter(field, style, TreeWriter.within(resolve)),
+    set: (
+      field: SetField<unknown>,
+      style: TreeStyle,
+      resolve: TreeResolver,
+    ): TreeWrite =>
+      TreeContainers.plainSetWriter(field, style, TreeWriter.within(resolve)),
+    tuple: (
+      field: TupleField<readonly unknown[]>,
+      style: TreeStyle,
+      resolve: TreeResolver,
+    ): TreeWrite =>
+      TreeContainers.plainTupleWriter(field, style, TreeWriter.within(resolve)),
+    map: (
+      field: MapField<unknown, unknown>,
+      style: TreeStyle,
+      resolve: TreeResolver,
+    ): TreeWrite => TreeMaps.writer(field, style, TreeWriter.within(resolve)),
+    union: (
+      field: UnionField<unknown>,
+      style: TreeStyle,
+      resolve: TreeResolver,
+    ): TreeWrite =>
+      TreeUnions.unionWriter(field, style, TreeWriter.within(resolve)),
+    discriminated: (
+      field: DiscriminatedField<DiscriminatedVariants>,
+      style: TreeStyle,
+      resolve: TreeResolver,
+    ): TreeWrite => TreeWriter.discriminated(field, style, resolve, false),
+    optional: (
+      field: OptionalField<unknown>,
+      style: TreeStyle,
+      resolve: TreeResolver,
+    ): TreeWrite => {
+      const inner = TreeWriter.plain(field.inner, style, resolve)
+      return (value: unknown): unknown => (value === null ? null : inner(value))
+    },
+    nested: (
+      field: NestedField<unknown>,
+      style: TreeStyle,
+      resolve: TreeResolver,
+    ): TreeWrite => {
+      const shape = resolve(field.type, style)
+      return (value: unknown): Record<string, unknown> =>
+        TreeLeaves.writeNested(shape, value as object)
+    },
+    json: (field: JsonField, style: TreeStyle): TreeWrite =>
+      style.text
+        ? (value: unknown): string => JSON.stringify(value)
+        : TreeLeaves.same,
+    transform: (
+      field: TransformField<unknown, unknown>,
+      style: TreeStyle,
+      resolve: TreeResolver,
+    ): TreeWrite => {
+      const inner = TreeWriter.plain(field.inner, style, resolve)
+      const encode = field.encode
+      return (value: unknown): unknown => inner(encode(value))
+    },
+    fallback: (
+      field: FallbackField<unknown>,
+      style: TreeStyle,
+      resolve: TreeResolver,
+    ): TreeWrite => TreeWriter.plain(field.inner, style, resolve),
+    custom: (field: CustomField<unknown>): TreeWrite => {
+      if (field.options.serialize === undefined) {
+        throw new Error('Field has no text form')
+      }
+
+      return field.options.serialize
+    },
+  }
+
   /**
    * How a field is written, after its rules are checked
    * @param field what it holds
@@ -144,6 +263,17 @@ export class TreeWriter {
   }
 
   /**
+   * Same thing for whatever is inside
+   * @param resolve builds or looks up nested packet shapes
+   */
+  private static within(
+    resolve: TreeResolver,
+  ): (field: FieldType<unknown>, style: TreeStyle) => TreeWrite {
+    return (field: FieldType<unknown>, style: TreeStyle): TreeWrite =>
+      TreeWriter.plain(field, style, resolve)
+  }
+
+  /**
    * How a field is written, once its value is known to fit
    * @param field what it holds
    * @param style how leaves look
@@ -154,113 +284,12 @@ export class TreeWriter {
     style: TreeStyle,
     resolve: TreeResolver,
   ): TreeWrite {
-    if (field instanceof NumberField || field instanceof BooleanField) {
-      return style.text ? TreeLeaves.print : TreeLeaves.same
-    }
-
-    if (field instanceof QuantizedField) {
-      return style.text
-        ? (value: unknown): string => String(field.quantize(value as number))
-        : (value: unknown): number => field.quantize(value as number)
-    }
-
-    if (field instanceof BigIntField) {
-      return style.text || !style.bigints ? TreeLeaves.print : TreeLeaves.same
-    }
-
-    if (field instanceof TextField || field instanceof ChoiceField) {
-      return TreeLeaves.same
-    }
-
-    if (field instanceof BytesField) {
-      return style.bytes ? TreeLeaves.same : TreeBytes.writer
-    }
-
-    if (field instanceof UuidField) {
-      if (style.bytes && !style.text) {
-        return (value: unknown): Uint8Array => {
-          const bytes = new Uint8Array(UuidField.byteLength)
-          UuidField.writeBytes(value as string, bytes, 0)
-          return bytes
-        }
-      }
-
-      return (value: unknown): string => UuidField.normalise(value as string)
-    }
-
-    if (FlagsField.is(field)) {
-      return TreeLeaves.flagsWriter(field, style, false)
-    }
-
-    if (field instanceof DateField) {
-      return style.bytes && !style.text
-        ? (value: unknown): number => (value as Date).getTime()
-        : (value: unknown): string => (value as Date).toISOString()
-    }
-
-    const buildPlain = (each: FieldType<unknown>, next: TreeStyle): TreeWrite =>
-      TreeWriter.plain(each, next, resolve)
-
-    if (field instanceof ListField) {
-      return TreeContainers.plainListWriter(field, style, buildPlain)
-    }
-
-    if (field instanceof SetField) {
-      return TreeContainers.plainSetWriter(field, style, buildPlain)
-    }
-
-    if (DiscriminatedField.is(field)) {
-      return TreeWriter.discriminated(field, style, resolve, false)
-    }
-
-    if (field instanceof OptionalField) {
-      const inner = TreeWriter.plain(field.inner, style, resolve)
-      return (value: unknown): unknown => (value === null ? null : inner(value))
-    }
-
-    if (field instanceof NestedField) {
-      const shape = resolve(field.type, style)
-      return (value: unknown): Record<string, unknown> =>
-        TreeLeaves.writeNested(shape, value as object)
-    }
-
-    if (field instanceof CustomField && field.options.serialize !== undefined) {
-      return field.options.serialize
-    }
-
-    if (field instanceof LiteralField) {
-      return style.text ? TreeLeaves.print : TreeLeaves.same
-    }
-
-    if (TupleField.is(field)) {
-      return TreeContainers.plainTupleWriter(field, style, buildPlain)
-    }
-
-    if (field instanceof MapField) {
-      return TreeMaps.writer(field, style, buildPlain)
-    }
-
-    if (field instanceof UnionField) {
-      return TreeUnions.unionWriter(field, style, buildPlain)
-    }
-
-    if (field instanceof JsonField) {
-      return style.text
-        ? (value: unknown): string => JSON.stringify(value)
-        : TreeLeaves.same
-    }
-
-    if (FallbackField.is(field)) {
-      return TreeWriter.plain(field.inner, style, resolve)
-    }
-
-    if (TransformField.is(field)) {
-      const inner = TreeWriter.plain(field.inner, style, resolve)
-      const encode = field.encode
-      return (value: unknown): unknown => inner(encode(value))
-    }
-
-    throw new Error('Field has no text form')
+    return FieldFamily.run<[TreeStyle, TreeResolver], TreeWrite>(
+      TreeWriter.table,
+      field,
+      style,
+      resolve,
+    )
   }
 
   /**

@@ -1,21 +1,26 @@
 import type { FieldType } from '../../../field/base/index.ts'
 import { ChoiceField } from '../../../field/choice/index.ts'
-import { DiscriminatedField } from '../../../field/discriminated/index.ts'
-import { FallbackField } from '../../../field/fallback/index.ts'
-import { ListField } from '../../../field/list/index.ts'
-import { MapField } from '../../../field/map/index.ts'
-import { NestedField } from '../../../field/nested/index.ts'
+import type {
+  DiscriminatedField,
+  DiscriminatedVariants,
+} from '../../../field/discriminated/index.ts'
+import type { FallbackField } from '../../../field/fallback/index.ts'
+import { type FamilyTable, FieldFamily } from '../../../field/family/index.ts'
+import type { ListField } from '../../../field/list/index.ts'
+import type { MapField } from '../../../field/map/index.ts'
+import type { NestedField } from '../../../field/nested/index.ts'
 import { NumberField } from '../../../field/number/index.ts'
-import { OptionalField } from '../../../field/optional/index.ts'
-import { SetField } from '../../../field/set/index.ts'
+import type { OptionalField } from '../../../field/optional/index.ts'
+import type { SetField } from '../../../field/set/index.ts'
 import { TextField } from '../../../field/text/index.ts'
-import { TransformField } from '../../../field/transform/index.ts'
-import { TupleField } from '../../../field/tuple/index.ts'
+import type { TransformField } from '../../../field/transform/index.ts'
+import type { TupleField } from '../../../field/tuple/index.ts'
 import { UuidField } from '../../../field/uuid/index.ts'
 import type { JsonWriteContext } from '../context/index.ts'
 import type { WriteEmitter } from '../emitter/index.ts'
 import { JsonWriteNested } from '../nested/index.ts'
 import type { WritePlan } from '../plan/index.ts'
+import { JsonWritePrimitives } from '../primitives/index.ts'
 import { JsonWriteVariants } from '../variants/index.ts'
 
 /**
@@ -24,99 +29,57 @@ import { JsonWriteVariants } from '../variants/index.ts'
  */
 export class JsonWriteContainers {
   /**
-   * Static helper only
+   * Families left to an island
    */
-  private constructor() {
-    return
-  }
+  private static readonly none = (): null => null
 
   /**
-   * Bound and write plan for one container or nested JSON field, or null
+   * Writes values with nothing inside
    * @param field what it holds
-   * @param value local variable holding the value
+   * @param value variable it goes through
    * @param tag suffix for helper variables
-   * @param sizeVar accumulator variable name for bound steps
-   * @param failReturn expression returned on escape fallback
+   * @param sizeVar variable adding up the size
+   * @param failReturn expression returned on a fallback
    * @param context compilation state
-   * @param emitValue recursive field write emitter
    */
-  public static emit(
+  private static readonly leaf = (
     field: FieldType<unknown>,
     value: string,
     tag: string,
     sizeVar: string,
     failReturn: string,
     context: JsonWriteContext,
-    emitValue: WriteEmitter,
-  ): WritePlan | null {
-    const fieldName = `f_${tag}`
-    const bindWriteField = (): void => {
-      context.writeParameters.push(fieldName)
-      context.writeValues.push(field)
-    }
+  ): WritePlan | null =>
+    JsonWritePrimitives.emit(field, value, tag, sizeVar, failReturn, context)
 
-    if (field instanceof OptionalField) {
-      const inner = emitValue(
-        field.inner,
-        value,
-        `${tag}_o`,
-        sizeVar,
-        failReturn,
-        context,
-      )
-
-      return {
-        fixed: 0,
-        bound: [
-          `if (${value} === null) { ${sizeVar} += 4 } else {`,
-          `${sizeVar} += ${String(inner.fixed)}`,
-          ...inner.bound,
-          '}',
-        ],
-        write: [
-          `if (${value} === null) { target[at] = 110; target[at + 1] = 117; target[at + 2] = 108; target[at + 3] = 108; at += 4 } else {`,
-          ...inner.write,
-          '}',
-        ],
-      }
-    }
-
-    if (FallbackField.is(field)) {
-      return emitValue(
-        field.inner,
-        value,
-        `${tag}_d`,
-        sizeVar,
-        failReturn,
-        context,
-      )
-    }
-
-    if (TransformField.is(field)) {
-      return JsonWriteContainers.emitTransform(
-        field,
-        value,
-        tag,
-        sizeVar,
-        failReturn,
-        context,
-        emitValue,
-      )
-    }
-
-    if (DiscriminatedField.is(field)) {
-      return JsonWriteVariants.emit(
-        field,
-        value,
-        tag,
-        sizeVar,
-        failReturn,
-        context,
-        emitValue,
-      )
-    }
-
-    if (field instanceof ListField) {
+  /**
+   * How every family is written
+   */
+  private static readonly table: FamilyTable<
+    [string, string, string, string, JsonWriteContext, WriteEmitter],
+    WritePlan | null
+  > = {
+    number: JsonWriteContainers.leaf,
+    quantized: JsonWriteContainers.leaf,
+    bigint: JsonWriteContainers.leaf,
+    boolean: JsonWriteContainers.leaf,
+    text: JsonWriteContainers.leaf,
+    bytes: JsonWriteContainers.leaf,
+    uuid: JsonWriteContainers.leaf,
+    flags: JsonWriteContainers.leaf,
+    date: JsonWriteContainers.leaf,
+    choice: JsonWriteContainers.leaf,
+    literal: JsonWriteContainers.leaf,
+    list: (
+      field: ListField<unknown>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      failReturn: string,
+      context: JsonWriteContext,
+      emitValue: WriteEmitter,
+    ): WritePlan | null => {
+      const fieldName = `f_${tag}`
       const itemVar = `li_${tag}`
       const inner = emitValue(
         field.item,
@@ -127,7 +90,8 @@ export class JsonWriteContainers {
         context,
       )
 
-      bindWriteField()
+      context.writeParameters.push(fieldName)
+      context.writeValues.push(field)
       const listChecks = [`!Array.isArray(${value})`]
       if (field.min > 0) {
         listChecks.push(`${value}.length < ${String(field.min)}`)
@@ -161,9 +125,17 @@ export class JsonWriteContainers {
           'target[at++] = 0x5d',
         ],
       }
-    }
-
-    if (field instanceof SetField) {
+    },
+    set: (
+      field: SetField<unknown>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      failReturn: string,
+      context: JsonWriteContext,
+      emitValue: WriteEmitter,
+    ): WritePlan | null => {
+      const fieldName = `f_${tag}`
       const itemVar = `si_${tag}`
       const inner = emitValue(
         field.item,
@@ -174,7 +146,8 @@ export class JsonWriteContainers {
         context,
       )
 
-      bindWriteField()
+      context.writeParameters.push(fieldName)
+      context.writeValues.push(field)
       const setChecks = [`!(${value} instanceof Set)`]
       if (field.min > 0) {
         setChecks.push(`${value}.size < ${String(field.min)}`)
@@ -207,9 +180,16 @@ export class JsonWriteContainers {
           'target[at++] = 0x5d',
         ],
       }
-    }
-
-    if (TupleField.is(field)) {
+    },
+    tuple: (
+      field: TupleField<readonly unknown[]>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      failReturn: string,
+      context: JsonWriteContext,
+      emitValue: WriteEmitter,
+    ): WritePlan | null => {
       const boundSteps: string[] = [
         `if (!Array.isArray(${value}) || ${value}.length !== ${String(field.items.length)}) return -1`,
       ]
@@ -253,9 +233,17 @@ export class JsonWriteContainers {
         bound: boundSteps,
         write: writeSteps,
       }
-    }
-
-    if (field instanceof MapField) {
+    },
+    map: (
+      field: MapField<unknown, unknown>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      failReturn: string,
+      context: JsonWriteContext,
+      emitValue: WriteEmitter,
+    ): WritePlan | null => {
+      const fieldName = `f_${tag}`
       return JsonWriteContainers.emitMap(
         field,
         value,
@@ -266,10 +254,69 @@ export class JsonWriteContainers {
         context,
         emitValue,
       )
-    }
+    },
+    union: JsonWriteContainers.none,
+    discriminated: (
+      field: DiscriminatedField<DiscriminatedVariants>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      failReturn: string,
+      context: JsonWriteContext,
+      emitValue: WriteEmitter,
+    ): WritePlan | null =>
+      JsonWriteVariants.emit(
+        field,
+        value,
+        tag,
+        sizeVar,
+        failReturn,
+        context,
+        emitValue,
+      ),
+    optional: (
+      field: OptionalField<unknown>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      failReturn: string,
+      context: JsonWriteContext,
+      emitValue: WriteEmitter,
+    ): WritePlan | null => {
+      const inner = emitValue(
+        field.inner,
+        value,
+        `${tag}_o`,
+        sizeVar,
+        failReturn,
+        context,
+      )
 
-    if (field instanceof NestedField) {
-      return JsonWriteNested.emit(
+      return {
+        fixed: 0,
+        bound: [
+          `if (${value} === null) { ${sizeVar} += 4 } else {`,
+          `${sizeVar} += ${String(inner.fixed)}`,
+          ...inner.bound,
+          '}',
+        ],
+        write: [
+          `if (${value} === null) { target[at] = 110; target[at + 1] = 117; target[at + 2] = 108; target[at + 3] = 108; at += 4 } else {`,
+          ...inner.write,
+          '}',
+        ],
+      }
+    },
+    nested: (
+      field: NestedField<unknown>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      failReturn: string,
+      context: JsonWriteContext,
+      emitValue: WriteEmitter,
+    ): WritePlan | null =>
+      JsonWriteNested.emit(
         field.type,
         value,
         tag,
@@ -277,10 +324,78 @@ export class JsonWriteContainers {
         failReturn,
         context,
         emitValue,
-      )
-    }
+      ),
+    json: JsonWriteContainers.none,
+    transform: (
+      field: TransformField<unknown, unknown>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      failReturn: string,
+      context: JsonWriteContext,
+      emitValue: WriteEmitter,
+    ): WritePlan | null =>
+      JsonWriteContainers.emitTransform(
+        field,
+        value,
+        tag,
+        sizeVar,
+        failReturn,
+        context,
+        emitValue,
+      ),
+    fallback: (
+      field: FallbackField<unknown>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      failReturn: string,
+      context: JsonWriteContext,
+      emitValue: WriteEmitter,
+    ): WritePlan | null =>
+      emitValue(field.inner, value, `${tag}_d`, sizeVar, failReturn, context),
+    custom: JsonWriteContainers.none,
+  }
 
-    return null
+  /**
+   * Static helper only
+   */
+  private constructor() {
+    return
+  }
+
+  /**
+   * Bound and write plan for one container or nested JSON field, or null
+   * @param field what it holds
+   * @param value local variable holding the value
+   * @param tag suffix for helper variables
+   * @param sizeVar accumulator variable name for bound steps
+   * @param failReturn expression returned on escape fallback
+   * @param context compilation state
+   * @param emitValue recursive field write emitter
+   */
+  public static emit(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    sizeVar: string,
+    failReturn: string,
+    context: JsonWriteContext,
+    emitValue: WriteEmitter,
+  ): WritePlan | null {
+    return FieldFamily.run<
+      [string, string, string, string, JsonWriteContext, WriteEmitter],
+      WritePlan | null
+    >(
+      JsonWriteContainers.table,
+      field,
+      value,
+      tag,
+      sizeVar,
+      failReturn,
+      context,
+      emitValue,
+    )
   }
 
   /**

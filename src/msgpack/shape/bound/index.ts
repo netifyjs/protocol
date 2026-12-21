@@ -1,28 +1,27 @@
 import { Compiled } from '../../../compiled/index.ts'
 import type { FieldType } from '../../../field/base/index.ts'
-import { BigIntField } from '../../../field/bigint/index.ts'
-import { BooleanField } from '../../../field/boolean/index.ts'
-import { BytesField } from '../../../field/bytes/index.ts'
-import { ChoiceField } from '../../../field/choice/index.ts'
-import { DateField } from '../../../field/date/index.ts'
-import {
+import type { BytesField } from '../../../field/bytes/index.ts'
+import type { ChoiceField } from '../../../field/choice/index.ts'
+import type {
   DiscriminatedField,
-  type DiscriminatedVariants,
+  DiscriminatedVariants,
 } from '../../../field/discriminated/index.ts'
-import { FallbackField } from '../../../field/fallback/index.ts'
-import { FlagsField } from '../../../field/flags/index.ts'
-import { ListField } from '../../../field/list/index.ts'
-import { LiteralField } from '../../../field/literal/index.ts'
-import { MapField } from '../../../field/map/index.ts'
-import { NestedField } from '../../../field/nested/index.ts'
-import { NumberField } from '../../../field/number/index.ts'
-import { OptionalField } from '../../../field/optional/index.ts'
-import { QuantizedField } from '../../../field/quantized/index.ts'
-import { SetField } from '../../../field/set/index.ts'
-import { TextField } from '../../../field/text/index.ts'
-import { TransformField } from '../../../field/transform/index.ts'
-import { TupleField } from '../../../field/tuple/index.ts'
-import { UuidField } from '../../../field/uuid/index.ts'
+import type { FallbackField } from '../../../field/fallback/index.ts'
+import { type FamilyTable, FieldFamily } from '../../../field/family/index.ts'
+import type { FlagsField } from '../../../field/flags/index.ts'
+import type { ListField } from '../../../field/list/index.ts'
+import type {
+  LiteralField,
+  LiteralValue,
+} from '../../../field/literal/index.ts'
+import type { MapField } from '../../../field/map/index.ts'
+import type { NestedField } from '../../../field/nested/index.ts'
+import type { NumberField } from '../../../field/number/index.ts'
+import type { OptionalField } from '../../../field/optional/index.ts'
+import type { SetField } from '../../../field/set/index.ts'
+import type { TextField } from '../../../field/text/index.ts'
+import type { TransformField } from '../../../field/transform/index.ts'
+import type { TupleField } from '../../../field/tuple/index.ts'
 import type { SchemaType } from '../../../schema/index.ts'
 import type { Stash } from '../../../stash/index.ts'
 import type { TreeFields } from '../../../tree/index.ts'
@@ -57,6 +56,254 @@ type BoundStep = {
  * @class
  */
 export class BoundCompiler {
+  /**
+   * Families left to an island
+   */
+  private static readonly none = (): null => null
+
+  /**
+   * How every family is sized
+   */
+  private static readonly table: FamilyTable<
+    [string, string, string, ShapePlan],
+    BoundStep | null
+  > = {
+    number: (field: NumberField): BoundStep | null => {
+      const bytes =
+        !field.whole || field.kind === 'varint' || field.kind === 'varuint'
+          ? 9
+          : 5
+      return { fixed: bytes, steps: [] }
+    },
+    quantized: (): BoundStep | null => ({ fixed: 9, steps: [] }),
+    bigint: (): BoundStep | null => ({ fixed: 9, steps: [] }),
+    boolean: (): BoundStep | null => ({ fixed: 1, steps: [] }),
+    text: (
+      field: TextField,
+      value: string,
+      tag: string,
+      sizeVar: string,
+    ): BoundStep | null => ({
+      fixed: 5,
+      steps: [
+        `if (typeof ${value} !== 'string') return -1`,
+        `${sizeVar} += 3 * ${value}.length`,
+      ],
+    }),
+    bytes: (
+      field: BytesField,
+      value: string,
+      tag: string,
+      sizeVar: string,
+    ): BoundStep | null => ({
+      fixed: 5,
+      steps: [
+        `if (!(${value} instanceof Uint8Array)) return -1`,
+        `${sizeVar} += ${value}.length`,
+      ],
+    }),
+    uuid: (): BoundStep | null => ({ fixed: 18, steps: [] }),
+    flags: (field: FlagsField<string>): BoundStep | null => ({
+      fixed: field.width + 1,
+      steps: [],
+    }),
+    date: (): BoundStep | null => ({ fixed: 9, steps: [] }),
+    choice: (field: ChoiceField<string>): BoundStep | null => {
+      let maxLength = 0
+      for (const name of field.names) {
+        const length = Buffer.byteLength(name)
+        if (length > maxLength) maxLength = length
+      }
+
+      return { fixed: 5 + maxLength, steps: [] }
+    },
+    literal: (field: LiteralField<LiteralValue>): BoundStep | null => {
+      const encoded = new MessagePackWriter().write(field.value)
+      return { fixed: encoded.length, steps: [] }
+    },
+    list: (
+      field: ListField<unknown>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      plan: ShapePlan,
+    ): BoundStep | null => {
+      const itemVar = `li_${tag}`
+      const inner = BoundCompiler.emitValue(
+        field.item,
+        itemVar,
+        `${tag}_l`,
+        sizeVar,
+        plan,
+      )
+      const loop =
+        inner.steps.length === 0
+          ? [`${sizeVar} += ${value}.length * ${String(inner.fixed)}`]
+          : [
+              `${sizeVar} += ${value}.length * ${String(inner.fixed)}`,
+              `for (let bi_${tag} = 0; bi_${tag} < ${value}.length; bi_${tag}++) {`,
+              `const ${itemVar} = ${value}[bi_${tag}]`,
+              ...inner.steps,
+              '}',
+            ]
+      return {
+        fixed: 5,
+        steps: [`if (!Array.isArray(${value})) return -1`, ...loop],
+      }
+    },
+    set: (
+      field: SetField<unknown>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      plan: ShapePlan,
+    ): BoundStep | null => {
+      const itemVar = `si_${tag}`
+      const inner = BoundCompiler.emitValue(
+        field.item,
+        itemVar,
+        `${tag}_s`,
+        sizeVar,
+        plan,
+      )
+      const loop =
+        inner.steps.length === 0
+          ? [`${sizeVar} += ${value}.size * ${String(inner.fixed)}`]
+          : [
+              `${sizeVar} += ${value}.size * ${String(inner.fixed)}`,
+              `for (const ${itemVar} of ${value}) {`,
+              ...inner.steps,
+              '}',
+            ]
+      return {
+        fixed: 5,
+        steps: [`if (!(${value} instanceof Set)) return -1`, ...loop],
+      }
+    },
+    tuple: (
+      field: TupleField<readonly unknown[]>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      plan: ShapePlan,
+    ): BoundStep | null => {
+      let fixed = 5
+      const steps: string[] = [
+        `if (!Array.isArray(${value}) || ${value}.length !== ${String(field.items.length)}) return -1`,
+      ]
+      for (let index = 0; index < field.items.length; index++) {
+        const item = field.items[index]
+        if (item === undefined) continue
+
+        const itemVar = `ti_${tag}_${String(index)}`
+        const inner = BoundCompiler.emitValue(
+          item,
+          itemVar,
+          `${tag}_t${String(index)}`,
+          sizeVar,
+          plan,
+        )
+        fixed += inner.fixed
+        if (inner.steps.length > 0) {
+          steps.push(
+            `const ${itemVar} = ${value}[${String(index)}]`,
+            ...inner.steps,
+          )
+        }
+      }
+
+      return { fixed, steps }
+    },
+    map: (
+      field: MapField<unknown, unknown>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      plan: ShapePlan,
+    ): BoundStep | null => {
+      if (!ShapeWriters.keyed(field.key)) return null
+
+      const keyVar = `mk_${tag}`
+      const itemVar = `mv_${tag}`
+      const valStep = BoundCompiler.emitValue(
+        field.value,
+        itemVar,
+        `${tag}_mv`,
+        sizeVar,
+        plan,
+      )
+      return {
+        fixed: 5,
+        steps: [
+          `if (!(${value} instanceof Map)) return -1`,
+          `for (const [${keyVar}, ${itemVar}] of ${value}) {`,
+          `${sizeVar} += 5 + (typeof ${keyVar} === 'string' ? 3 * ${keyVar}.length : 24) + ${String(valStep.fixed)}`,
+          ...valStep.steps,
+          '}',
+        ],
+      }
+    },
+    union: BoundCompiler.none,
+    discriminated: (
+      field: DiscriminatedField<DiscriminatedVariants>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      plan: ShapePlan,
+    ): BoundStep | null =>
+      BoundCompiler.emitDiscriminated(field, value, tag, sizeVar, plan),
+    optional: (
+      field: OptionalField<unknown>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      plan: ShapePlan,
+    ): BoundStep | null => {
+      const inner = BoundCompiler.emitValue(
+        field.inner,
+        value,
+        `${tag}_o`,
+        sizeVar,
+        plan,
+      )
+      return {
+        fixed: 0,
+        steps: [
+          `if (${value} === null) { ${sizeVar} += 1 } else {`,
+          `${sizeVar} += ${String(inner.fixed)}`,
+          ...inner.steps,
+          '}',
+        ],
+      }
+    },
+    nested: (
+      field: NestedField<unknown>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      plan: ShapePlan,
+    ): BoundStep | null =>
+      BoundCompiler.emitNested(field, value, tag, sizeVar, plan),
+    json: BoundCompiler.none,
+    transform: (
+      field: TransformField<unknown, unknown>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      plan: ShapePlan,
+    ): BoundStep | null =>
+      BoundCompiler.emitTransform(field, value, tag, sizeVar, plan),
+    fallback: (
+      field: FallbackField<unknown>,
+      value: string,
+      tag: string,
+      sizeVar: string,
+      plan: ShapePlan,
+    ): BoundStep | null =>
+      BoundCompiler.emitValue(field.inner, value, `${tag}_d`, sizeVar, plan),
+    custom: BoundCompiler.none,
+  }
+
   /**
    * Compiles the upper-bound body sizer, returns a fixed byte bound, or null
    * @param head pre-encoded prefix bytes
@@ -162,199 +409,10 @@ export class BoundCompiler {
     sizeVar: string,
     plan: ShapePlan,
   ): BoundStep | null {
-    if (field instanceof NumberField) {
-      const bytes =
-        !field.whole || field.kind === 'varint' || field.kind === 'varuint'
-          ? 9
-          : 5
-      return { fixed: bytes, steps: [] }
-    }
-
-    if (field instanceof BigIntField) return { fixed: 9, steps: [] }
-    if (field instanceof QuantizedField) return { fixed: 9, steps: [] }
-    if (field instanceof BooleanField) return { fixed: 1, steps: [] }
-    if (field instanceof UuidField) return { fixed: 18, steps: [] }
-    if (FlagsField.is(field)) return { fixed: field.width + 1, steps: [] }
-    if (field instanceof DateField) return { fixed: 9, steps: [] }
-    if (field instanceof LiteralField) {
-      const encoded = new MessagePackWriter().write(field.value)
-      return { fixed: encoded.length, steps: [] }
-    }
-
-    if (ChoiceField.is(field)) {
-      let maxLength = 0
-      for (const name of field.names) {
-        const length = Buffer.byteLength(name)
-        if (length > maxLength) maxLength = length
-      }
-
-      return { fixed: 5 + maxLength, steps: [] }
-    }
-
-    if (FallbackField.is(field)) {
-      return BoundCompiler.emitValue(
-        field.inner,
-        value,
-        `${tag}_d`,
-        sizeVar,
-        plan,
-      )
-    }
-
-    if (field instanceof TextField) {
-      return {
-        fixed: 5,
-        steps: [
-          `if (typeof ${value} !== 'string') return -1`,
-          `${sizeVar} += 3 * ${value}.length`,
-        ],
-      }
-    }
-
-    if (field instanceof BytesField) {
-      return {
-        fixed: 5,
-        steps: [
-          `if (!(${value} instanceof Uint8Array)) return -1`,
-          `${sizeVar} += ${value}.length`,
-        ],
-      }
-    }
-
-    if (field instanceof OptionalField) {
-      const inner = BoundCompiler.emitValue(
-        field.inner,
-        value,
-        `${tag}_o`,
-        sizeVar,
-        plan,
-      )
-      return {
-        fixed: 0,
-        steps: [
-          `if (${value} === null) { ${sizeVar} += 1 } else {`,
-          `${sizeVar} += ${String(inner.fixed)}`,
-          ...inner.steps,
-          '}',
-        ],
-      }
-    }
-
-    if (field instanceof ListField) {
-      const itemVar = `li_${tag}`
-      const inner = BoundCompiler.emitValue(
-        field.item,
-        itemVar,
-        `${tag}_l`,
-        sizeVar,
-        plan,
-      )
-      const loop =
-        inner.steps.length === 0
-          ? [`${sizeVar} += ${value}.length * ${String(inner.fixed)}`]
-          : [
-              `${sizeVar} += ${value}.length * ${String(inner.fixed)}`,
-              `for (let bi_${tag} = 0; bi_${tag} < ${value}.length; bi_${tag}++) {`,
-              `const ${itemVar} = ${value}[bi_${tag}]`,
-              ...inner.steps,
-              '}',
-            ]
-      return {
-        fixed: 5,
-        steps: [`if (!Array.isArray(${value})) return -1`, ...loop],
-      }
-    }
-
-    if (field instanceof SetField) {
-      const itemVar = `si_${tag}`
-      const inner = BoundCompiler.emitValue(
-        field.item,
-        itemVar,
-        `${tag}_s`,
-        sizeVar,
-        plan,
-      )
-      const loop =
-        inner.steps.length === 0
-          ? [`${sizeVar} += ${value}.size * ${String(inner.fixed)}`]
-          : [
-              `${sizeVar} += ${value}.size * ${String(inner.fixed)}`,
-              `for (const ${itemVar} of ${value}) {`,
-              ...inner.steps,
-              '}',
-            ]
-      return {
-        fixed: 5,
-        steps: [`if (!(${value} instanceof Set)) return -1`, ...loop],
-      }
-    }
-
-    if (TupleField.is(field)) {
-      let fixed = 5
-      const steps: string[] = [
-        `if (!Array.isArray(${value}) || ${value}.length !== ${String(field.items.length)}) return -1`,
-      ]
-      for (let index = 0; index < field.items.length; index++) {
-        const item = field.items[index]
-        if (item === undefined) continue
-
-        const itemVar = `ti_${tag}_${String(index)}`
-        const inner = BoundCompiler.emitValue(
-          item,
-          itemVar,
-          `${tag}_t${String(index)}`,
-          sizeVar,
-          plan,
-        )
-        fixed += inner.fixed
-        if (inner.steps.length > 0) {
-          steps.push(
-            `const ${itemVar} = ${value}[${String(index)}]`,
-            ...inner.steps,
-          )
-        }
-      }
-
-      return { fixed, steps }
-    }
-
-    if (TransformField.is(field)) {
-      return BoundCompiler.emitTransform(field, value, tag, sizeVar, plan)
-    }
-
-    if (field instanceof MapField) {
-      if (!ShapeWriters.keyed(field.key)) return null
-
-      const keyVar = `mk_${tag}`
-      const itemVar = `mv_${tag}`
-      const valStep = BoundCompiler.emitValue(
-        field.value,
-        itemVar,
-        `${tag}_mv`,
-        sizeVar,
-        plan,
-      )
-      return {
-        fixed: 5,
-        steps: [
-          `if (!(${value} instanceof Map)) return -1`,
-          `for (const [${keyVar}, ${itemVar}] of ${value}) {`,
-          `${sizeVar} += 5 + (typeof ${keyVar} === 'string' ? 3 * ${keyVar}.length : 24) + ${String(valStep.fixed)}`,
-          ...valStep.steps,
-          '}',
-        ],
-      }
-    }
-
-    if (field instanceof NestedField) {
-      return BoundCompiler.emitNested(field, value, tag, sizeVar, plan)
-    }
-
-    if (DiscriminatedField.is(field)) {
-      return BoundCompiler.emitDiscriminated(field, value, tag, sizeVar, plan)
-    }
-
-    return null
+    return FieldFamily.run<
+      [string, string, string, ShapePlan],
+      BoundStep | null
+    >(BoundCompiler.table, field, value, tag, sizeVar, plan)
   }
 
   /**

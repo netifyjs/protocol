@@ -3,20 +3,21 @@ import { Runtime } from '@netifyjs/netify'
 import { Compiled } from '../../../compiled/index.ts'
 import type { FieldType } from '../../../field/base/index.ts'
 import { ChoiceField } from '../../../field/choice/index.ts'
-import {
+import type {
   DiscriminatedField,
-  type DiscriminatedVariants,
+  DiscriminatedVariants,
 } from '../../../field/discriminated/index.ts'
-import { FallbackField } from '../../../field/fallback/index.ts'
-import { ListField } from '../../../field/list/index.ts'
-import { MapField } from '../../../field/map/index.ts'
-import { NestedField } from '../../../field/nested/index.ts'
+import type { FallbackField } from '../../../field/fallback/index.ts'
+import { type FamilyTable, FieldFamily } from '../../../field/family/index.ts'
+import type { ListField } from '../../../field/list/index.ts'
+import type { MapField } from '../../../field/map/index.ts'
+import type { NestedField } from '../../../field/nested/index.ts'
 import { NumberField } from '../../../field/number/index.ts'
 import { OptionalField } from '../../../field/optional/index.ts'
-import { SetField } from '../../../field/set/index.ts'
+import type { SetField } from '../../../field/set/index.ts'
 import { TextField } from '../../../field/text/index.ts'
-import { TransformField } from '../../../field/transform/index.ts'
-import { TupleField } from '../../../field/tuple/index.ts'
+import type { TransformField } from '../../../field/transform/index.ts'
+import type { TupleField } from '../../../field/tuple/index.ts'
 import { UuidField } from '../../../field/uuid/index.ts'
 import { Packet } from '../../../packet/index.ts'
 import type { Schema, SchemaEntry, SchemaType } from '../../../schema/index.ts'
@@ -41,6 +42,234 @@ type Decode<P> = (
  * @class
  */
 export class DecodeCompiler {
+  /**
+   * Families left to an island
+   */
+  private static readonly none = (): null => null
+
+  /**
+   * Reads values with nothing inside
+   * @param field what it holds
+   * @param value variable it goes through
+   * @param tag suffix for helper variables
+   * @param plan compilation state
+   */
+  private static readonly leaf = (
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    plan: ShapePlan,
+  ): string | null => ShapeReaders.emitScalar(field, value, tag, plan)
+
+  /**
+   * How every family is read
+   */
+  private static readonly table: FamilyTable<
+    [string, string, ShapePlan],
+    string | null
+  > = {
+    number: DecodeCompiler.leaf,
+    quantized: DecodeCompiler.leaf,
+    bigint: DecodeCompiler.leaf,
+    boolean: DecodeCompiler.leaf,
+    text: DecodeCompiler.leaf,
+    bytes: DecodeCompiler.leaf,
+    uuid: DecodeCompiler.leaf,
+    flags: DecodeCompiler.leaf,
+    date: DecodeCompiler.leaf,
+    choice: DecodeCompiler.leaf,
+    literal: DecodeCompiler.leaf,
+    list: (
+      field: ListField<unknown>,
+      value: string,
+      tag: string,
+      plan: ShapePlan,
+    ): string | null => {
+      const itemVar = `li_${tag}`
+      const inner = DecodeCompiler.emitValue(
+        field.item,
+        itemVar,
+        `${tag}_l`,
+        plan,
+      )
+      const lines = [
+        `if (depth >= ${String(ShapeBytes.deepest)}) return null`,
+        'if (at >= end) return null',
+        `const lh_${tag} = bytes[at++]`,
+        `let lc_${tag}`,
+        `if ((lh_${tag} & 0xf0) === 0x90) lc_${tag} = lh_${tag} & 0x0f`,
+        `else if (lh_${tag} === 0xdc) { if (at + 2 > end) return null; lc_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
+        `else if (lh_${tag} === 0xdd) { if (at + 4 > end) return null; lc_${tag} = ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0; at += 4 }`,
+        'else return null',
+      ]
+      if (field.min > 0) {
+        lines.push(`if (lc_${tag} < ${String(field.min)}) return null`)
+      }
+
+      if (field.max !== null) {
+        lines.push(`if (lc_${tag} > ${String(field.max)}) return null`)
+      }
+
+      lines.push(
+        `if (lc_${tag} > end - at) return null`,
+        `${value} = new Array(lc_${tag})`,
+        'depth += 1',
+        `for (let idx_${tag} = 0; idx_${tag} < lc_${tag}; idx_${tag}++) {`,
+        `let ${itemVar}`,
+        inner,
+        `${value}[idx_${tag}] = ${itemVar}`,
+        '}',
+        'depth -= 1',
+      )
+      return lines.join('\n')
+    },
+    set: (
+      field: SetField<unknown>,
+      value: string,
+      tag: string,
+      plan: ShapePlan,
+    ): string | null => {
+      const itemVar = `si_${tag}`
+      const inner = DecodeCompiler.emitValue(
+        field.item,
+        itemVar,
+        `${tag}_s`,
+        plan,
+      )
+      const lines = [
+        `if (depth >= ${String(ShapeBytes.deepest)}) return null`,
+        'if (at >= end) return null',
+        `const ah_${tag} = bytes[at++]`,
+        `let ec_${tag}`,
+        `if ((ah_${tag} & 0xf0) === 0x90) ec_${tag} = ah_${tag} & 0x0f`,
+        `else if (ah_${tag} === 0xdc) { if (at + 2 > end) return null; ec_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
+        `else if (ah_${tag} === 0xdd) { if (at + 4 > end) return null; ec_${tag} = ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0; at += 4 }`,
+        'else return null',
+      ]
+      if (field.min > 0) {
+        lines.push(`if (ec_${tag} < ${String(field.min)}) return null`)
+      }
+
+      if (field.max !== null) {
+        lines.push(`if (ec_${tag} > ${String(field.max)}) return null`)
+      }
+
+      lines.push(
+        `if (ec_${tag} > end - at) return null`,
+        `${value} = new Set()`,
+        'depth += 1',
+        `for (let idx_${tag} = 0; idx_${tag} < ec_${tag}; idx_${tag}++) {`,
+        `let ${itemVar}`,
+        inner,
+        `if (${value}.has(${itemVar})) return null`,
+        `${value}.add(${itemVar})`,
+        '}',
+        'depth -= 1',
+      )
+      return lines.join('\n')
+    },
+    tuple: (
+      field: TupleField<readonly unknown[]>,
+      value: string,
+      tag: string,
+      plan: ShapePlan,
+    ): string | null => {
+      const length = field.items.length
+      const lines = [
+        `if (depth >= ${String(ShapeBytes.deepest)}) return null`,
+        'if (at >= end) return null',
+        `const th_${tag} = bytes[at++]`,
+        `let tc_${tag}`,
+        `if ((th_${tag} & 0xf0) === 0x90) tc_${tag} = th_${tag} & 0x0f`,
+        `else if (th_${tag} === 0xdc) { if (at + 2 > end) return null; tc_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
+        'else return null',
+        `if (tc_${tag} !== ${String(length)}) return null`,
+        'depth += 1',
+      ]
+      const itemVars: string[] = []
+      for (let index = 0; index < length; index++) {
+        const item = field.items[index]
+        if (item === undefined) continue
+
+        const itemVar = `ti_${tag}_${String(index)}`
+        const inner = DecodeCompiler.emitValue(
+          item,
+          itemVar,
+          `${tag}_t${String(index)}`,
+          plan,
+        )
+        lines.push(`let ${itemVar}`, inner)
+        itemVars.push(itemVar)
+      }
+
+      lines.push('depth -= 1', `${value} = [${itemVars.join(', ')}]`)
+      return lines.join('\n')
+    },
+    map: (
+      field: MapField<unknown, unknown>,
+      value: string,
+      tag: string,
+      plan: ShapePlan,
+    ): string | null => DecodeCompiler.emitMap(field, value, tag, plan),
+    union: DecodeCompiler.none,
+    discriminated: (
+      field: DiscriminatedField<DiscriminatedVariants>,
+      value: string,
+      tag: string,
+      plan: ShapePlan,
+    ): string | null => DecodeCompiler.emitDiscriminated(field, value, plan),
+    optional: (
+      field: OptionalField<unknown>,
+      value: string,
+      tag: string,
+      plan: ShapePlan,
+    ): string | null => {
+      const inner = DecodeCompiler.emitValue(
+        field.inner,
+        value,
+        `${tag}_o`,
+        plan,
+      )
+      return [
+        'if (at >= end) return null',
+        `if (bytes[at] === 0xc0) { ${value} = null; at += 1 } else {`,
+        inner,
+        '}',
+      ].join('\n')
+    },
+    nested: (
+      field: NestedField<unknown>,
+      value: string,
+      tag: string,
+      plan: ShapePlan,
+    ): string | null => DecodeCompiler.emitNested(field, value, plan),
+    json: DecodeCompiler.none,
+    transform: (
+      field: TransformField<unknown, unknown>,
+      value: string,
+      tag: string,
+      plan: ShapePlan,
+    ): string | null => {
+      const wire = `tw_${tag}`
+      const owner = `tr_${tag}`
+      plan.bind(owner, field)
+      return [
+        `let ${wire}`,
+        DecodeCompiler.emitValue(field.inner, wire, `${tag}_w`, plan),
+        `try { ${value} = ${owner}.decode(${wire}) } catch { return null }`,
+        `if (${owner}.wireFault(${value}) !== null) return null`,
+      ].join('\n')
+    },
+    fallback: (
+      field: FallbackField<unknown>,
+      value: string,
+      tag: string,
+      plan: ShapePlan,
+    ): string | null =>
+      DecodeCompiler.emitValue(field.inner, value, `${tag}_d`, plan),
+    custom: DecodeCompiler.none,
+  }
+
   /**
    * Compiles a direct decoder for fields in schema order, or null
    * @param keyBytes pre-encoded key bytes per field
@@ -227,167 +456,13 @@ export class DecodeCompiler {
     tag: string,
     plan: ShapePlan,
   ): string | null {
-    const scalar = ShapeReaders.emitScalar(field, value, tag, plan)
-    if (scalar !== null) return scalar
-
-    if (FallbackField.is(field)) {
-      return DecodeCompiler.emitValue(field.inner, value, `${tag}_d`, plan)
-    }
-
-    if (field instanceof OptionalField) {
-      const inner = DecodeCompiler.emitValue(
-        field.inner,
-        value,
-        `${tag}_o`,
-        plan,
-      )
-      return [
-        'if (at >= end) return null',
-        `if (bytes[at] === 0xc0) { ${value} = null; at += 1 } else {`,
-        inner,
-        '}',
-      ].join('\n')
-    }
-
-    if (field instanceof ListField) {
-      const itemVar = `li_${tag}`
-      const inner = DecodeCompiler.emitValue(
-        field.item,
-        itemVar,
-        `${tag}_l`,
-        plan,
-      )
-      const lines = [
-        `if (depth >= ${String(ShapeBytes.deepest)}) return null`,
-        'if (at >= end) return null',
-        `const lh_${tag} = bytes[at++]`,
-        `let lc_${tag}`,
-        `if ((lh_${tag} & 0xf0) === 0x90) lc_${tag} = lh_${tag} & 0x0f`,
-        `else if (lh_${tag} === 0xdc) { if (at + 2 > end) return null; lc_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
-        `else if (lh_${tag} === 0xdd) { if (at + 4 > end) return null; lc_${tag} = ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0; at += 4 }`,
-        'else return null',
-      ]
-      if (field.min > 0) {
-        lines.push(`if (lc_${tag} < ${String(field.min)}) return null`)
-      }
-
-      if (field.max !== null) {
-        lines.push(`if (lc_${tag} > ${String(field.max)}) return null`)
-      }
-
-      lines.push(
-        `if (lc_${tag} > end - at) return null`,
-        `${value} = new Array(lc_${tag})`,
-        'depth += 1',
-        `for (let idx_${tag} = 0; idx_${tag} < lc_${tag}; idx_${tag}++) {`,
-        `let ${itemVar}`,
-        inner,
-        `${value}[idx_${tag}] = ${itemVar}`,
-        '}',
-        'depth -= 1',
-      )
-      return lines.join('\n')
-    }
-
-    if (field instanceof SetField) {
-      const itemVar = `si_${tag}`
-      const inner = DecodeCompiler.emitValue(
-        field.item,
-        itemVar,
-        `${tag}_s`,
-        plan,
-      )
-      const lines = [
-        `if (depth >= ${String(ShapeBytes.deepest)}) return null`,
-        'if (at >= end) return null',
-        `const ah_${tag} = bytes[at++]`,
-        `let ec_${tag}`,
-        `if ((ah_${tag} & 0xf0) === 0x90) ec_${tag} = ah_${tag} & 0x0f`,
-        `else if (ah_${tag} === 0xdc) { if (at + 2 > end) return null; ec_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
-        `else if (ah_${tag} === 0xdd) { if (at + 4 > end) return null; ec_${tag} = ((bytes[at] << 24) | (bytes[at + 1] << 16) | (bytes[at + 2] << 8) | bytes[at + 3]) >>> 0; at += 4 }`,
-        'else return null',
-      ]
-      if (field.min > 0) {
-        lines.push(`if (ec_${tag} < ${String(field.min)}) return null`)
-      }
-
-      if (field.max !== null) {
-        lines.push(`if (ec_${tag} > ${String(field.max)}) return null`)
-      }
-
-      lines.push(
-        `if (ec_${tag} > end - at) return null`,
-        `${value} = new Set()`,
-        'depth += 1',
-        `for (let idx_${tag} = 0; idx_${tag} < ec_${tag}; idx_${tag}++) {`,
-        `let ${itemVar}`,
-        inner,
-        `if (${value}.has(${itemVar})) return null`,
-        `${value}.add(${itemVar})`,
-        '}',
-        'depth -= 1',
-      )
-      return lines.join('\n')
-    }
-
-    if (TupleField.is(field)) {
-      const length = field.items.length
-      const lines = [
-        `if (depth >= ${String(ShapeBytes.deepest)}) return null`,
-        'if (at >= end) return null',
-        `const th_${tag} = bytes[at++]`,
-        `let tc_${tag}`,
-        `if ((th_${tag} & 0xf0) === 0x90) tc_${tag} = th_${tag} & 0x0f`,
-        `else if (th_${tag} === 0xdc) { if (at + 2 > end) return null; tc_${tag} = (bytes[at] << 8) | bytes[at + 1]; at += 2 }`,
-        'else return null',
-        `if (tc_${tag} !== ${String(length)}) return null`,
-        'depth += 1',
-      ]
-      const itemVars: string[] = []
-      for (let index = 0; index < length; index++) {
-        const item = field.items[index]
-        if (item === undefined) continue
-
-        const itemVar = `ti_${tag}_${String(index)}`
-        const inner = DecodeCompiler.emitValue(
-          item,
-          itemVar,
-          `${tag}_t${String(index)}`,
-          plan,
-        )
-        lines.push(`let ${itemVar}`, inner)
-        itemVars.push(itemVar)
-      }
-
-      lines.push('depth -= 1', `${value} = [${itemVars.join(', ')}]`)
-      return lines.join('\n')
-    }
-
-    if (TransformField.is(field)) {
-      const wire = `tw_${tag}`
-      const owner = `tr_${tag}`
-      plan.bind(owner, field)
-      return [
-        `let ${wire}`,
-        DecodeCompiler.emitValue(field.inner, wire, `${tag}_w`, plan),
-        `try { ${value} = ${owner}.decode(${wire}) } catch { return null }`,
-        `if (${owner}.wireFault(${value}) !== null) return null`,
-      ].join('\n')
-    }
-
-    if (field instanceof MapField) {
-      return DecodeCompiler.emitMap(field, value, tag, plan)
-    }
-
-    if (field instanceof NestedField) {
-      return DecodeCompiler.emitNested(field, value, plan)
-    }
-
-    if (DiscriminatedField.is(field)) {
-      return DecodeCompiler.emitDiscriminated(field, value, plan)
-    }
-
-    return null
+    return FieldFamily.run<[string, string, ShapePlan], string | null>(
+      DecodeCompiler.table,
+      field,
+      value,
+      tag,
+      plan,
+    )
   }
 
   /**

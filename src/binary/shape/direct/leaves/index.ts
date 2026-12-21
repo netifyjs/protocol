@@ -12,6 +12,7 @@ import { TextField } from '../../../../field/text/index.ts'
 import { UuidField } from '../../../../field/uuid/index.ts'
 import { DirectBits } from '../bits/index.ts'
 import type { DirectContext } from '../context/index.ts'
+import { DirectRules } from '../rules/index.ts'
 
 /**
  * Emits direct byte write statements for scalar and leaf fields
@@ -26,7 +27,7 @@ export class DirectWriteLeaves {
   }
 
   /**
-   * Direct byte check and write statements for a leaf field, or null
+   * Direct byte check and write statements for a leaf field
    * @param field field descriptor
    * @param value local variable holding the value
    * @param tag suffix for helper variables
@@ -37,45 +38,18 @@ export class DirectWriteLeaves {
     value: string,
     tag: string,
     context: DirectContext,
-  ): string | null {
+  ): string {
     const little = context.little
-    const parameters = context.parameters
-    const values = context.values
-    const owner = `f_${tag}`
-    let bound = false
-    const bindField = (): void => {
-      if (bound) return
-
-      bound = true
-      parameters.push(owner)
-      values.push(field)
-    }
-    const ruleLines = (): string[] => {
-      if (field.rules.length === 0) return []
-
-      bindField()
-      return [
-        `const rr_${tag} = ${owner}.breach(${value})`,
-        `if (rr_${tag} !== null) throw new Failure(rr_${tag})`,
-      ]
-    }
-    const fuse = (check: string, write: string): string => {
-      const lines: string[] = []
-      if (check.length > 0) lines.push(check)
-
-      lines.push(...ruleLines())
-      if (write.length > 0) lines.push(write)
-
-      return lines.join('\n')
-    }
+    const rules = new DirectRules(field, value, tag, context)
+    const owner = rules.owner
 
     if (field instanceof NumberField) {
-      bindField()
+      rules.bind()
       const check = `if (${DirectBits.numberCheck(field, value)}) throw new Failure(${owner}.refusal(${value}) ?? 'Number is invalid')`
       if (field.kind === 'float32') {
         if (DirectBits.hostLittle) {
           const wordVar = `fw_${tag}`
-          return fuse(
+          return rules.fuse(
             check,
             [
               `sf32[0] = ${value}`,
@@ -86,7 +60,7 @@ export class DirectWriteLeaves {
           )
         }
 
-        return fuse(
+        return rules.fuse(
           check,
           [
             `sv.setFloat32(0, ${value}, ${String(little)})`,
@@ -103,7 +77,7 @@ export class DirectWriteLeaves {
           const put = little
             ? `${DirectBits.emitPutInteger('at', 4, loVar, true)}\n${DirectBits.emitPutInteger('at + 4', 4, hiVar, true)}`
             : `${DirectBits.emitPutInteger('at', 4, hiVar, false)}\n${DirectBits.emitPutInteger('at + 4', 4, loVar, false)}`
-          return fuse(
+          return rules.fuse(
             check,
             [
               `sf64[0] = ${value}`,
@@ -115,7 +89,7 @@ export class DirectWriteLeaves {
           )
         }
 
-        return fuse(
+        return rules.fuse(
           check,
           [
             `sv.setFloat64(0, ${value}, ${String(little)})`,
@@ -126,7 +100,7 @@ export class DirectWriteLeaves {
       }
 
       if (field.kind === 'varuint') {
-        return fuse(
+        return rules.fuse(
           check,
           [
             `if (${value} < 0x80) { target[at++] = ${value} }`,
@@ -145,7 +119,7 @@ export class DirectWriteLeaves {
       }
 
       if (field.kind === 'varint') {
-        return fuse(
+        return rules.fuse(
           check,
           [
             `if (${value} >= -64 && ${value} <= 63) { target[at++] = ((${value} << 1) ^ (${value} >> 31)) >>> 0 }`,
@@ -170,16 +144,16 @@ export class DirectWriteLeaves {
       }
 
       const width = DirectBits.integerWidth(field.kind)
-      if (width === null) return null
+      if (width === null) throw new Error('Field has no leaf form')
 
-      return fuse(
+      return rules.fuse(
         check,
         `${DirectBits.emitPutInteger('at', width, value, little)}\nat += ${String(width)}`,
       )
     }
 
     if (field instanceof BigIntField) {
-      bindField()
+      rules.bind()
       const min = `${String(field.min)}n`
       const max = `${String(field.max)}n`
       const check = `if (typeof ${value} !== 'bigint' || ${value} < ${min} || ${value} > ${max}) throw new Failure(${owner}.refusal(${value}) ?? 'Number is invalid')`
@@ -189,7 +163,7 @@ export class DirectWriteLeaves {
         const put = little
           ? `${DirectBits.emitPutInteger('at', 4, loVar, true)}\n${DirectBits.emitPutInteger('at + 4', 4, hiVar, true)}`
           : `${DirectBits.emitPutInteger('at', 4, hiVar, false)}\n${DirectBits.emitPutInteger('at + 4', 4, loVar, false)}`
-        return fuse(
+        return rules.fuse(
           check,
           [
             `${field.kind === 'int64' ? 'si64[0]' : 'su64[0]'} = ${value}`,
@@ -201,7 +175,7 @@ export class DirectWriteLeaves {
         )
       }
 
-      return fuse(
+      return rules.fuse(
         check,
         [
           `sv.${field.kind === 'int64' ? 'setBigInt64' : 'setBigUint64'}(0, ${value}, ${String(little)})`,
@@ -212,12 +186,12 @@ export class DirectWriteLeaves {
     }
 
     if (field instanceof QuantizedField) {
-      bindField()
+      rules.bind()
       const rawVar = `qw_${tag}`
       const min = String(field.min)
       const step = String(field.precision)
       const steps = String(field.steps)
-      return fuse(
+      return rules.fuse(
         `if (typeof ${value} !== 'number' || !Number.isFinite(${value})) throw new Failure(${owner}.refusal(${value}) ?? 'Number is invalid')`,
         [
           `const qi_${tag} = Math.round((${value} - (${min})) / ${step})`,
@@ -229,17 +203,17 @@ export class DirectWriteLeaves {
     }
 
     if (field instanceof BooleanField) {
-      bindField()
-      return fuse(
+      rules.bind()
+      return rules.fuse(
         `if (typeof ${value} !== 'boolean') throw new Failure(${owner}.refusal(${value}) ?? 'Boolean is invalid')`,
         `target[at++] = ${value} ? 1 : 0`,
       )
     }
 
     if (ChoiceField.is(field)) {
-      bindField()
+      rules.bind()
       const idxVar = `ci_${tag}`
-      return fuse(
+      return rules.fuse(
         `const ${idxVar} = typeof ${value} === 'string' ? ${owner}.indexOf(${value}) : -1\nif (${idxVar} < 0) throw new Failure('Choice is unknown')`,
         `${DirectBits.emitPutInteger('at', field.width, idxVar, little)}\nat += ${String(field.width)}`,
       )
@@ -247,19 +221,19 @@ export class DirectWriteLeaves {
 
     if (field instanceof LiteralField) {
       const literalVar = `lt_${tag}`
-      parameters.push(literalVar)
-      values.push(field.value)
-      return fuse(
+      context.parameters.push(literalVar)
+      context.values.push(field.value)
+      return rules.fuse(
         `if (${value} !== ${literalVar}) throw new Failure('Value is unexpected')`,
         '',
       )
     }
 
     if (field instanceof BytesField) {
-      bindField()
+      rules.bind()
       if (field.fixed !== null) {
         const size = String(field.fixed)
-        return fuse(
+        return rules.fuse(
           `if (!(${value} instanceof Uint8Array) || ${value}.length !== ${size}) throw new Failure(${owner}.refusal(${value}) ?? 'Bytes are invalid')`,
           [
             field.fixed >= 24
@@ -292,37 +266,37 @@ export class DirectWriteLeaves {
         `else Buf.copyBytes(${value}, 0, target, at, ${lenVar})`,
         `at += ${lenVar}`,
       )
-      return fuse(
+      return rules.fuse(
         `if (${checks.join(' || ')}) throw new Failure(${owner}.refusal(${value}) ?? 'Bytes are invalid')`,
         lines.join('\n'),
       )
     }
 
     if (field instanceof UuidField) {
-      return fuse(
+      return rules.fuse(
         `if (typeof ${value} !== 'string' || !Uuid.writeBytes(${value}, target, at)) throw new Failure('UUID is invalid')`,
         'at += 16',
       )
     }
 
     if (FlagsField.is(field)) {
-      bindField()
+      rules.bind()
       const maskVar = `fm_${tag}`
-      return fuse(
+      return rules.fuse(
         `const ${maskVar} = ${owner}.pack(${value})\nif (${maskVar} < 0) throw new Failure('Flags are invalid')`,
         `${DirectBits.emitPutInteger('at', field.width, maskVar, little)}\nat += ${String(field.width)}`,
       )
     }
 
     if (field instanceof DateField) {
-      bindField()
+      rules.bind()
       const msVar = `dm_${tag}`
       const hiVar = `dh_${tag}`
       const loVar = `dl_${tag}`
       const put = little
         ? `${DirectBits.emitPutInteger('at', 4, loVar, true)}\n${DirectBits.emitPutInteger('at + 4', 4, hiVar, true)}`
         : `${DirectBits.emitPutInteger('at', 4, hiVar, false)}\n${DirectBits.emitPutInteger('at + 4', 4, loVar, false)}`
-      return fuse(
+      return rules.fuse(
         [
           `if (!(${value} instanceof Date)) throw new Failure('Date is invalid')`,
           `const ${msVar} = ${value}.getTime()`,
@@ -338,7 +312,7 @@ export class DirectWriteLeaves {
     }
 
     if (field instanceof TextField) {
-      bindField()
+      rules.bind()
       const checks = [`typeof ${value} !== 'string'`]
       if (field.min > 0) checks.push(`${value}.length < ${String(field.min)}`)
       if (field.max !== null) {
@@ -379,9 +353,9 @@ export class DirectWriteLeaves {
         DirectBits.emitPutInteger('at', prefix, lenVar, little),
         `at += ${String(prefix)} + ${lenVar}`,
       ]
-      return fuse(checkLines.join('\n'), lines.join('\n'))
+      return rules.fuse(checkLines.join('\n'), lines.join('\n'))
     }
 
-    return null
+    throw new Error('Field has no leaf form')
   }
 }

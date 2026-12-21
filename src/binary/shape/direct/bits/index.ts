@@ -1,21 +1,6 @@
 import { ByteBuf, Runtime, type RuntimeBytes } from '@netifyjs/netify'
 
-import type { FieldType } from '../../../../field/base/index.ts'
-import { BigIntField } from '../../../../field/bigint/index.ts'
-import { BooleanField } from '../../../../field/boolean/index.ts'
-import { BytesField } from '../../../../field/bytes/index.ts'
-import { ChoiceField } from '../../../../field/choice/index.ts'
-import { DateField } from '../../../../field/date/index.ts'
-import { FallbackField } from '../../../../field/fallback/index.ts'
-import { FlagsField } from '../../../../field/flags/index.ts'
-import { LiteralField } from '../../../../field/literal/index.ts'
-import { NestedField } from '../../../../field/nested/index.ts'
-import { NumberField, type NumberKind } from '../../../../field/number/index.ts'
-import { QuantizedField } from '../../../../field/quantized/index.ts'
-import { TransformField } from '../../../../field/transform/index.ts'
-import { TupleField } from '../../../../field/tuple/index.ts'
-import { UuidField } from '../../../../field/uuid/index.ts'
-import { BinaryFieldInspector } from '../../inspect/index.ts'
+import type { NumberField, NumberKind } from '../../../../field/number/index.ts'
 
 /**
  * Low-level byte emission and runtime scratch helpers for compiled shapes
@@ -158,68 +143,6 @@ export class DirectBits {
     }
 
     return DirectBits.runtimeBytes.utf8Slice(bytes, start, finish)
-  }
-
-  /**
-   * Fixed wire byte width of a field supported by direct reads, or null
-   * @param field field descriptor
-   * @param seen nested packet classes already on the current walk
-   */
-  public static fixedWidth(
-    field: FieldType<unknown>,
-    seen: Set<unknown> = new Set<unknown>(),
-  ): number | null {
-    if (field instanceof NumberField) {
-      if (field.kind === 'varint' || field.kind === 'varuint') return null
-
-      return BinaryFieldInspector.widths[field.kind]
-    }
-
-    if (field instanceof BigIntField) return 8
-    if (field instanceof QuantizedField) return field.width
-    if (field instanceof BooleanField) return 1
-    if (ChoiceField.is(field)) return field.width
-    if (field instanceof LiteralField) return 0
-    if (FallbackField.is(field) || TransformField.is(field)) {
-      return DirectBits.fixedWidth(field.inner, seen)
-    }
-
-    if (field instanceof BytesField) return field.fixed
-    if (field instanceof UuidField) return UuidField.byteLength
-    if (FlagsField.is(field)) return field.width
-    if (field instanceof DateField) return 8
-    if (TupleField.is(field)) {
-      let total = 0
-      for (const item of field.items) {
-        const width = DirectBits.fixedWidth(item, seen)
-        if (width === null) return null
-
-        total += width
-      }
-
-      return total
-    }
-
-    if (field instanceof NestedField) {
-      if (seen.has(field.type)) return null
-
-      seen.add(field.type)
-      let total = 0
-      for (const entry of field.type.schema.entries) {
-        const width = DirectBits.fixedWidth(entry.field, seen)
-        if (width === null) {
-          seen.delete(field.type)
-          return null
-        }
-
-        total += width
-      }
-
-      seen.delete(field.type)
-      return total
-    }
-
-    return null
   }
 
   /**
