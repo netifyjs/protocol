@@ -446,9 +446,7 @@ export class BinaryShapePlan {
       const valVar = `mv_${tag}`
       const keyLines =
         keyFixed !== null
-          ? keyFixed === 0
-            ? []
-            : [`total += ${String(keyFixed)}`]
+          ? []
           : BinaryShapePlan.inlineBound(
               field.key,
               keyVar,
@@ -460,9 +458,7 @@ export class BinaryShapePlan {
 
       const valLines =
         valFixed !== null
-          ? valFixed === 0
-            ? []
-            : [`total += ${String(valFixed)}`]
+          ? []
           : BinaryShapePlan.inlineBound(
               field.value,
               valVar,
@@ -472,13 +468,39 @@ export class BinaryShapePlan {
             )
       if (valLines === null) return null
 
+      const fixedPerEntry = (keyFixed ?? 0) + (valFixed ?? 0)
+      const body: string[] = []
+      if (fixedPerEntry > 0) {
+        body.push(`total += ${value}.size * ${String(fixedPerEntry)}`)
+      }
+
+      if (keyLines.length > 0 && valLines.length > 0) {
+        body.push(
+          `for (const [${keyVar}, ${valVar}] of ${value}) {`,
+          ...keyLines,
+          ...valLines,
+          '}',
+        )
+      } else if (keyLines.length > 0) {
+        body.push(
+          `for (const ${keyVar} of ${value}.keys()) {`,
+          ...keyLines,
+          '}',
+        )
+      } else if (valLines.length > 0) {
+        body.push(
+          `for (const ${valVar} of ${value}.values()) {`,
+          ...valLines,
+          '}',
+        )
+      }
+
+      if (body.length === 0) return [`total += ${String(field.prefix)}`]
+
       return [
         `total += ${String(field.prefix)}`,
         `if (${value} instanceof Map) {`,
-        `for (const [${keyVar}, ${valVar}] of ${value}) {`,
-        ...keyLines,
-        ...valLines,
-        '}',
+        ...body,
         '}',
       ]
     }

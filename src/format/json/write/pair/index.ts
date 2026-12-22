@@ -6,6 +6,11 @@ import type { ByteWriter } from '../writer/index.ts'
  */
 export type FastBytes = {
   /**
+   * Constant upper bound in bytes for fixed-size schemas, or -1
+   */
+  readonly fixedBound: number
+
+  /**
    * Upper bound on bytes the frame takes, or -1
    */
   readonly bound: ByteBound

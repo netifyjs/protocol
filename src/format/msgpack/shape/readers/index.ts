@@ -176,6 +176,25 @@ export class ShapeReaders {
     }
 
     if (ChoiceField.is(field)) {
+      if (field.names.length <= 12) {
+        const writer = new MessagePackWriter()
+        const encoded = field.names.map((name: string): Uint8Array =>
+          writer.write(name).slice(),
+        )
+        if (encoded.every((bytes: Uint8Array): boolean => bytes.length <= 32)) {
+          const branches = field.names.map(
+            (name: string, index: number): string => {
+              const wire = encoded[index]
+              if (wire === undefined) return ''
+
+              const prefix = index === 0 ? 'if' : 'else if'
+              return `${prefix} (${ShapeReaders.emitKeyCondition(wire)}) { ${value} = ${Compiled.key(name)}; at += ${String(wire.length)} }`
+            },
+          )
+          return [...branches, 'else return null'].join('\n')
+        }
+      }
+
       const choiceParam = plan.bindConst('ch_', field)
       return [
         ShapeReaders.emitReadRawString(value, tag),
@@ -208,6 +227,20 @@ export class ShapeReaders {
    */
   public static emitKeyMatch(key: Uint8Array): string {
     return `if (${ShapeReaders.emitKeyTest(key)}) return null\nat += ${String(key.length)}`
+  }
+
+  /**
+   * Boolean expression matching a pre-encoded byte sequence
+   * @param key pre-encoded bytes
+   */
+  public static emitKeyCondition(key: Uint8Array): string {
+    const length = key.length
+    const checks: string[] = [`at + ${String(length)} <= end`]
+    for (let index = 0; index < length; index++) {
+      checks.push(`bytes[at + ${String(index)}] === ${String(key[index] ?? 0)}`)
+    }
+
+    return checks.join(' && ')
   }
 
   /**

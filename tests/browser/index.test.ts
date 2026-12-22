@@ -49,6 +49,7 @@ import {
   type TextFrameCodec,
 } from '../../src/index.ts'
 import { Notes } from '../fixtures/tally/index.ts'
+import { TestPorts } from '../fixtures/ports/index.ts'
 
 /**
  * Chat packet shared across browser and server tests
@@ -793,7 +794,7 @@ test('reconnects automatically after server drops the connection', async (): Pro
 
 test('follows Move handoff to a second WebSocket server and presents Arrive', async (): Promise<void> => {
   const arrivals: string[] = []
-  const base = 29000 + Math.floor(Math.random() * 1000)
+  const base = await new TestPorts().take()
   const peers = [
     { hostname: '127.0.0.1', port: base },
     { hostname: '127.0.0.1', port: base + 1 },
@@ -1070,93 +1071,96 @@ class BigPayload extends Packet.of({
   text: Field.string({ prefix: 4, max: 200_000 }),
 }) {}
 
-test('bundles cleanly for browser targets with zero Node or Bun imports', async (): Promise<void> => {
-  const entries = [
-    {
-      /**
-       * Combined browser bundle
-       */
-      path: '../../src/browser/index.ts',
-      /**
-       * Forbidden symbol names
-       */
-      forbidden: ['SchemaDescriber'],
-    },
-    {
-      /**
-       * Binary-only browser bundle
-       */
-      path: '../../src/browser/binary/index.ts',
-      /**
-       * Forbidden symbol names
-       */
-      forbidden: [
-        'SchemaDescriber',
-        'TreeShape',
-        'BrowserJsonProtocol',
-        'BrowserMessagePackProtocol',
-      ],
-    },
-    {
-      /**
-       * JSON-only browser bundle
-       */
-      path: '../../src/browser/json/index.ts',
-      /**
-       * Forbidden symbol names
-       */
-      forbidden: [
-        'SchemaDescriber',
-        'BrowserBinaryProtocol',
-        'BrowserMessagePackProtocol',
-      ],
-    },
-    {
-      /**
-       * MessagePack-only browser bundle
-       */
-      path: '../../src/browser/msgpack/index.ts',
-      /**
-       * Forbidden symbol names
-       */
-      forbidden: [
-        'SchemaDescriber',
-        'BrowserBinaryProtocol',
-        'BrowserJsonProtocol',
-      ],
-    },
-  ]
+test.skipIf(!('bun' in process.versions))(
+  'bundles cleanly for browser targets with zero Node or Bun imports',
+  async (): Promise<void> => {
+    const entries = [
+      {
+        /**
+         * Combined browser bundle
+         */
+        path: '../../src/browser/index.ts',
+        /**
+         * Forbidden symbol names
+         */
+        forbidden: ['SchemaDescriber'],
+      },
+      {
+        /**
+         * Binary-only browser bundle
+         */
+        path: '../../src/browser/binary/index.ts',
+        /**
+         * Forbidden symbol names
+         */
+        forbidden: [
+          'SchemaDescriber',
+          'TreeShape',
+          'BrowserJsonProtocol',
+          'BrowserMessagePackProtocol',
+        ],
+      },
+      {
+        /**
+         * JSON-only browser bundle
+         */
+        path: '../../src/browser/json/index.ts',
+        /**
+         * Forbidden symbol names
+         */
+        forbidden: [
+          'SchemaDescriber',
+          'BrowserBinaryProtocol',
+          'BrowserMessagePackProtocol',
+        ],
+      },
+      {
+        /**
+         * MessagePack-only browser bundle
+         */
+        path: '../../src/browser/msgpack/index.ts',
+        /**
+         * Forbidden symbol names
+         */
+        forbidden: [
+          'SchemaDescriber',
+          'BrowserBinaryProtocol',
+          'BrowserJsonProtocol',
+        ],
+      },
+    ]
 
-  for (const target of entries) {
-    const entry = new URL(target.path, import.meta.url).pathname
-    const result = await Bun.build({
-      /**
-       * Browser SDK entry point
-       */
-      entrypoints: [entry],
-      /**
-       * Target browser runtime
-       */
-      target: 'browser',
-    })
+    for (const target of entries) {
+      const entry = new URL(target.path, import.meta.url).pathname
+      const result = await Bun.build({
+        /**
+         * Browser SDK entry point
+         */
+        entrypoints: [entry],
+        /**
+         * Target browser runtime
+         */
+        target: 'browser',
+      })
 
-    expect<boolean>(result.success).toBe(true)
-    expect<number>(result.outputs.length).toBeGreaterThan(0)
+      expect<boolean>(result.success).toBe(true)
+      expect<number>(result.outputs.length).toBeGreaterThan(0)
 
-    const output = result.outputs[0]
-    if (output === undefined) throw new Error('Bundle output is missing')
+      const output = result.outputs[0]
+      if (output === undefined) throw new Error('Bundle output is missing')
 
-    const code = await output.text()
-    expect<boolean>(/\bnode:/.test(code)).toBe(false)
-    expect<boolean>(/['"]bun['"]/.test(code)).toBe(false)
-    expect<boolean>(/\bBuffer\b/.test(code)).toBe(false)
-    expect<boolean>(/\brequire\(/.test(code)).toBe(false)
+      const code = await output.text()
+      expect<boolean>(/\bnode:/.test(code)).toBe(false)
+      expect<boolean>(/['"]bun['"]/.test(code)).toBe(false)
+      expect<boolean>(/\bBuffer\b/.test(code)).toBe(false)
+      expect<boolean>(/\brequire\(/.test(code)).toBe(false)
 
-    for (const symbol of target.forbidden) {
-      expect<boolean>(code.includes(symbol)).toBe(false)
+      for (const symbol of target.forbidden) {
+        expect<boolean>(code.includes(symbol)).toBe(false)
+      }
     }
-  }
-})
+  },
+)
 
 test('rejects invalid URLs, shard redirects, TLS downgrades, bad options and malformed frames', (): void => {
   const sockets: FakeSocket[] = []
@@ -1762,7 +1766,7 @@ test('works under strict CSP, without native base64, and handles nested containe
     '}',
   ].join('\n')
 
-  const process = Bun.spawn([Bun.which('bun') ?? 'bun', '-e', script], {
+  const process = Bun.spawn([globalThis.process.execPath, '-e', script], {
     /**
      * Capture stderr for diagnostic failures
      */
@@ -1907,7 +1911,7 @@ test('guards custom shard resolvers, repeated unsubscribes, flags and trusted ty
     'if (built !== null || Compiled.supported()) throw new Error("Expected Trusted Types fallback")',
   ].join('\n')
 
-  const child = Bun.spawn([Bun.which('bun') ?? 'bun', '-e', trustedScript], {
+  const child = Bun.spawn([globalThis.process.execPath, '-e', trustedScript], {
     /**
      * Capture stderr for diagnostic failures
      */

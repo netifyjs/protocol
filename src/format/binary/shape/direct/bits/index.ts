@@ -118,31 +118,192 @@ export class DirectBits {
 
     const finish = start + length
     if (length <= 24) {
-      let text = ''
-      let cursor = start
-      while (cursor + 4 <= finish) {
-        const first = bytes[cursor] ?? 0
-        const second = bytes[cursor + 1] ?? 0
-        const third = bytes[cursor + 2] ?? 0
-        const fourth = bytes[cursor + 3] ?? 0
-        if (((first | second | third | fourth) & 0x80) !== 0) {
-          return DirectBits.runtimeBytes.utf8Slice(bytes, start, finish)
+      switch (length) {
+        case 1: {
+          const first = bytes[start] ?? 0
+          if (first < 0x80) return String.fromCharCode(first)
+          break
         }
 
-        text += String.fromCharCode(first, second, third, fourth)
-        cursor += 4
-      }
+        case 2: {
+          const first = bytes[start] ?? 0
+          const second = bytes[start + 1] ?? 0
+          if (((first | second) & 0x80) === 0) {
+            return String.fromCharCode(first, second)
+          }
 
-      while (cursor < finish) {
-        const byte = bytes[cursor++] ?? 0
-        if (byte >= 0x80) {
-          return DirectBits.runtimeBytes.utf8Slice(bytes, start, finish)
+          break
         }
 
-        text += String.fromCharCode(byte)
-      }
+        case 3: {
+          const first = bytes[start] ?? 0
+          const second = bytes[start + 1] ?? 0
+          const third = bytes[start + 2] ?? 0
+          if (((first | second | third) & 0x80) === 0) {
+            return String.fromCharCode(first, second, third)
+          }
 
-      return text
+          break
+        }
+
+        case 4: {
+          const first = bytes[start] ?? 0
+          const second = bytes[start + 1] ?? 0
+          const third = bytes[start + 2] ?? 0
+          const fourth = bytes[start + 3] ?? 0
+          if (((first | second | third | fourth) & 0x80) === 0) {
+            return String.fromCharCode(first, second, third, fourth)
+          }
+
+          break
+        }
+
+        case 5: {
+          const first = bytes[start] ?? 0
+          const second = bytes[start + 1] ?? 0
+          const third = bytes[start + 2] ?? 0
+          const fourth = bytes[start + 3] ?? 0
+          const fifth = bytes[start + 4] ?? 0
+          if (((first | second | third | fourth | fifth) & 0x80) === 0) {
+            return String.fromCharCode(first, second, third, fourth, fifth)
+          }
+
+          break
+        }
+
+        case 6: {
+          const first = bytes[start] ?? 0
+          const second = bytes[start + 1] ?? 0
+          const third = bytes[start + 2] ?? 0
+          const fourth = bytes[start + 3] ?? 0
+          const fifth = bytes[start + 4] ?? 0
+          const sixth = bytes[start + 5] ?? 0
+          if (
+            ((first | second | third | fourth | fifth | sixth) & 0x80) ===
+            0
+          ) {
+            return String.fromCharCode(
+              first,
+              second,
+              third,
+              fourth,
+              fifth,
+              sixth,
+            )
+          }
+
+          break
+        }
+
+        case 7: {
+          const first = bytes[start] ?? 0
+          const second = bytes[start + 1] ?? 0
+          const third = bytes[start + 2] ?? 0
+          const fourth = bytes[start + 3] ?? 0
+          const fifth = bytes[start + 4] ?? 0
+          const sixth = bytes[start + 5] ?? 0
+          const seventh = bytes[start + 6] ?? 0
+          if (
+            ((first | second | third | fourth | fifth | sixth | seventh) &
+              0x80) ===
+            0
+          ) {
+            return String.fromCharCode(
+              first,
+              second,
+              third,
+              fourth,
+              fifth,
+              sixth,
+              seventh,
+            )
+          }
+
+          break
+        }
+
+        case 8: {
+          const first = bytes[start] ?? 0
+          const second = bytes[start + 1] ?? 0
+          const third = bytes[start + 2] ?? 0
+          const fourth = bytes[start + 3] ?? 0
+          const fifth = bytes[start + 4] ?? 0
+          const sixth = bytes[start + 5] ?? 0
+          const seventh = bytes[start + 6] ?? 0
+          const eighth = bytes[start + 7] ?? 0
+          if (
+            ((first |
+              second |
+              third |
+              fourth |
+              fifth |
+              sixth |
+              seventh |
+              eighth) &
+              0x80) ===
+            0
+          ) {
+            return String.fromCharCode(
+              first,
+              second,
+              third,
+              fourth,
+              fifth,
+              sixth,
+              seventh,
+              eighth,
+            )
+          }
+
+          break
+        }
+
+        default: {
+          let text = ''
+          let cursor = start
+          while (cursor + 4 <= finish) {
+            const first = bytes[cursor] ?? 0
+            const second = bytes[cursor + 1] ?? 0
+            const third = bytes[cursor + 2] ?? 0
+            const fourth = bytes[cursor + 3] ?? 0
+            if (((first | second | third | fourth) & 0x80) !== 0) {
+              return DirectBits.runtimeBytes.utf8Slice(bytes, start, finish)
+            }
+
+            text += String.fromCharCode(first, second, third, fourth)
+            cursor += 4
+          }
+
+          const remaining = finish - cursor
+          if (remaining === 1) {
+            const first = bytes[cursor] ?? 0
+            if (first >= 0x80) {
+              return DirectBits.runtimeBytes.utf8Slice(bytes, start, finish)
+            }
+
+            text += String.fromCharCode(first)
+          } else if (remaining === 2) {
+            const first = bytes[cursor] ?? 0
+            const second = bytes[cursor + 1] ?? 0
+            if (((first | second) & 0x80) !== 0) {
+              return DirectBits.runtimeBytes.utf8Slice(bytes, start, finish)
+            }
+
+            text += String.fromCharCode(first, second)
+          } else if (remaining === 3) {
+            const first = bytes[cursor] ?? 0
+            const second = bytes[cursor + 1] ?? 0
+            const third = bytes[cursor + 2] ?? 0
+            if (((first | second | third) & 0x80) !== 0) {
+              return DirectBits.runtimeBytes.utf8Slice(bytes, start, finish)
+            }
+
+            text += String.fromCharCode(first, second, third)
+          }
+
+          return text
+        }
+      }
     }
 
     return DirectBits.runtimeBytes.utf8Slice(bytes, start, finish)

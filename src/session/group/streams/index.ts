@@ -1,4 +1,7 @@
+import { EncoderError } from '@netifyjs/netify'
+
 import type { Session } from '../../../dispatch/session/index.ts'
+import type { Protocol } from '../../../protocol/index.ts'
 import type { GroupMembers } from '../members/index.ts'
 import type { GroupPayload } from '../payload/index.ts'
 
@@ -17,6 +20,35 @@ export class StreamSender<U = unknown> {
    */
   public constructor(members: GroupMembers<U>) {
     this.members = members
+  }
+
+  /**
+   * Encodes a packet once and sends it to every stream member without a payload wrapper
+   * @param protocol turns the packet into bytes
+   * @param packet what everyone hears
+   * @param except a member to leave out, or null
+   */
+  public broadcast(
+    protocol: Protocol,
+    packet: object,
+    except: Session<U> | null,
+  ): number {
+    const channels = this.members.streamChannels()
+    const skipped = except?.channel ?? null
+    if (channels.length === 1 && channels[0] === skipped) return 0
+
+    const bytes = protocol.encode(packet)
+    if (bytes === null) throw new EncoderError('Packet is unknown')
+
+    let count = 0
+    for (const channel of channels) {
+      if (channel === skipped) continue
+
+      channel.sendShared(bytes)
+      count += 1
+    }
+
+    return count
   }
 
   /**

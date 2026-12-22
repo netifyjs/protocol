@@ -52,3 +52,43 @@ jobs:
       - run: bun install --frozen-lockfile
 
       - run: bun run check
+
+  node:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24, 26]
+    defaults:
+      run:
+        working-directory: protocol
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: protocol
+
+      - uses: actions/checkout@v4
+        with:
+          repository: netifyjs/netify
+          path: netify
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: protocol/.tool-versions
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Build Netify
+        working-directory: netify
+        run: bun install --frozen-lockfile && bun run build
+
+      - name: Link Netify
+        working-directory: netify
+        run: bun link
+
+      - run: bun install --frozen-lockfile
+
+      - run: bun run test:node

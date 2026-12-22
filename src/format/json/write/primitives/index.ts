@@ -86,14 +86,15 @@ export class JsonWritePrimitives {
         String(field.min).length,
         String(field.max).length,
       )
+      const maxMagnitude = Math.max(Math.abs(field.min), Math.abs(field.max))
       const digits =
         field.min < 0
           ? [
               `let nu_${tag} = ${value}`,
               `if (nu_${tag} < 0) { target[at++] = 0x2d; nu_${tag} = -nu_${tag} }`,
-              ...JsonWire.emitWriteUint(`nu_${tag}`, tag),
+              ...JsonWire.emitWriteUint(`nu_${tag}`, tag, maxMagnitude),
             ]
-          : JsonWire.emitWriteUint(value, tag)
+          : JsonWire.emitWriteUint(value, tag, maxMagnitude)
       return {
         fixed: maxLen,
         bound: [],

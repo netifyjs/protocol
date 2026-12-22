@@ -18,6 +18,18 @@ export class XmlScanner {
   public static readonly deepest: number = 256
 
   /**
+   * Bytes of text read one by one
+   */
+  public static readonly scannedText: number = Runtime.isBun ? 128 : 256
+
+  /**
+   * Characters that need a full parse
+   */
+  public static readonly special: RegExp =
+    /* eslint-disable-next-line no-control-regex */
+    /[&>\x00-\x1f\uf000-\uffff]/
+
+  /**
    * Exact IEEE-754 powers of ten up to 1e15 for decimal float parsing
    */
   public static readonly pow10: readonly number[] = [
@@ -215,6 +227,26 @@ export class XmlScanner {
     }
 
     return -1
+  }
+
+  /**
+   * First offset of a byte before end, or -1
+   * @param bytes backing array
+   * @param byte byte value to look for
+   * @param start first index to check
+   * @param end index just past the slice
+   */
+  public static findByte(
+    bytes: Uint8Array,
+    byte: number,
+    start: number,
+    end: number,
+  ): number {
+    if (start >= end) return -1
+    if (end === bytes.length) return bytes.indexOf(byte, start)
+
+    const hit = bytes.subarray(start, end).indexOf(byte)
+    return hit < 0 ? -1 : start + hit
   }
 
   /**

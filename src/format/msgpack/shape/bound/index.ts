@@ -1,7 +1,7 @@
 import { Compiled } from '../../../compiled/index.ts'
 import type { FieldType } from '../../../../field/base/index.ts'
 import type { BytesField } from '../../../../field/bytes/index.ts'
-import type { ChoiceField } from '../../../../field/choice/index.ts'
+import { ChoiceField } from '../../../../field/choice/index.ts'
 import type {
   DiscriminatedField,
   DiscriminatedVariants,
@@ -13,18 +13,19 @@ import {
 } from '../../../../field/family/index.ts'
 import type { FlagsField } from '../../../../field/flags/index.ts'
 import type { ListField } from '../../../../field/list/index.ts'
-import type {
+import {
   LiteralField,
-  LiteralValue,
+  type LiteralValue,
 } from '../../../../field/literal/index.ts'
 import type { MapField } from '../../../../field/map/index.ts'
 import type { NestedField } from '../../../../field/nested/index.ts'
-import type { NumberField } from '../../../../field/number/index.ts'
+import { NumberField } from '../../../../field/number/index.ts'
 import type { OptionalField } from '../../../../field/optional/index.ts'
 import type { SetField } from '../../../../field/set/index.ts'
 import type { TextField } from '../../../../field/text/index.ts'
 import type { TransformField } from '../../../../field/transform/index.ts'
 import type { TupleField } from '../../../../field/tuple/index.ts'
+import { UuidField } from '../../../../field/uuid/index.ts'
 import type { SchemaType } from '../../../../schema/index.ts'
 import type { Stash } from '../../../stash/index.ts'
 import type { TreeFields } from '../../../tree/index.ts'
@@ -229,6 +230,7 @@ export class BoundCompiler {
 
       const keyVar = `mk_${tag}`
       const itemVar = `mv_${tag}`
+      const keyFixed = BoundCompiler.mapKeyFixed(field.key)
       const valStep = BoundCompiler.emitValue(
         field.value,
         itemVar,
@@ -236,12 +238,51 @@ export class BoundCompiler {
         sizeVar,
         plan,
       )
+      if (keyFixed !== null && valStep.steps.length === 0) {
+        return {
+          fixed: 5,
+          steps: [
+            `if (!(${value} instanceof Map)) return -1`,
+            `${sizeVar} += ${value}.size * ${String(keyFixed + valStep.fixed)}`,
+          ],
+        }
+      }
+
+      if (keyFixed !== null) {
+        return {
+          fixed: 5,
+          steps: [
+            `if (!(${value} instanceof Map)) return -1`,
+            `${sizeVar} += ${value}.size * ${String(keyFixed + valStep.fixed)}`,
+            `for (const ${itemVar} of ${value}.values()) {`,
+            ...valStep.steps,
+            '}',
+          ],
+        }
+      }
+
+      if (valStep.steps.length === 0) {
+        return {
+          fixed: 5,
+          steps: [
+            `if (!(${value} instanceof Map)) return -1`,
+            `${sizeVar} += ${value}.size * ${String(5 + valStep.fixed)}`,
+            `for (const ${keyVar} of ${value}.keys()) {`,
+            `if (typeof ${keyVar} !== 'string') return -1`,
+            `${sizeVar} += 3 * ${keyVar}.length`,
+            '}',
+          ],
+        }
+      }
+
       return {
         fixed: 5,
         steps: [
           `if (!(${value} instanceof Map)) return -1`,
+          `${sizeVar} += ${value}.size * ${String(5 + valStep.fixed)}`,
           `for (const [${keyVar}, ${itemVar}] of ${value}) {`,
-          `${sizeVar} += 5 + (typeof ${keyVar} === 'string' ? 3 * ${keyVar}.length : 24) + ${String(valStep.fixed)}`,
+          `if (typeof ${keyVar} !== 'string') return -1`,
+          `${sizeVar} += 3 * ${keyVar}.length`,
           ...valStep.steps,
           '}',
         ],
@@ -372,6 +413,31 @@ export class BoundCompiler {
         '}',
       ].join('\n'),
     )
+  }
+
+  /**
+   * Constant byte upper bound for a fixed-size map key field, or null
+   * @param field the map key field
+   */
+  private static mapKeyFixed(field: FieldType<unknown>): number | null {
+    if (field instanceof NumberField) return 29
+    if (field instanceof UuidField) return 38
+
+    if (ChoiceField.is(field)) {
+      let maxLength = 0
+      for (const name of field.names) {
+        const length = Buffer.byteLength(name)
+        if (length > maxLength) maxLength = length
+      }
+
+      return 5 + maxLength
+    }
+
+    if (field instanceof LiteralField) {
+      return 5 + Buffer.byteLength(String(field.value))
+    }
+
+    return null
   }
 
   /**

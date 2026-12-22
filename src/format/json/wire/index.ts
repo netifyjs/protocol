@@ -1,4 +1,4 @@
-import type { RuntimeBytes } from '@netifyjs/netify'
+import { Runtime, type RuntimeBytes } from '@netifyjs/netify'
 
 import type { NumberField } from '../../../field/number/index.ts'
 
@@ -24,14 +24,16 @@ export class JsonWire {
   public static readonly shortText: number = 64
 
   /**
-   * Characters read before looking ahead for the end
+   * Bytes of text read one by one
    */
-  public static readonly scannedText: number = 128
+  public static readonly scannedText: number = Runtime.isBun ? 128 : 256
 
   /**
-   * Shortest text parsed whole
+   * Characters that need a full parse
    */
-  public static readonly longText: number = 256
+  public static readonly specialText: RegExp =
+    /* eslint-disable-next-line no-control-regex */
+    /[\\\x00-\x1f]/
 
   /**
    * Exact IEEE-754 powers of ten up to 1e15 for decimal float parsing
@@ -85,16 +87,23 @@ export class JsonWire {
   }
 
   /**
-   * Parses a quoted string, or null
-   * @param text the string with its quotes
+   * First offset of a byte before end, or -1
+   * @param bytes backing array
+   * @param byte byte value to look for
+   * @param start first index to check
+   * @param end index just past the slice
    */
-  public static parseText(text: string): string | null {
-    try {
-      const parsed: unknown = JSON.parse(text)
-      return typeof parsed === 'string' ? parsed : null
-    } catch {
-      return null
-    }
+  public static findByte(
+    bytes: Uint8Array,
+    byte: number,
+    start: number,
+    end: number,
+  ): number {
+    if (start >= end) return -1
+    if (end === bytes.length) return bytes.indexOf(byte, start)
+
+    const hit = bytes.subarray(start, end).indexOf(byte)
+    return hit < 0 ? -1 : start + hit
   }
 
   /**
@@ -244,13 +253,50 @@ export class JsonWire {
    * Statements writing an unsigned integer as ASCII digits into target at at
    * @param value local variable holding the integer
    * @param tag suffix for helper variables
+   * @param max largest possible magnitude
    */
-  public static emitWriteUint(value: string, tag: string): string[] {
+  public static emitWriteUint(
+    value: string,
+    tag: string,
+    max: number = Number.MAX_SAFE_INTEGER,
+  ): string[] {
+    if (max < 10) return [`target[at++] = 48 + ${value}`]
+
+    const two = `const q${tag} = (${value} / 10) | 0; target[at++] = 48 + q${tag}; target[at++] = 48 + (${value} - q${tag} * 10)`
+    if (max < 100) {
+      return [
+        `if (${value} < 10) { target[at++] = 48 + ${value} }`,
+        `else { ${two} }`,
+      ]
+    }
+
+    const three = `const q${tag} = (${value} / 100) | 0; const r${tag} = ${value} - q${tag} * 100; const t${tag} = (r${tag} / 10) | 0; target[at++] = 48 + q${tag}; target[at++] = 48 + t${tag}; target[at++] = 48 + (r${tag} - t${tag} * 10)`
+    if (max < 1000) {
+      return [
+        `if (${value} < 10) { target[at++] = 48 + ${value} }`,
+        `else if (${value} < 100) { ${two} }`,
+        `else { ${three} }`,
+      ]
+    }
+
+    const four = `const q${tag} = (${value} / 100) | 0; const r${tag} = ${value} - q${tag} * 100; const a${tag} = (q${tag} / 10) | 0; const b${tag} = (r${tag} / 10) | 0; target[at++] = 48 + a${tag}; target[at++] = 48 + (q${tag} - a${tag} * 10); target[at++] = 48 + b${tag}; target[at++] = 48 + (r${tag} - b${tag} * 10)`
+    if (max < 10000) {
+      return [
+        `if (${value} < 10) { target[at++] = 48 + ${value} }`,
+        `else if (${value} < 100) { ${two} }`,
+        `else if (${value} < 1000) { ${three} }`,
+        `else { ${four} }`,
+      ]
+    }
+
+    const divide =
+      max <= 0xffffffff ? `(n${tag} / 10) >>> 0` : `Math.floor(n${tag} / 10)`
     return [
       `if (${value} < 10) { target[at++] = 48 + ${value} }`,
-      `else if (${value} < 100) { const q${tag} = (${value} / 10) | 0; target[at++] = 48 + q${tag}; target[at++] = 48 + (${value} - q${tag} * 10) }`,
-      `else if (${value} < 1000) { const q${tag} = (${value} / 100) | 0; const r${tag} = ${value} - q${tag} * 100; const t${tag} = (r${tag} / 10) | 0; target[at++] = 48 + q${tag}; target[at++] = 48 + t${tag}; target[at++] = 48 + (r${tag} - t${tag} * 10) }`,
-      `else { let n${tag} = ${value}; const s${tag} = at; while (n${tag} >= 10) { const q${tag} = Math.floor(n${tag} / 10); target[at++] = 48 + (n${tag} - q${tag} * 10); n${tag} = q${tag} } target[at++] = 48 + n${tag}; let lo${tag} = s${tag}; let hi${tag} = at - 1; while (lo${tag} < hi${tag}) { const tmp${tag} = target[lo${tag}]; target[lo${tag}++] = target[hi${tag}]; target[hi${tag}--] = tmp${tag} } }`,
+      `else if (${value} < 100) { ${two} }`,
+      `else if (${value} < 1000) { ${three} }`,
+      `else if (${value} < 10000) { ${four} }`,
+      `else { let n${tag} = ${value}; const s${tag} = at; while (n${tag} >= 10) { const q${tag} = ${divide}; target[at++] = 48 + (n${tag} - q${tag} * 10); n${tag} = q${tag} } target[at++] = 48 + n${tag}; let lo${tag} = s${tag}; let hi${tag} = at - 1; while (lo${tag} < hi${tag}) { const tmp${tag} = target[lo${tag}]; target[lo${tag}++] = target[hi${tag}]; target[hi${tag}--] = tmp${tag} } }`,
     ]
   }
 

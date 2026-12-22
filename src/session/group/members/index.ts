@@ -65,9 +65,19 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
   private messageCodecs: (PacketCodec | null)[] | null
 
   /**
+   * Pipeline versions aligned with messageList, or null
+   */
+  private messageVersions: number[] | null
+
+  /**
    * Codec the whole group shares, or null
    */
   private common: PacketCodec | null
+
+  /**
+   * Whether every member is a stream with no slow consumer guard
+   */
+  private onlyStreams: boolean
 
   /**
    * Whether the shared codec is up to date
@@ -99,7 +109,9 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
     this.streamChannelList = null
     this.messageList = null
     this.messageCodecs = null
+    this.messageVersions = null
     this.common = null
+    this.onlyStreams = false
     this.settled = false
     this.peerList = null
     this.byChannel = slow === null ? null : new Map<Channel, Session<U>>()
@@ -141,9 +153,18 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
    * Codec every member can be sent to through, or null
    */
   public get shared(): PacketCodec | null {
-    if (!this.settled) this.settle()
+    if (!this.settled || this.messagesStale()) this.settle()
 
     return this.common
+  }
+
+  /**
+   * Whether every member is a stream with no slow consumer guard
+   */
+  public get streamsOnly(): boolean {
+    if (!this.settled) this.settle()
+
+    return this.onlyStreams
   }
 
   /**
@@ -192,6 +213,7 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
       this.messages.add(session)
       this.messageList = null
       this.messageCodecs = null
+      this.messageVersions = null
     } else {
       this.streams.add(session)
       this.streamList = null
@@ -229,6 +251,7 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
     if (this.messages.delete(session)) {
       this.messageList = null
       this.messageCodecs = null
+      this.messageVersions = null
       this.byChannel?.delete(session.channel)
       this.slow?.forget(session.channel)
       session.untrackGroup(this)
@@ -275,7 +298,10 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
    * Flat snapshot of framed message members, rebuilt after membership changes
    */
   public messageSessions(): readonly Session<U>[] {
-    if (this.messageList === null) this.syncMessages()
+    if (this.messageList === null || this.messagesStale()) {
+      this.syncMessages()
+      this.settled = false
+    }
 
     return this.messageList ?? []
   }
@@ -284,7 +310,10 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
    * Cached codecs aligned with the framed message snapshot
    */
   public messageCodecList(): readonly (PacketCodec | null)[] {
-    if (this.messageCodecs === null) this.syncMessages()
+    if (this.messageCodecs === null || this.messagesStale()) {
+      this.syncMessages()
+      this.settled = false
+    }
 
     return this.messageCodecs ?? []
   }
@@ -312,11 +341,27 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
   }
 
   /**
-   * Works out which codec the whole group shares
+   * Works out which fast broadcast path the group can take
    */
   private settle(): void {
+    if (this.messages.size === 0) {
+      this.common = null
+      this.onlyStreams =
+        this.slow === null && this.peers.size === 0 && this.streams.size > 0
+      this.settled = true
+      return
+    }
+
+    if (
+      this.messageList === null ||
+      this.messageCodecs === null ||
+      this.messagesStale()
+    ) {
+      this.syncMessages()
+    }
+
     const others = this.streams.size + this.peers.size
-    const codecs = this.messageCodecList()
+    const codecs = this.messageCodecs ?? []
     const first = codecs[0] ?? null
     const shareable =
       this.slow === null &&
@@ -328,24 +373,66 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
       )
 
     this.common = shareable ? first : null
+    this.onlyStreams = false
     this.settled = true
   }
 
   /**
-   * Rebuilds the aligned framed session and codec snapshots
+   * Whether any framed member's pipeline changed since the last snapshot
+   */
+  private messagesStale(): boolean {
+    if (this.messages.size === 0) return false
+
+    const list = this.messageList
+    const versions = this.messageVersions
+    if (list === null || versions === null) return true
+
+    for (let index = 0; index < list.length; index++) {
+      const session = list[index]
+      if (session === undefined) continue
+      if (session.channel.pipeline.version !== versions[index]) return true
+    }
+
+    return false
+  }
+
+  /**
+   * Rebuilds the aligned framed session, codec and pipeline version snapshots
    */
   private syncMessages(): void {
     const list = Array.from<Session<U>>(this.messages)
+    const length = list.length
+    const codecs = new Array<PacketCodec | null>(length)
+    const versions = new Array<number>(length)
+
+    for (let index = 0; index < length; index++) {
+      const session = list[index]
+      if (session === undefined) {
+        codecs[index] = null
+        versions[index] = -1
+        continue
+      }
+
+      const channel = session.channel
+      const codec = PacketCodec.on(channel)
+      codecs[index] = codec?.framed() === true ? codec : null
+      versions[index] = channel.pipeline.version
+    }
 
     this.messageList = list
-    const codecs = list.map((session: Session<U>): PacketCodec | null =>
-      PacketCodec.on(session.channel),
-    )
-    const owner: unknown = codecs[0]?.constructor
-
     this.messageCodecs = codecs
-    this.uniform = codecs.every(
-      (codec: PacketCodec | null): boolean => codec?.constructor === owner,
-    )
+    this.messageVersions = versions
+
+    const first = codecs[0] ?? null
+    const owner: unknown = first?.constructor
+    const firstProtocol = first?.protocol
+    this.uniform =
+      first !== null &&
+      codecs.every(
+        (codec: PacketCodec | null): boolean =>
+          codec !== null &&
+          codec.constructor === owner &&
+          codec.protocol === firstProtocol,
+      )
   }
 }

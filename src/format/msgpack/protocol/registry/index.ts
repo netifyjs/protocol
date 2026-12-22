@@ -129,17 +129,17 @@ export class MessagePackRegistry {
       type,
       new TreeFields(this.treeStyle, this.shapes),
     )
-    const prefixBytes =
+    const tagBytes =
       fast === null
         ? null
-        : MessagePackHeader.buildPrefix(this.keyBytes, nameBytes, fast.entries)
+        : MessagePackHeader.buildTag(this.keyBytes, nameBytes)
 
     const entry: MessagePackEntry = {
       name,
       type,
       invalid: type.schema.invalid,
       nameBytes,
-      prefixBytes,
+      tagBytes,
       shape: TreeShape.of<P>(type, this.treeStyle, this.shapes),
       fast,
     }

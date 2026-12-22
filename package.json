@@ -1,7 +1,7 @@
 {
   "name": "@netifyjs/protocol",
   "description": "Packets, codecs and dispatch for writing your own game protocol on Netify",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "type": "module",
   "exports": {
     ".": {
@@ -55,9 +55,10 @@
     "dist"
   ],
   "scripts": {
-    "build": "rm -rf dist && bun --bun tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && bun --bun tsc -p tsconfig.build.json --declaration false --declarationMap false --removeComments && bun --bun tsc -p tsconfig.build.json --emitDeclarationOnly",
     "prepublishOnly": "bun run build",
     "test": "bun test",
+    "test:node": "node --expose-gc --no-report-on-signal --import ./node_modules/@netifyjs/netify/tests/node/index.ts --test 'tests/**/*.test.ts'",
     "typecheck": "bun --bun tsc --noEmit",
     "lint": "bun --bun eslint .",
     "format": "bun --bun prettier --write .",
@@ -81,7 +82,7 @@
     "url": "https://github.com/netifyjs/protocol/issues"
   },
   "peerDependencies": {
-    "@netifyjs/netify": "^1.5.0"
+    "@netifyjs/netify": "^1.5.1"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

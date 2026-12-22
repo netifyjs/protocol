@@ -25,6 +25,7 @@ export class MiddlewareChain {
    * Source that clears up after a packet
    */
   private static readonly settling: string = [
+    'const swallow = () => undefined',
     'const release = () => {',
     'generation += 1',
     'handler = null',
@@ -92,19 +93,29 @@ export class MiddlewareChain {
       [
         'let busy = false, generation = 0, handler = null',
         'let context = null, outcome = undefined, pending = null',
-        ...names.map((name: string): string => `let ${name}Done = false`),
         MiddlewareChain.settling,
         MiddlewareChain.lastStep(names.at(-1) ?? ''),
         ...MiddlewareChain.steps(names),
-        'return function run(bound, session, packet, route) {',
+        'return function dispatch(bound, session, packet, route) {',
         'if (busy) return fresh(bound, session, packet, route)',
         'busy = true',
+        'const run = generation',
         'handler = bound',
         'context = { session, packet, route }',
-        ...names.map((name: string): string => `${name}Done = false`),
+        'let done = false',
+        'const next = () => {',
+        'if (generation !== run) return',
+        "if (done) throw new Error('Next is already called')",
+        'done = true',
+        'return layer0Step(run)',
+        '}',
         'let result',
-        'try { result = layer0(context, layer0Next) }',
-        'catch (error) { release(); throw error }',
+        'try { result = layer0(context, next) }',
+        'catch (error) {',
+        'if (pending !== null) pending.catch(swallow)',
+        'release()',
+        'throw error',
+        '}',
         'const finished = result instanceof Promise ? result : pending',
         'if (finished !== null) return finished.then(fulfilled, rejected)',
         'const value = outcome',
@@ -123,13 +134,10 @@ export class MiddlewareChain {
    */
   private static lastStep(name: string): string {
     return [
-      `const ${name}Next = () => {`,
-      `if (${name}Done) throw new Error('Next is already called')`,
-      `${name}Done = true`,
-      'if (handler === null) return',
+      `const ${name}Step = (run) => {`,
+      'if (generation !== run || handler === null) return',
       'const result = handler(context.session, context.packet)',
       'if (result instanceof Promise) {',
-      'const run = generation',
       'pending = result.then((value) => {',
       'if (generation === run) outcome = value',
       '})',
@@ -152,13 +160,21 @@ export class MiddlewareChain {
 
       steps.push(
         [
-          `const ${name}Next = () => {`,
-          `if (${name}Done) throw new Error('Next is already called')`,
-          `${name}Done = true`,
-          'if (handler === null) return',
-          `const result = ${inner}(context, ${inner}Next)`,
-          'if (result instanceof Promise) { pending = result; return result }',
-          'return pending ?? undefined',
+          `const ${name}Step = (run) => {`,
+          'if (generation !== run || handler === null) return',
+          'let done = false',
+          'const next = () => {',
+          'if (generation !== run) return',
+          "if (done) throw new Error('Next is already called')",
+          'done = true',
+          `return ${inner}Step(run)`,
+          '}',
+          `const result = ${inner}(context, next)`,
+          'if (result instanceof Promise) {',
+          'if (generation === run) pending = result',
+          'return result',
+          '}',
+          'return generation === run ? (pending ?? undefined) : undefined',
           '}',
         ].join('\n'),
       )
@@ -188,7 +204,9 @@ export class MiddlewareChain {
       route,
     }
     let outcome: unknown = undefined
-    let pending: Promise<void> | null = null
+    const state: { pending: Promise<void> | null } = {
+      pending: null,
+    }
 
     const invoke = (index: number): void | Promise<void> => {
       if (index >= list.length) {
@@ -197,7 +215,7 @@ export class MiddlewareChain {
           const tracked = result.then((value: unknown): void => {
             outcome = value
           })
-          pending = tracked
+          state.pending = tracked
           return tracked
         }
 
@@ -218,14 +236,22 @@ export class MiddlewareChain {
 
       const result = middleware(context, next)
       if (result instanceof Promise) {
-        pending = result
+        state.pending = result
         return result
       }
 
-      return pending ?? undefined
+      return state.pending ?? undefined
     }
 
-    const finished = invoke(0)
+    let finished: void | Promise<void>
+    try {
+      finished = invoke(0)
+    } catch (error) {
+      if (state.pending !== null) state.pending.catch((): void => undefined)
+
+      throw error
+    }
+
     if (finished instanceof Promise) {
       return finished.then((): unknown => outcome)
     }

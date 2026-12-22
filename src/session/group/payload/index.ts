@@ -13,6 +13,11 @@ export type Framing = {
   readonly owner: unknown
 
   /**
+   * Protocol the codec encodes with
+   */
+  readonly protocol: Protocol
+
+  /**
    * Raw WebSocket payload, or null
    */
   raw: Uint8Array | string | null | undefined
@@ -51,7 +56,7 @@ export class GroupPayload {
   /**
    * What any other codec classes made of it, or null
    */
-  private others: Map<unknown, Framing> | null
+  private others: Map<unknown, Map<Protocol, Framing>> | null
 
   /**
    * @param protocol turns the packet into bytes
@@ -110,25 +115,44 @@ export class GroupPayload {
   }
 
   /**
-   * What's kept for a codec's class
+   * What's kept for a codec's class and protocol
    * @param codec member's codec
    */
   private framing(codec: PacketCodec): Framing {
     const owner: unknown = codec.constructor
+    const protocol = codec.protocol
     const first = this.first
-    if (first !== null && first.owner === owner) return first
+    if (
+      first !== null &&
+      first.owner === owner &&
+      first.protocol === protocol
+    ) {
+      return first
+    }
 
-    const known = this.others?.get(owner)
+    const byProtocol = this.others?.get(owner)
+    const known = byProtocol?.get(protocol)
     if (known !== undefined) return known
 
-    const added: Framing = { owner, raw: undefined, frame: undefined }
+    const added: Framing = { owner, protocol, raw: undefined, frame: undefined }
     if (first === null) {
       this.first = added
       return added
     }
 
-    this.others ??= new Map<unknown, Framing>()
-    this.others.set(owner, added)
+    let others = this.others
+    if (others === null) {
+      others = new Map<unknown, Map<Protocol, Framing>>()
+      this.others = others
+    }
+
+    let group = byProtocol
+    if (group === undefined) {
+      group = new Map<Protocol, Framing>()
+      others.set(owner, group)
+    }
+
+    group.set(protocol, added)
     return added
   }
 

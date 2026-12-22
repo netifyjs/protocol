@@ -1,4 +1,10 @@
-import { Runtime, type RuntimeBytes } from '@netifyjs/netify'
+import {
+  ConsoleLogger,
+  Runtime,
+  SendQueueFullError,
+  type Logger,
+  type RuntimeBytes,
+} from '@netifyjs/netify'
 
 import { PacketCodec } from '../../../protocol/codec/index.ts'
 import type { Session } from '../../../dispatch/session/index.ts'
@@ -36,6 +42,11 @@ export class RegistryFrame {
   private readonly maxIdLength: number
 
   /**
+   * Hears about sessions closed on full send queues
+   */
+  private readonly logger: Logger
+
+  /**
    * Last outbound user id packed into a cross-shard frame
    */
   private lastPackId: string
@@ -62,9 +73,14 @@ export class RegistryFrame {
 
   /**
    * @param maxIdLength maximum user id length, 0 for unlimited
+   * @param logger hears about sessions closed on full send queues
    */
-  public constructor(maxIdLength: number) {
+  public constructor(
+    maxIdLength: number,
+    logger: Logger = new ConsoleLogger(),
+  ) {
     this.maxIdLength = maxIdLength
+    this.logger = logger
     this.lastPackId = ''
     this.lastPackHeader = null
     this.idHeaders = new Map<string, Uint8Array>()
@@ -77,11 +93,13 @@ export class RegistryFrame {
    * @param session target live session
    * @param bytes pre-encoded wire bytes
    * @param protocol fallback protocol for reliable lane lookup, or null
+   * @param id registered user identifier
    */
-  public static deliverBytes<U>(
+  public deliverBytes<U>(
     session: Session<U>,
     bytes: Uint8Array,
     protocol: Protocol | null,
+    id: string,
   ): void {
     if (!session.active) return
 
@@ -97,7 +115,15 @@ export class RegistryFrame {
         if (type !== null) lane = reliable.laneForType(type)
       }
 
-      peer.send(lane, bytes)
+      try {
+        peer.send(lane, bytes)
+      } catch (error) {
+        if (!(error instanceof SendQueueFullError)) throw error
+
+        this.logger.warn({ err: error, lane, id }, 'Session send queue is full')
+        void session.close()
+      }
+
       return
     }
 

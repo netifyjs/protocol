@@ -292,7 +292,7 @@ test('registers schema introspection on demand without loading it in browser bun
     'if (json.properties.id?.type !== "integer") throw new Error("Expected toJsonSchema to work")',
   ].join('\n')
 
-  const process = Bun.spawn([Bun.which('bun') ?? 'bun', '-e', script], {
+  const process = Bun.spawn([globalThis.process.execPath, '-e', script], {
     /**
      * Capture stderr for failure diagnostics
      */

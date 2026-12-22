@@ -29,6 +29,7 @@ import {
 } from '../../../src/index.ts'
 import { Chat } from '../../fixtures/packets/index.ts'
 import { Notes } from '../../fixtures/tally/index.ts'
+import { TestPorts } from '../../fixtures/ports/index.ts'
 
 /**
  * Someone giving their name
@@ -222,7 +223,7 @@ afterEach(async (): Promise<void> => {
  * Two linked shards on fresh ports
  */
 const shards = async (): Promise<[ShardLink, ShardLink, ShardMap]> => {
-  const base = 27000 + Math.floor(Math.random() * 1000)
+  const base = await new TestPorts().take()
   const peers = [
     { hostname: '127.0.0.1', port: base },
     { hostname: '127.0.0.1', port: base + 1 },

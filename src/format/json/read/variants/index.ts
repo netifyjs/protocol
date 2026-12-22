@@ -32,22 +32,24 @@ export class JsonReadVariants {
     context: JsonReadContext,
     emitValue: ReadEmitter,
   ): string {
+    const prefix = JsonWire.encodeUtf8(`{${JSON.stringify(field.tag)}:"`)
     const cases = field.entries.map((entry): string => {
-      const lead = JsonWire.encodeUtf8(
-        `{${JSON.stringify(field.tag)}:${JSON.stringify(entry.name)}`,
-      )
-      const step = JsonReadNested.read(
+      const rest = JsonWire.encodeUtf8(JSON.stringify(entry.name).slice(1))
+      const step = JsonReadNested.readTagged(
         entry.type,
         entry,
-        lead,
         value,
         context,
         emitValue,
       )
 
-      return `if (${JsonWire.emitByteCondition(lead)}) {\n${step}\n}`
+      return `if (${JsonWire.emitByteCondition(rest)}) {\nat += ${String(rest.length)}\n${step}\n}`
     })
 
-    return [cases.join('\nelse '), 'else return null'].join('\n')
+    return [
+      JsonWire.emitByteMatch(prefix),
+      cases.join('\nelse '),
+      'else return null',
+    ].join('\n')
   }
 }

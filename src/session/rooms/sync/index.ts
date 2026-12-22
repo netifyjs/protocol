@@ -9,7 +9,9 @@ import type { RoomDirectory } from '../room/index.ts'
  * Bridges room membership interest and encoded broadcasts across cluster shards
  * @class
  */
-export class RoomSync<U = unknown> implements SyncTarget<boolean> {
+export class RoomSync<U = unknown> implements SyncTarget<
+  readonly string[] | null
+> {
   /**
    * Shard link bridging rooms across nodes
    */
@@ -58,7 +60,7 @@ export class RoomSync<U = unknown> implements SyncTarget<boolean> {
   /**
    * Keeps every shard's rooms in step
    */
-  private readonly sync: ShardSync<boolean>
+  private readonly sync: ShardSync<readonly string[] | null>
 
   /**
    * @param link shard link bridging rooms across nodes
@@ -81,7 +83,11 @@ export class RoomSync<U = unknown> implements SyncTarget<boolean> {
     this.topicsTopic = `${topicPrefix}topics`
     this.changeTopic = `${topicPrefix}topic`
     this.syncTopic = `${topicPrefix}sync`
-    this.sync = new ShardSync<boolean>(link, this.syncTopic, this)
+    this.sync = new ShardSync<readonly string[] | null>(
+      link,
+      this.syncTopic,
+      this,
+    )
     this.dataTopic = `${topicPrefix}data`
     this.targets = []
     link
@@ -100,15 +106,15 @@ export class RoomSync<U = unknown> implements SyncTarget<boolean> {
 
         if (!this.remote.updateShard(from, data)) this.overflow(from)
       })
-      .handle(this.syncTopic, (data: unknown, from: number): boolean => {
-        if (!this.sync.accepts(from)) {
-          return false
-        }
+      .handle(
+        this.syncTopic,
+        (data: unknown, from: number): readonly string[] | null => {
+          if (!this.sync.accepts(from)) return null
 
-        this.setRemoteRooms(from, data)
-        link.send(from, this.topicsTopic, this.directory.names())
-        return true
-      })
+          this.setRemoteRooms(from, data)
+          return this.directory.names()
+        },
+      )
 
     this.sync.start()
   }
@@ -208,12 +214,13 @@ export class RoomSync<U = unknown> implements SyncTarget<boolean> {
   }
 
   /**
-   * Leaves out a shard that turned the snapshot away
+   * Takes a shard's rooms, or leaves it out
    * @param shard remote shard id
-   * @param reply whether it took the snapshot
+   * @param reply its rooms, or null
    */
-  public accept(shard: number, reply: boolean): void {
-    if (!reply) this.sync.unsynced.delete(shard)
+  public accept(shard: number, reply: readonly string[] | null): void {
+    if (!Array.isArray(reply)) this.sync.unsynced.delete(shard)
+    else this.setRemoteRooms(shard, reply)
   }
 
   /**

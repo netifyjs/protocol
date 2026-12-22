@@ -260,14 +260,19 @@ export class XmlReadCompiler {
       tag: string,
       state: XmlReadState,
     ): string | null => {
+      const open = XmlScanner.textEncoder.encode(`<${field.tag}>`)
       const cases = field.entries.map((entry): string => {
-        const lead = XmlScanner.textEncoder.encode(
-          XmlShape.write(field.tag, entry.name),
+        const rest = XmlScanner.textEncoder.encode(
+          `${XmlShape.escape(entry.name)}</${field.tag}>`,
         )
         const step = XmlReadCompiler.emitNested(entry.type, value, state)
-        return `if (${XmlReadScalars.emitByteCondition(lead)}) {\nat += ${String(lead.length)}\n${step}\n}`
+        return `if (${XmlReadScalars.emitByteCondition(rest)}) {\nat += ${String(rest.length)}\n${step}\n}`
       })
-      return [cases.join('\nelse '), 'else return null'].join('\n')
+      return [
+        XmlReadScalars.emitByteMatch(open),
+        cases.join('\nelse '),
+        'else return null',
+      ].join('\n')
     },
     optional: XmlReadCompiler.none,
     nested: (
@@ -331,7 +336,7 @@ export class XmlReadCompiler {
     const steps: string[] = []
     const fields: string[] = []
     const args: string[] = []
-    XmlReadCompiler.emitEntries(
+    const trailing = XmlReadCompiler.emitEntries(
       schema.entries,
       'v',
       '',
@@ -340,7 +345,7 @@ export class XmlReadCompiler {
       args,
       state,
     )
-    const closing = XmlScanner.textEncoder.encode(`</${name}>`)
+    const closing = XmlScanner.textEncoder.encode(`${trailing}</${name}>`)
     steps.push(XmlReadScalars.emitByteMatch(closing))
     steps.push('if (at !== end) return null')
     const build =
@@ -371,7 +376,7 @@ export class XmlReadCompiler {
   }
 
   /**
-   * Appends byte-reading steps for all entries of a schema
+   * Appends byte-reading steps for all entries of a schema and returns any trailing close tag
    * @param entries schema entries in wire order
    * @param varPrefix prefix for value variable names
    * @param tagPrefix prefix for helper suffixes
@@ -388,7 +393,9 @@ export class XmlReadCompiler {
     fields: string[],
     args: string[],
     state: XmlReadState,
-  ): void {
+  ): string {
+    let pending = ''
+
     for (let index = 0; index < entries.length; index++) {
       const entry = entries[index]
       if (entry === undefined) continue
@@ -396,59 +403,81 @@ export class XmlReadCompiler {
       const field = entry.field
       const valueName = `${varPrefix}${String(index)}`
       const tag = `${tagPrefix}${String(index)}`
-      const frame = XmlFrame.of(entry.name)
       const optional = field instanceof OptionalField
-      if (!optional && !FallbackField.is(field)) {
+      const fallback = FallbackField.is(field)
+      if (!optional && !fallback && !XmlFrame.nullable(field)) {
+        const open = XmlScanner.textEncoder.encode(`${pending}<${entry.name}>`)
         steps.push(
+          XmlReadScalars.emitByteMatch(open),
           `let ${valueName}`,
-          XmlReadElement.emit(
-            frame,
-            field,
-            valueName,
-            tag,
-            state,
-            XmlReadCompiler.emitValue,
-          ),
+          XmlReadCompiler.emitValue(field, valueName, tag, state),
         )
+        pending = `</${entry.name}>`
       } else {
-        const inner = field.inner
-        const body = XmlFrame.nullable(inner)
-          ? XmlReadElement.emit(
+        if (pending.length > 0) {
+          steps.push(
+            XmlReadScalars.emitByteMatch(
+              XmlScanner.textEncoder.encode(pending),
+            ),
+          )
+          pending = ''
+        }
+
+        const frame = XmlFrame.of(entry.name)
+        if (!optional && !fallback) {
+          steps.push(
+            `let ${valueName}`,
+            XmlReadElement.emit(
               frame,
-              inner,
+              field,
               valueName,
-              `${tag}_o`,
+              tag,
               state,
               XmlReadCompiler.emitValue,
-            )
-          : [
-              `at += ${String(frame.open.length)}`,
-              XmlReadElement.rest(
+            ),
+          )
+        } else {
+          const inner = field.inner
+          const body = XmlFrame.nullable(inner)
+            ? XmlReadElement.emit(
                 frame,
                 inner,
                 valueName,
                 `${tag}_o`,
                 state,
                 XmlReadCompiler.emitValue,
-              ),
-            ].join('\n')
-        const code = [
-          optional ? `let ${valueName} = null` : `let ${valueName}`,
-          `if (${XmlReadElement.starts(frame, inner)}) {`,
-          body,
-          '}',
-        ]
-        if (!optional) {
-          state.bind(`ff_${tag}`, field)
-          code.push(`else ${valueName} = ff_${tag}.fresh()`)
-        }
+              )
+            : [
+                `at += ${String(frame.open.length)}`,
+                XmlReadElement.rest(
+                  frame,
+                  inner,
+                  valueName,
+                  `${tag}_o`,
+                  state,
+                  XmlReadCompiler.emitValue,
+                ),
+              ].join('\n')
+          const code = [
+            optional ? `let ${valueName} = null` : `let ${valueName}`,
+            `if (${XmlReadElement.starts(frame, inner)}) {`,
+            body,
+            '}',
+          ]
+          if (!optional) {
+            state.bind(`ff_${tag}`, field)
+            code.push(`else ${valueName} = ff_${tag}.fresh()`)
+          }
 
-        steps.push(state.ruled(field, valueName, tag, code.join('\n')))
+          steps.push(state.ruled(field, valueName, tag, code.join('\n')))
+        }
       }
 
       fields.push(`${Compiled.key(entry.name)}: ${valueName}`)
       args.push(valueName)
     }
+
+    return pending
   }
 
   /**
@@ -625,7 +654,7 @@ export class XmlReadCompiler {
     ]
     const nestedFields: string[] = []
     const nestedArgs: string[] = []
-    XmlReadCompiler.emitEntries(
+    const trailing = XmlReadCompiler.emitEntries(
       nestedSchema.entries,
       `nv_${String(helperId)}_`,
       `n${String(helperId)}_`,
@@ -634,6 +663,11 @@ export class XmlReadCompiler {
       nestedArgs,
       state,
     )
+    if (trailing.length > 0) {
+      nestedSteps.push(
+        XmlReadScalars.emitByteMatch(XmlScanner.textEncoder.encode(trailing)),
+      )
+    }
     const build =
       nestedMaker === null
         ? `${typeParam}.from({ ${nestedFields.join(', ')} })`

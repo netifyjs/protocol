@@ -116,12 +116,12 @@ export class XmlReadScalars {
         `let fm_${tag} = 0`,
       ]
       const props: string[] = []
+      let pending = ''
       for (let index = 0; index < field.names.length; index++) {
         const name = field.names[index]
         if (name === undefined) return null
 
-        const openBytes = XmlScanner.textEncoder.encode(`<${name}>`)
-        const closeBytes = XmlScanner.textEncoder.encode(`</${name}>`)
+        const openBytes = XmlScanner.textEncoder.encode(`${pending}<${name}>`)
         const bit = String((1 << index) >>> 0)
         props.push(`${Compiled.key(name)}: ((fm_${tag} & ${bit}) !== 0)`)
         steps.push(
@@ -131,7 +131,13 @@ export class XmlReadScalars {
           `else if (at + 4 <= end && bytes[at] === 116 && bytes[at + 1] === 114 && bytes[at + 2] === 117 && bytes[at + 3] === 101) { fm_${tag} = (fm_${tag} | ${bit}) >>> 0; at += 4 }`,
           'else if (at + 5 <= end && bytes[at] === 102 && bytes[at + 1] === 97 && bytes[at + 2] === 108 && bytes[at + 3] === 115 && bytes[at + 4] === 101) { at += 5 }',
           'else return null',
-          XmlReadScalars.emitByteMatch(closeBytes),
+        )
+        pending = `</${name}>`
+      }
+
+      if (pending.length > 0) {
+        steps.push(
+          XmlReadScalars.emitByteMatch(XmlScanner.textEncoder.encode(pending)),
         )
       }
 
@@ -169,6 +175,31 @@ export class XmlReadScalars {
     }
 
     if (ChoiceField.is(field)) {
+      if (
+        field.names.length <= 12 &&
+        field.names.every(
+          (choice: string): boolean =>
+            XmlShape.plain.test(choice) && choice.length <= 32,
+        )
+      ) {
+        const branches = field.names.map(
+          (choice: string, index: number): string => {
+            const encoded = XmlScanner.textEncoder.encode(choice)
+            const checks = [`at + ${String(encoded.length)} < end`]
+            for (let byteIndex = 0; byteIndex < encoded.length; byteIndex++) {
+              checks.push(
+                `bytes[at + ${String(byteIndex)}] === ${String(encoded[byteIndex] ?? 0)}`,
+              )
+            }
+
+            checks.push(`bytes[at + ${String(encoded.length)}] === 0x3c`)
+            const prefix = index === 0 ? 'if' : 'else if'
+            return `${prefix} (${checks.join(' && ')}) { ${value} = ${Compiled.key(choice)}; at += ${String(encoded.length)} }`
+          },
+        )
+        return [...branches, 'else return null'].join('\n')
+      }
+
       const choiceParam = `ch_${tag}`
       state.bind(choiceParam, field)
       return [
@@ -224,8 +255,8 @@ export class XmlReadScalars {
           : `if (${value}.length > ${String(field.max)}) return null`
       return [
         `const ys_${tag} = at`,
-        'at = bytes.indexOf(0x3c, at)',
-        'if (at < 0 || at >= end) return null',
+        'at = Scanner.findByte(bytes, 0x3c, at, end)',
+        'if (at < 0) return null',
         `if (at - ys_${tag} > ${String(longest)}) return null`,
         `try { ${value} = runtimeBytes.fromBase64(runtimeBytes.latin1Slice(bytes, ys_${tag}, at)) } catch { return null }`,
         `const yp_${tag} = bytes[at - 1] !== 0x3d ? 0 : bytes[at - 2] !== 0x3d ? 1 : 2`,
@@ -436,21 +467,53 @@ export class XmlReadScalars {
       checks.push(`${value}.length > ${String(field.max)}`)
     }
 
+    const slice = Runtime.isBun
+      ? `runtimeBytes.latin1Slice(bytes, s${tag}, at)`
+      : `(l${tag} <= 24 ? Scanner.readAscii(bytes, s${tag}, l${tag}) : runtimeBytes.latin1Slice(bytes, s${tag}, at))`
+
+    const read = `${value} = l${tag} === 0 ? '' : (h${tag} & 0x80) === 0 ? ${slice} : runtimeBytes.utf8Slice(bytes, s${tag}, at)`
+
+    if (!Runtime.isBun) {
+      return [
+        `const s${tag} = at`,
+        `let h${tag} = 0`,
+        'while (at < end) {',
+        `const b${tag} = bytes[at]`,
+        `if (b${tag} === 0x3c) break`,
+        `if (b${tag} === 0x26 || b${tag} === 0x3e || b${tag} < 0x20 || b${tag} === 0xef) return null`,
+        `h${tag} |= b${tag}`,
+        'at += 1',
+        '}',
+        'if (at >= end) return null',
+        `const l${tag} = at - s${tag}`,
+        read,
+        ...(checks.length === 0
+          ? []
+          : [`if (${checks.join(' || ')}) return null`]),
+      ].join('\n')
+    }
+
     return [
       `const s${tag} = at`,
       `let h${tag} = 0`,
-      'while (at < end) {',
+      `const m${tag} = at + ${String(XmlScanner.scannedText)}`,
+      `while (at < end && at < m${tag}) {`,
       `const b${tag} = bytes[at]`,
       `if (b${tag} === 0x3c) break`,
       `if (b${tag} === 0x26 || b${tag} === 0x3e || b${tag} < 0x20 || b${tag} === 0xef) return null`,
       `h${tag} |= b${tag}`,
       'at += 1',
       '}',
+      `if (at === m${tag}) {`,
+      'at = Scanner.findByte(bytes, 0x3c, at, end)',
+      'if (at < 0) return null',
+      `${value} = runtimeBytes.utf8Slice(bytes, s${tag}, at)`,
+      `if (Scanner.special.test(${value})) return null`,
+      '} else {',
       'if (at >= end) return null',
       `const l${tag} = at - s${tag}`,
-      Runtime.isBun
-        ? `${value} = l${tag} === 0 ? '' : (h${tag} & 0x80) === 0 ? runtimeBytes.latin1Slice(bytes, s${tag}, at) : runtimeBytes.utf8Slice(bytes, s${tag}, at)`
-        : `${value} = l${tag} === 0 ? '' : (h${tag} & 0x80) === 0 ? (l${tag} <= 24 ? Scanner.readAscii(bytes, s${tag}, l${tag}) : runtimeBytes.latin1Slice(bytes, s${tag}, at)) : runtimeBytes.utf8Slice(bytes, s${tag}, at)`,
+      read,
+      '}',
       ...(checks.length === 0
         ? []
         : [`if (${checks.join(' || ')}) return null`]),

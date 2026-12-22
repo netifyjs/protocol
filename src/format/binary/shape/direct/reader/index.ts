@@ -64,12 +64,12 @@ export class DirectReadCompiler {
   /**
    * Most characters a reader with every nested packet inlined can have
    */
-  private static readonly largest: number = 65_536
+  public static readonly largest: number = 65_536
 
   /**
    * Characters inlined in a reader that outgrows the largest
    */
-  private static readonly roomy: number = 32_768
+  public static readonly roomy: number = 32_768
 
   /**
    * Reads values with nothing inside
@@ -85,11 +85,11 @@ export class DirectReadCompiler {
     tag: string,
     context: DirectContext,
     checked: boolean,
-  ): string => {
-    const code = DirectReadPrimitives.emit(field, value, tag, context, checked)
-    context.written += code.length
-    return code
-  }
+  ): string =>
+    DirectReadCompiler.account(
+      context,
+      DirectReadPrimitives.emit(field, value, tag, context, checked),
+    )
 
   /**
    * How every family is read
@@ -159,12 +159,10 @@ export class DirectReadCompiler {
         ]),
         '}',
       )
-      return DirectReadCompiler.ruled(
-        field,
-        value,
-        tag,
+      return DirectReadCompiler.account(
         context,
-        lines.join('\n'),
+        DirectReadCompiler.ruled(field, value, tag, context, lines.join('\n')),
+        itemCode.length,
       )
     },
     set: (
@@ -218,12 +216,10 @@ export class DirectReadCompiler {
         ]),
         '}',
       )
-      return DirectReadCompiler.ruled(
-        field,
-        value,
-        tag,
+      return DirectReadCompiler.account(
         context,
-        lines.join('\n'),
+        DirectReadCompiler.ruled(field, value, tag, context, lines.join('\n')),
+        itemCode.length,
       )
     },
     tuple: (
@@ -257,13 +253,14 @@ export class DirectReadCompiler {
         staticDepth,
         inHelper,
       )
+      let innerLength = 0
+      for (const line of lines) innerLength += line.length
+
       lines.push(`const ${value} = [${itemVars.join(', ')}]`)
-      return DirectReadCompiler.ruled(
-        field,
-        value,
-        tag,
+      return DirectReadCompiler.account(
         context,
-        lines.join('\n'),
+        DirectReadCompiler.ruled(field, value, tag, context, lines.join('\n')),
+        innerLength,
       )
     },
     map: (
@@ -331,12 +328,10 @@ export class DirectReadCompiler {
         ]),
         '}',
       )
-      return DirectReadCompiler.ruled(
-        field,
-        value,
-        tag,
+      return DirectReadCompiler.account(
         context,
-        lines.join('\n'),
+        DirectReadCompiler.ruled(field, value, tag, context, lines.join('\n')),
+        keyCode.length + itemCode.length,
       )
     },
     union: (
@@ -349,6 +344,7 @@ export class DirectReadCompiler {
       inHelper: boolean,
     ): string => {
       const cases: string[] = []
+      let childrenLength = 0
       for (let index = 0; index < field.members.length; index++) {
         const member = field.members[index]
         if (member === undefined) continue
@@ -363,24 +359,29 @@ export class DirectReadCompiler {
           staticDepth,
           inHelper,
         )
+        childrenLength += memberCode.length
         cases.push(
           `case ${String(index)}: {\n${memberCode}\n${value} = ${memberVar}\nbreak\n}`,
         )
       }
 
-      return DirectReadCompiler.ruled(
-        field,
-        value,
-        tag,
+      return DirectReadCompiler.account(
         context,
-        [
-          "if (at >= end) throw new Failure('Packet is too short')",
-          `let ${value}`,
-          'switch (bytes[at++]) {',
-          ...cases,
-          "default: throw new Failure('Union is invalid')",
-          '}',
-        ].join('\n'),
+        DirectReadCompiler.ruled(
+          field,
+          value,
+          tag,
+          context,
+          [
+            "if (at >= end) throw new Failure('Packet is too short')",
+            `let ${value}`,
+            'switch (bytes[at++]) {',
+            ...cases,
+            "default: throw new Failure('Union is invalid')",
+            '}',
+          ].join('\n'),
+        ),
+        childrenLength,
       )
     },
     discriminated: (
@@ -399,19 +400,22 @@ export class DirectReadCompiler {
         )
       }
 
-      return DirectReadCompiler.ruled(
-        field,
-        value,
-        tag,
+      return DirectReadCompiler.account(
         context,
-        [
-          "if (at >= end) throw new Failure('Packet is too short')",
-          `let ${value}`,
-          'switch (bytes[at++]) {',
-          ...cases,
-          "default: throw new Failure('Variant is unknown')",
-          '}',
-        ].join('\n'),
+        DirectReadCompiler.ruled(
+          field,
+          value,
+          tag,
+          context,
+          [
+            "if (at >= end) throw new Failure('Packet is too short')",
+            `let ${value}`,
+            'switch (bytes[at++]) {',
+            ...cases,
+            "default: throw new Failure('Variant is unknown')",
+            '}',
+          ].join('\n'),
+        ),
       )
     },
     optional: (
@@ -433,23 +437,27 @@ export class DirectReadCompiler {
         staticDepth,
         inHelper,
       )
-      return DirectReadCompiler.ruled(
-        field,
-        value,
-        tag,
+      return DirectReadCompiler.account(
         context,
-        [
-          "if (at >= end) throw new Failure('Packet is too short')",
-          `const of_${tag} = bytes[at++]`,
-          `if (of_${tag} > 1) throw new Failure('Flag is invalid')`,
-          `let ${value}`,
-          `if (of_${tag} === 0) {`,
-          `${value} = null`,
-          '} else {',
-          innerCode,
-          `${value} = ${innerVar}`,
-          '}',
-        ].join('\n'),
+        DirectReadCompiler.ruled(
+          field,
+          value,
+          tag,
+          context,
+          [
+            "if (at >= end) throw new Failure('Packet is too short')",
+            `const of_${tag} = bytes[at++]`,
+            `if (of_${tag} > 1) throw new Failure('Flag is invalid')`,
+            `let ${value}`,
+            `if (of_${tag} === 0) {`,
+            `${value} = null`,
+            '} else {',
+            innerCode,
+            `${value} = ${innerVar}`,
+            '}',
+          ].join('\n'),
+        ),
+        innerCode.length,
       )
     },
     nested: (
@@ -511,6 +519,9 @@ export class DirectReadCompiler {
           staticDepth + 1,
           false,
         )
+        let innerLength = 0
+        for (const line of nestedBody) innerLength += line.length
+
         const build =
           nestedMaker === null
             ? `${typeParam}.from({ ${nestedFields.join(', ')} })`
@@ -523,21 +534,28 @@ export class DirectReadCompiler {
           )
         }
 
-        return DirectReadCompiler.ruled(
+        return DirectReadCompiler.account(
+          context,
+          DirectReadCompiler.ruled(
+            field,
+            value,
+            tag,
+            context,
+            nestedBody.join('\n'),
+          ),
+          innerLength,
+        )
+      }
+
+      return DirectReadCompiler.account(
+        context,
+        DirectReadCompiler.ruled(
           field,
           value,
           tag,
           context,
-          nestedBody.join('\n'),
-        )
-      }
-
-      return DirectReadCompiler.ruled(
-        field,
-        value,
-        tag,
-        context,
-        `let ${value}\n${DirectReadCompiler.emitNested(field.type, value, context)}`,
+          `let ${value}\n${DirectReadCompiler.emitNested(field.type, value, context)}`,
+        ),
       )
     },
     json: (
@@ -549,24 +567,27 @@ export class DirectReadCompiler {
       const textVar = `jt_${tag}`
       context.parameters.push(`f_${tag}`)
       context.values.push(field)
-      return [
-        DirectReadPrimitives.emit(
-          new TextField({ prefix: field.prefix }),
-          textVar,
-          `${tag}_j`,
-          context,
-          false,
-        ),
-        `Json.scan(${textVar}, ${String(field.depth)}, 'Value is too deep')`,
-        `let ${value}`,
-        'try {',
-        `${value} = JSON.parse(${textVar})`,
-        '} catch (cause) {',
-        "throw new Failure('Field is invalid', { cause })",
-        '}',
-        `const rr_${tag} = f_${tag}.refusal(${value})`,
-        `if (rr_${tag} !== null) throw new Failure(rr_${tag})`,
-      ].join('\n')
+      return DirectReadCompiler.account(
+        context,
+        [
+          DirectReadPrimitives.emit(
+            new TextField({ prefix: field.prefix }),
+            textVar,
+            `${tag}_j`,
+            context,
+            false,
+          ),
+          `Json.scan(${textVar}, ${String(field.depth)}, 'Value is too deep')`,
+          `let ${value}`,
+          'try {',
+          `${value} = JSON.parse(${textVar})`,
+          '} catch (cause) {',
+          "throw new Failure('Field is invalid', { cause })",
+          '}',
+          `const rr_${tag} = f_${tag}.refusal(${value})`,
+          `if (rr_${tag} !== null) throw new Failure(rr_${tag})`,
+        ].join('\n'),
+      )
     },
     transform: (
       field: TransformField<unknown, unknown>,
@@ -606,7 +627,11 @@ export class DirectReadCompiler {
         )
       }
 
-      return lines.join('\n')
+      return DirectReadCompiler.account(
+        context,
+        lines.join('\n'),
+        innerCode.length,
+      )
     },
     fallback: (
       field: FallbackField<unknown>,
@@ -626,7 +651,11 @@ export class DirectReadCompiler {
         staticDepth,
         inHelper,
       )
-      return DirectReadCompiler.ruled(field, value, tag, context, inner)
+      return DirectReadCompiler.account(
+        context,
+        DirectReadCompiler.ruled(field, value, tag, context, inner),
+        inner.length,
+      )
     },
     custom: (
       field: CustomField<unknown>,
@@ -639,10 +668,13 @@ export class DirectReadCompiler {
       context.values.push(
         new BinaryCustom(field, context.little ? 'little' : 'big'),
       )
-      return [
-        `const ${value} = ${customVar}.read(bytes, at, end)`,
-        `at = ${customVar}.at`,
-      ].join('\n')
+      return DirectReadCompiler.account(
+        context,
+        [
+          `const ${value} = ${customVar}.read(bytes, at, end)`,
+          `at = ${customVar}.at`,
+        ].join('\n'),
+      )
     },
   }
 
@@ -667,35 +699,13 @@ export class DirectReadCompiler {
   }
 
   /**
-   * Compiles a reader within a budget, or null
-   * @param type packet class
+   * Builds initial compilation state with shared direct-read bindings
    * @param endian byte order of every number
    * @param budget characters nested packets can fill inline
    */
-  private static attempt<P>(
-    type: SchemaType<P>,
-    endian: Endian,
-    budget: number,
-  ): DirectRead<P> {
-    const schema = type.schema
-    const entries = schema.entries
-    const maker = Packet.maker<P>(type)
-    const parameters: string[] = [
-      'type',
-      'schema',
-      'Failure',
-      'Shape',
-      'Uuid',
-      'Json',
-    ]
-    const values: unknown[] = [
-      type,
-      schema,
-      DecoderError,
-      DirectBits,
-      UuidField,
-      JsonField,
-    ]
+  public static createContext(endian: Endian, budget: number): DirectContext {
+    const parameters: string[] = ['Failure', 'Shape', 'Uuid', 'Json']
+    const values: unknown[] = [DecoderError, DirectBits, UuidField, JsonField]
     if (DirectBits.hostLittle) {
       parameters.push('su32', 'sf32', 'sf64', 'si64', 'su64', 'doubles')
       values.push(
@@ -710,12 +720,8 @@ export class DirectReadCompiler {
       parameters.push('sb', 'sv')
       values.push(DirectBits.scratchBytes, DirectBits.scratchView)
     }
-    if (maker !== null) {
-      parameters.push('make')
-      values.push(maker)
-    }
 
-    const context: DirectContext = {
+    return {
       little: endian === 'little',
       parameters,
       values,
@@ -723,6 +729,30 @@ export class DirectReadCompiler {
       written: 0,
       budget,
     }
+  }
+
+  /**
+   * Compiles a reader within a budget, or null
+   * @param type packet class
+   * @param endian byte order of every number
+   * @param budget characters nested packets can fill inline
+   */
+  private static attempt<P>(
+    type: SchemaType<P>,
+    endian: Endian,
+    budget: number,
+  ): DirectRead<P> {
+    const schema = type.schema
+    const entries = schema.entries
+    const maker = Packet.maker<P>(type)
+    const context = DirectReadCompiler.createContext(endian, budget)
+    context.parameters.push('type', 'schema')
+    context.values.push(type, schema)
+    if (maker !== null) {
+      context.parameters.push('make')
+      context.values.push(maker)
+    }
+
     const sequence: DirectReadItem[] = []
     const fields: string[] = []
     const args: string[] = []
@@ -766,8 +796,8 @@ export class DirectReadCompiler {
 
     const preamble = ['let at = start', 'let depth = 0']
     return Compiled.build<DirectRead<P>>(
-      parameters,
-      values,
+      context.parameters,
+      context.values,
       [
         'return function fastRead(bytes, start, end) {',
         ...preamble,
@@ -849,11 +879,13 @@ export class DirectReadCompiler {
       }
 
       if (total === 1) {
-        steps.push("if (at >= end) throw new Failure('Packet is too short')")
+        const check = "if (at >= end) throw new Failure('Packet is too short')"
+        context.written += check.length
+        steps.push(check)
       } else if (total > 1) {
-        steps.push(
-          `if (at + ${String(total)} > end) throw new Failure('Packet is too short')`,
-        )
+        const check = `if (at + ${String(total)} > end) throw new Failure('Packet is too short')`
+        context.written += check.length
+        steps.push(check)
       }
 
       for (let cursor = index; cursor < runEnd; cursor++) {
@@ -879,7 +911,7 @@ export class DirectReadCompiler {
   }
 
   /**
-   * Direct byte read statements for one field, or null
+   * Direct byte read statements for one field
    * @param field field descriptor
    * @param value local variable to receive it
    * @param tag suffix for helper variables
@@ -888,14 +920,14 @@ export class DirectReadCompiler {
    * @param staticDepth current inlined nested packet depth
    * @param inHelper whether emitting inside a nested helper function
    */
-  private static emitField(
+  public static emitField(
     field: FieldType<unknown>,
     value: string,
     tag: string,
     context: DirectContext,
-    checked: boolean,
-    staticDepth: number,
-    inHelper: boolean,
+    checked = false,
+    staticDepth = 0,
+    inHelper = false,
   ): string {
     return FieldFamily.run<
       [string, string, DirectContext, boolean, number, boolean],
@@ -910,6 +942,21 @@ export class DirectReadCompiler {
       staticDepth,
       inHelper,
     )
+  }
+
+  /**
+   * Adds non-child source characters to the budget counter
+   * @param context compilation state
+   * @param code emitted source text
+   * @param inner source characters already counted by children
+   */
+  private static account(
+    context: DirectContext,
+    code: string,
+    inner = 0,
+  ): string {
+    context.written += code.length - inner
+    return code
   }
 
   /**

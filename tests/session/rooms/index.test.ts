@@ -20,6 +20,7 @@ import {
 } from '../../../src/index.ts'
 import { Notes } from '../../fixtures/tally/index.ts'
 import { Wire } from '../../fixtures/wire/index.ts'
+import { TestPorts } from '../../fixtures/ports/index.ts'
 
 /**
  * Fake socket that can refuse writes to simulate a slow consumer
@@ -413,7 +414,7 @@ test('passes slowConsumer policy through to room groups and tracks dropped and c
 
 test('bridges room broadcasts across shards over ShardLink with interest sync and cleanup', async (): Promise<void> => {
   const protocol = JsonProtocol.of().add<Notice>('notice', Notice)
-  const base = 24000 + Math.floor(Math.random() * 4000)
+  const base = await new TestPorts().take()
   const peers = [
     {
       /**
@@ -606,7 +607,7 @@ test('bridges room broadcasts across shards over ShardLink with interest sync an
 
 test('drops unsynced absent or closed shards, survives re-entrant send and ignores malformed remote frames', async (): Promise<void> => {
   const protocol = JsonProtocol.of().add<Notice>('notice', Notice)
-  const base = 28500 + Math.floor(Math.random() * 4000)
+  const base = await new TestPorts().take()
   const peers = [
     {
       /**
@@ -812,7 +813,7 @@ test('drops unsynced absent or closed shards, survives re-entrant send and ignor
 
 test('reaches every room on a shard that hosts more than the local limit', async (): Promise<void> => {
   const protocol = JsonProtocol.of().add<Notice>('notice', Notice)
-  const base = 28000 + Math.floor(Math.random() * 4000)
+  const base = await new TestPorts().take()
   const peers = [0, 1].map((shard: number): ShardPeer => ({
     hostname: '127.0.0.1',
     port: base + shard,

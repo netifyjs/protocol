@@ -1,4 +1,4 @@
-import type { ShardLink } from '@netifyjs/netify'
+import { ConsoleLogger, type Logger, type ShardLink } from '@netifyjs/netify'
 
 import type { Session } from '../../../dispatch/session/index.ts'
 import type { Protocol } from '../../../protocol/index.ts'
@@ -46,6 +46,11 @@ export type SessionRegistryOptions<U = unknown> = {
    * Maximum user id length in UTF-16 code units, 256 by default, 0 for unlimited
    */
   readonly maxIdLength?: number
+
+  /**
+   * Hears about sessions closed on full send queues, the console by default
+   */
+  readonly logger?: Logger
 }
 
 /**
@@ -91,6 +96,7 @@ export class SessionRegistry<U = unknown> {
    * @param onEvict optional callback invoked before eviction close, or null
    * @param maxSessions most local sessions allowed, 0 for unlimited
    * @param maxIdLength maximum user id length, 0 for unlimited
+   * @param logger hears about sessions closed on full send queues
    */
   private constructor(
     protocol: Protocol | null,
@@ -101,6 +107,7 @@ export class SessionRegistry<U = unknown> {
       ((session: Session<U>, id: string, reason?: string) => void) | null,
     maxSessions: number,
     maxIdLength: number,
+    logger: Logger,
   ) {
     this.evictDuplicates = evictDuplicates
     this.closed = false
@@ -122,6 +129,7 @@ export class SessionRegistry<U = unknown> {
             maxSessions,
             maxIdLength,
             this.local,
+            logger,
           )
   }
 
@@ -143,6 +151,7 @@ export class SessionRegistry<U = unknown> {
       options.onEvict ?? null,
       options.maxSessions ?? 0,
       options.maxIdLength ?? SessionRegistry.defaultMaxIdLength,
+      options.logger ?? new ConsoleLogger(),
     )
   }
 

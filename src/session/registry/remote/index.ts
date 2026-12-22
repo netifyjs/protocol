@@ -130,17 +130,17 @@ export class RemotePresence {
   }
 
   /**
-   * Records a remote owner by stamp precedence
+   * Records a remote owner by stamp precedence and says whether it fitted
    * @param shard remote shard id
    * @param id user identifier
    * @param remoteClock logical clock of the remote registration
    */
-  public record(shard: number, id: string, remoteClock: number): void {
+  public record(shard: number, id: string, remoteClock: number): boolean {
     const hosted = this.remoteSessions.get(shard)
-    if (hosted === undefined) return
+    if (hosted === undefined) return true
 
     const alreadyHosted = hosted.has(id)
-    if (!alreadyHosted && hosted.size >= this.limit) return
+    if (!alreadyHosted && hosted.size >= this.limit) return false
 
     const existing = this.remoteById.get(id)
     if (existing !== undefined) {
@@ -158,7 +158,7 @@ export class RemotePresence {
           })
         }
 
-        return
+        return true
       }
 
       if (
@@ -169,7 +169,7 @@ export class RemotePresence {
           existing.shard,
         )
       ) {
-        return
+        return true
       }
 
       this.remoteSessions.get(existing.shard)?.delete(id)
@@ -186,6 +186,7 @@ export class RemotePresence {
        */
       shard,
     })
+    return true
   }
 
   /**

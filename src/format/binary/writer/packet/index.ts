@@ -72,7 +72,8 @@ export class PacketWriter extends PacketBuffer {
    * @param value integer to write
    */
   public int16(value: number): this {
-    IntegerWriter.put16(this.buffer, this.room(2), value, this.little)
+    const at = this.room(2)
+    IntegerWriter.put16(this.buffer, at, value, this.little)
     return this
   }
 
@@ -81,7 +82,8 @@ export class PacketWriter extends PacketBuffer {
    * @param value integer to write
    */
   public uint16(value: number): this {
-    IntegerWriter.put16(this.buffer, this.room(2), value, this.little)
+    const at = this.room(2)
+    IntegerWriter.put16(this.buffer, at, value, this.little)
     return this
   }
 
@@ -90,7 +92,8 @@ export class PacketWriter extends PacketBuffer {
    * @param value integer to write
    */
   public int32(value: number): this {
-    IntegerWriter.put32(this.buffer, this.room(4), value, this.little)
+    const at = this.room(4)
+    IntegerWriter.put32(this.buffer, at, value, this.little)
     return this
   }
 
@@ -99,7 +102,8 @@ export class PacketWriter extends PacketBuffer {
    * @param value integer to write
    */
   public uint32(value: number): this {
-    IntegerWriter.put32(this.buffer, this.room(4), value, this.little)
+    const at = this.room(4)
+    IntegerWriter.put32(this.buffer, at, value, this.little)
     return this
   }
 

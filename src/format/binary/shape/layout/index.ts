@@ -274,6 +274,24 @@ export class BinaryShape<P> implements SizedUnit<P> {
   }
 
   /**
+   * Compiles a direct byte writer prefixed by one header byte, or null
+   * @param prefix leading header byte
+   * @param maxLength largest encoded byte size allowed
+   */
+  public compileFastPrefixedWrite(
+    prefix: number,
+    maxLength: number,
+  ): DirectWrite | null {
+    return DirectWriteCompiler.compilePrefixed(
+      this.type,
+      this.endian,
+      prefix,
+      maxLength,
+      this.carries ? this.stash : null,
+    )
+  }
+
+  /**
    * Compiles one field
    * @param entry the field and its name
    * @param resolve nested shape compiler

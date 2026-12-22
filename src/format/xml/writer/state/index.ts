@@ -257,6 +257,13 @@ export class XmlWriteState {
   }
 
   /**
+   * Whether any field stashes intermediate values
+   */
+  public get hasStash(): boolean {
+    return this.stashes
+  }
+
+  /**
    * Hands the stash to both functions if any field uses it
    * @param boundPreamble lines at the top of the bound
    * @param boundSteps lines of the bound

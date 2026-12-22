@@ -491,8 +491,15 @@ export class JsonReadContainers {
       return lines.join('\n')
     }
 
-    if (keyField instanceof UuidField || ChoiceField.is(keyField)) {
+    if (keyField instanceof UuidField) {
       return emitValue(keyField, keyVar, `${tag}_mk`, 'object', context)
+    }
+
+    if (ChoiceField.is(keyField)) {
+      return [
+        emitValue(keyField, keyVar, `${tag}_mk`, 'object', context),
+        `if (${keyVar} === '__proto__') return null`,
+      ].join('\n')
     }
 
     if (keyField instanceof NumberField && keyField.whole) {

@@ -179,17 +179,21 @@ export class JsonByteWriter {
       )
     }
 
-    const bound = Compiled.build<ByteBound>(
-      context.boundParameters,
-      context.boundValues,
-      [
-        'return function bound(packet) {',
-        ...boundPreamble,
-        ...boundSteps,
-        'return size',
-        '}',
-      ].join('\n'),
-    )
+    const fixedBound = boundSteps.length === 0 && !context.stashes ? fixed : -1
+    const bound =
+      fixedBound >= 0
+        ? (): number => fixedBound
+        : Compiled.build<ByteBound>(
+            context.boundParameters,
+            context.boundValues,
+            [
+              'return function bound(packet) {',
+              ...boundPreamble,
+              ...boundSteps,
+              'return size',
+              '}',
+            ].join('\n'),
+          )
     const write = Compiled.build<ByteWriter>(
       context.writeParameters,
       context.writeValues,
@@ -201,7 +205,7 @@ export class JsonByteWriter {
       ].join('\n'),
     )
 
-    return { bound, write }
+    return { fixedBound, bound, write }
   }
 
   /**

@@ -432,13 +432,27 @@ export class JsonWriteContainers {
     const entryBound =
       keyPlan.bound.length === 0 && valPlan.bound.length === 0
         ? [`${sizeVar} += ${value}.size * ${String(entryFixed)}`]
-        : [
-            `${sizeVar} += ${value}.size * ${String(entryFixed)}`,
-            `for (const [${keyVar}, ${valVar}] of ${value}) {`,
-            ...keyPlan.bound,
-            ...valPlan.bound,
-            '}',
-          ]
+        : keyPlan.bound.length === 0
+          ? [
+              `${sizeVar} += ${value}.size * ${String(entryFixed)}`,
+              `for (const ${valVar} of ${value}.values()) {`,
+              ...valPlan.bound,
+              '}',
+            ]
+          : valPlan.bound.length === 0
+            ? [
+                `${sizeVar} += ${value}.size * ${String(entryFixed)}`,
+                `for (const ${keyVar} of ${value}.keys()) {`,
+                ...keyPlan.bound,
+                '}',
+              ]
+            : [
+                `${sizeVar} += ${value}.size * ${String(entryFixed)}`,
+                `for (const [${keyVar}, ${valVar}] of ${value}) {`,
+                ...keyPlan.bound,
+                ...valPlan.bound,
+                '}',
+              ]
     const keyWrite = numericKey
       ? ['target[at++] = 0x22', ...keyPlan.write, 'target[at++] = 0x22']
       : keyPlan.write

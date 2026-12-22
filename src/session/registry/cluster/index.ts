@@ -1,4 +1,9 @@
-import { EncoderError, type ShardLink } from '@netifyjs/netify'
+import {
+  ConsoleLogger,
+  EncoderError,
+  type Logger,
+  type ShardLink,
+} from '@netifyjs/netify'
 
 import type { Protocol } from '../../../protocol/index.ts'
 import { ShardSync, type SyncTarget } from '../../../shards/index.ts'
@@ -67,6 +72,7 @@ export class RegistryCluster<U = unknown> implements SyncTarget<Presence> {
    * @param maxSessions most local sessions allowed, 0 for unlimited
    * @param maxIdLength maximum user id length, 0 for unlimited
    * @param local local session store
+   * @param logger hears about sessions closed on full send queues
    */
   public constructor(
     link: ShardLink,
@@ -76,13 +82,14 @@ export class RegistryCluster<U = unknown> implements SyncTarget<Presence> {
     maxSessions: number,
     maxIdLength: number,
     local: LocalSessions<U>,
+    logger: Logger = new ConsoleLogger(),
   ) {
     this.link = link
     this.protocol = protocol
     this.evictDuplicates = evictDuplicates
     this.local = local
     this.remote = new RemotePresence(maxSessions)
-    this.frame = new RegistryFrame(maxIdLength)
+    this.frame = new RegistryFrame(maxIdLength, logger)
     this.topics = new RegistryTopics(topicPrefix)
     this.sync = new ShardSync<Presence>(link, this.topics.sync, this)
     this.reconciler = new RegistrySync<U>(
@@ -219,21 +226,28 @@ export class RegistryCluster<U = unknown> implements SyncTarget<Presence> {
     if (!this.sync.live) return false
 
     const owner = this.remote.ownerOf(id)
-    if (owner === null || !this.link.has(owner)) return false
+    if (owner !== null) {
+      if (!this.link.has(owner)) return false
 
-    const protocol = this.protocol
-    if (protocol === null) {
-      throw new Error('Clustered registry requires a protocol')
+      return this.link.sendBytes(
+        owner,
+        this.topics.data,
+        this.packDirect(id, packet),
+      )
     }
 
-    const bytes = protocol.encode(packet)
-    if (bytes === null) throw new EncoderError('Packet is unknown')
+    if (this.sync.unsynced.size === 0) return false
 
-    return this.link.sendBytes(
-      owner,
-      this.topics.data,
-      this.frame.pack(id, bytes),
-    )
+    let packed: Uint8Array | null = null
+    let relayed = false
+    for (const shard of this.sync.unsynced) {
+      if (!this.link.has(shard)) continue
+
+      packed ??= this.packDirect(id, packet)
+      if (this.link.sendBytes(shard, this.topics.data, packed)) relayed = true
+    }
+
+    return relayed
   }
 
   /**
@@ -245,13 +259,26 @@ export class RegistryCluster<U = unknown> implements SyncTarget<Presence> {
     if (!this.sync.live) return false
 
     const owner = this.remote.ownerOf(id)
-    if (owner === null || !this.link.has(owner)) return false
+    if (owner !== null) {
+      if (!this.link.has(owner)) return false
 
-    return this.link.send(
-      owner,
-      this.topics.kick,
-      reason === undefined ? [id] : [id, reason],
-    )
+      return this.link.send(
+        owner,
+        this.topics.kick,
+        reason === undefined ? [id] : [id, reason],
+      )
+    }
+
+    if (this.sync.unsynced.size === 0) return false
+
+    const payload = reason === undefined ? [id] : [id, reason]
+    let relayed = false
+    for (const shard of this.sync.unsynced) {
+      if (!this.link.has(shard)) continue
+      if (this.link.send(shard, this.topics.kick, payload)) relayed = true
+    }
+
+    return relayed
   }
 
   /**
@@ -308,5 +335,22 @@ export class RegistryCluster<U = unknown> implements SyncTarget<Presence> {
    */
   public forget(shard: number): void {
     this.remote.clearShard(shard)
+  }
+
+  /**
+   * Encodes a packet and packs it with the target user id
+   * @param id target user identifier
+   * @param packet packet to deliver
+   */
+  private packDirect(id: string, packet: object): Uint8Array {
+    const protocol = this.protocol
+    if (protocol === null) {
+      throw new Error('Clustered registry requires a protocol')
+    }
+
+    const bytes = protocol.encode(packet)
+    if (bytes === null) throw new EncoderError('Packet is unknown')
+
+    return this.frame.pack(id, bytes)
   }
 }

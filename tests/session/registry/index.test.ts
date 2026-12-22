@@ -2,9 +2,11 @@ import { expect, test } from 'bun:test'
 import {
   EmbeddedChannel,
   OutboundHandlerAdapter,
+  SendQueueFullError,
   ShardLink,
   TextWebSocketFrame,
   type HandlerContext,
+  type ReliablePeer,
 } from '@netifyjs/netify'
 
 import {
@@ -21,6 +23,8 @@ import type { Presence } from '../../../src/session/registry/presence/index.ts'
 import { RemotePresence } from '../../../src/session/registry/remote/index.ts'
 import { RegistrySync } from '../../../src/session/registry/sync/index.ts'
 import { ShardSync } from '../../../src/shards/index.ts'
+import { TestPorts } from '../../fixtures/ports/index.ts'
+import { Notes } from '../../fixtures/tally/index.ts'
 
 /**
  * Direct message delivered through SessionRegistry
@@ -198,7 +202,7 @@ test('tracks local sessions, cleans up on disconnect and evicts or rejects dupli
 
 test('syncs presence, relays direct sends, evicts cross-shard duplicates and kicks over ShardLink', async (): Promise<void> => {
   const protocol = JsonProtocol.of().add<Whisper>('whisper', Whisper)
-  const base = 33000 + Math.floor(Math.random() * 4000)
+  const base = await new TestPorts().take()
   const peers = [
     {
       /**
@@ -368,7 +372,7 @@ test('syncs presence, relays direct sends, evicts cross-shard duplicates and kic
 
 test('breaks simultaneous duplicate ties deterministically, preserves pipeline handlers and forwards kick reasons', async (): Promise<void> => {
   const protocol = JsonProtocol.of().add<Whisper>('whisper', Whisper)
-  const base = 38000 + Math.floor(Math.random() * 4000)
+  const base = await new TestPorts().take()
   const peers = [
     {
       /**
@@ -606,4 +610,47 @@ test('evicts every displaced session on a snapshot over the limit even if onEvic
   } finally {
     await registry.close()
   }
+
+  const notes = new Notes()
+  const frame = new RegistryFrame(64, notes)
+  const reliableChannel = EmbeddedChannel.of(protocol.reliable())
+  let peerClosed = false
+  const fakePeer = {
+    /**
+     * Simulates a full reliable send queue
+     */
+    send: (): void => {
+      throw new SendQueueFullError()
+    },
+    /**
+     * Records session close
+     */
+    close: (): void => {
+      peerClosed = true
+    },
+  } as unknown as ReliablePeer
+  const reliableSession = Session.peer<string>(
+    reliableChannel,
+    fakePeer,
+    {
+      /**
+       * Ignores outbound packets
+       */
+      deliver: (): void => undefined,
+    },
+    null,
+    null,
+    protocol,
+  )
+
+  const encoded = protocol.encode(new Whisper({ text: 'full' }))
+  if (encoded === null) throw new Error('Encode failed')
+
+  frame.deliverBytes<string>(reliableSession, encoded, protocol, 'alice')
+
+  expect<boolean>(peerClosed).toBe(true)
+  expect<number>(notes.warnings.length).toBe(1)
+  expect<boolean>(
+    notes.warnings[0]?.startsWith('Session send queue is full:') ?? false,
+  ).toBe(true)
 })

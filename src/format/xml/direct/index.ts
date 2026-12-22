@@ -1,4 +1,9 @@
-import { ByteBuf, EncoderError } from '@netifyjs/netify'
+import {
+  ByteBuf,
+  EncoderError,
+  Runtime,
+  type RuntimeBytes,
+} from '@netifyjs/netify'
 
 import type { InvalidOptions } from '../../../protocol/invalid/index.ts'
 import type { SchemaType } from '../../../schema/index.ts'
@@ -70,6 +75,11 @@ export type XmlEntry = {
  */
 export class XmlDirect {
   /**
+   * Cached runtime byte helpers
+   */
+  private static readonly runtimeBytes: RuntimeBytes = Runtime.current.bytes
+
+  /**
    * Largest reusable scratch buffer kept on the protocol
    */
   private static readonly maxScratch: number = 64 * 1024
@@ -122,7 +132,8 @@ export class XmlDirect {
     const fast = entry?.fastBytes ?? null
     if (fast === null) return null
 
-    const room = fast.bound(packet as object)
+    const room =
+      fast.fixedBound >= 0 ? fast.fixedBound : fast.bound(packet as object)
     if (room < 0 || room > 3 * this.maxFrameLength + 64) return null
 
     const scratch = this.ensureScratch(room)
@@ -152,7 +163,8 @@ export class XmlDirect {
     const fast = entry?.fastBytes ?? null
     if (fast === null) return null
 
-    const room = fast.bound(packet as object)
+    const room =
+      fast.fixedBound >= 0 ? fast.fixedBound : fast.bound(packet as object)
     if (room < 0 || room > 3 * this.maxFrameLength + 64) return null
 
     const scratch = this.ensureScratch(room)
@@ -172,6 +184,26 @@ export class XmlDirect {
   }
 
   /**
+   * Formats a packet straight through its compiled byte writer, or null
+   * @param packet what's being sent
+   * @param entry registered packet metadata
+   */
+  public format(packet: unknown, entry: XmlEntry): string | null {
+    const fast = entry.fastBytes
+    if (fast === null) return null
+
+    const room =
+      fast.fixedBound >= 0 ? fast.fixedBound : fast.bound(packet as object)
+    if (room < 0 || room > 3 * this.maxFrameLength + 64) return null
+
+    const scratch = this.ensureScratch(room)
+    const written = fast.write(packet as object, scratch, 0)
+    if (written <= 0) return null
+
+    return XmlDirect.runtimeBytes.utf8Slice(scratch, 0, written - 1)
+  }
+
+  /**
    * Upper bound on bytes a direct write needs, or -1
    * @param packet what's being sent
    * @param entry registered packet metadata, or null
@@ -182,7 +214,8 @@ export class XmlDirect {
     if (!bypassed) {
       const fast = entry?.fastBytes ?? null
       if (fast !== null) {
-        const room = fast.bound(packet as object)
+        const room =
+          fast.fixedBound >= 0 ? fast.fixedBound : fast.bound(packet as object)
         if (room >= 0 && room <= 3 * this.maxFrameLength + 64) {
           this.measuredEntry = entry
           return room

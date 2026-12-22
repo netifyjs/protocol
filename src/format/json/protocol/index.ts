@@ -237,7 +237,8 @@ export class JsonProtocol extends TextProtocol {
       const entry = this.table.forWrite(packet)
       const fast = entry?.fastBytes ?? null
       if (fast !== null) {
-        const room = fast.bound(packet as object)
+        const room =
+          fast.fixedBound >= 0 ? fast.fixedBound : fast.bound(packet as object)
         if (room >= 0 && room <= 3 * this.maxFrameLength + 64) {
           this.measuredEntry = entry
           return room
@@ -389,7 +390,8 @@ export class JsonProtocol extends TextProtocol {
     const fast = entry?.fastBytes ?? null
     if (fast === null) return null
 
-    const room = fast.bound(packet as object)
+    const room =
+      fast.fixedBound >= 0 ? fast.fixedBound : fast.bound(packet as object)
     if (room < 0 || room > 3 * this.maxFrameLength + 64) return null
 
     const scratch = this.ensureScratch(room)

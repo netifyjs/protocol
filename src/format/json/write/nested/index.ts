@@ -125,13 +125,25 @@ export class JsonWriteNested {
       )
     }
 
-    nestedWriteSteps.push(
-      ...(lead.length === 1
-        ? ['target[at++] = 0x7b']
-        : JsonWritePrimitives.emitStaticLiteral(lead, context)),
-      `let sep_${String(helperId)} = ${String(lead.length > 1)}`,
-    )
-    let nestedFixed = 1 + lead.length
+    const fieldWriteSteps: string[] = []
+    const sepName = `sep_${String(helperId)}`
+    let sepState: 'false' | 'true' | 'dynamic' =
+      lead.length > 1 ? 'true' : 'false'
+    let pendingLead: Uint8Array | null = lead
+    let needsSep = false
+    let nestedFixed = 1
+
+    const flushLead = (): void => {
+      if (pendingLead === null) return
+
+      nestedFixed += pendingLead.length
+      fieldWriteSteps.push(
+        ...(pendingLead.length === 1
+          ? ['target[at++] = 0x7b']
+          : JsonWritePrimitives.emitStaticLiteral(pendingLead, context)),
+      )
+      pendingLead = null
+    }
 
     for (let index = 0; index < nestedSchema.entries.length; index++) {
       const entry = nestedSchema.entries[index]
@@ -141,8 +153,13 @@ export class JsonWriteNested {
       const subKey = Compiled.key(entry.name)
       const subVar = `nv_${String(helperId)}_${String(index)}`
       const subTag = `n${String(helperId)}_${String(index)}`
-      const rawKeyBytes = JsonWire.encodeUtf8(`${JSON.stringify(entry.name)}:`)
+      const rawKey = `${JSON.stringify(entry.name)}:`
+      const rawKeyBytes = JsonWire.encodeUtf8(rawKey)
+      const commaKeyBytes = JsonWire.encodeUtf8(`,${rawKey}`)
+      const isLast = index === nestedSchema.entries.length - 1
+
       if (subField instanceof OptionalField) {
+        flushLead()
         const inner = emitValue(
           subField.inner,
           subVar,
@@ -151,34 +168,72 @@ export class JsonWriteNested {
           context,
         )
 
-        nestedBoundSteps.push(
-          `const ${subVar} = packet[${subKey}]`,
-          `if (${subVar} !== null) {`,
-          `local += ${String(1 + rawKeyBytes.length + inner.fixed)}`,
-          ...inner.bound,
-          '}',
-        )
-        nestedWriteSteps.push(
-          `const ${subVar} = packet[${subKey}]`,
-          `if (${subVar} !== null) {`,
-          `if (sep_${String(helperId)}) { target[at++] = 0x2c } else { sep_${String(helperId)} = true }`,
-          ...JsonWritePrimitives.emitStaticLiteral(rawKeyBytes, context),
-          ...inner.write,
-          '}',
-        )
+        if (sepState === 'true') {
+          nestedBoundSteps.push(
+            `const ${subVar} = packet[${subKey}]`,
+            `if (${subVar} !== null) {`,
+            `local += ${String(commaKeyBytes.length + inner.fixed)}`,
+            ...inner.bound,
+            '}',
+          )
+          fieldWriteSteps.push(
+            `const ${subVar} = packet[${subKey}]`,
+            `if (${subVar} !== null) {`,
+            ...JsonWritePrimitives.emitStaticLiteral(commaKeyBytes, context),
+            ...inner.write,
+            '}',
+          )
+        } else if (sepState === 'false') {
+          if (!isLast) {
+            needsSep = true
+            sepState = 'dynamic'
+          }
+
+          nestedBoundSteps.push(
+            `const ${subVar} = packet[${subKey}]`,
+            `if (${subVar} !== null) {`,
+            `local += ${String(rawKeyBytes.length + inner.fixed)}`,
+            ...inner.bound,
+            '}',
+          )
+          fieldWriteSteps.push(
+            `const ${subVar} = packet[${subKey}]`,
+            `if (${subVar} !== null) {`,
+            ...(isLast ? [] : [`${sepName} = true`]),
+            ...JsonWritePrimitives.emitStaticLiteral(rawKeyBytes, context),
+            ...inner.write,
+            '}',
+          )
+        } else {
+          needsSep = true
+          nestedBoundSteps.push(
+            `const ${subVar} = packet[${subKey}]`,
+            `if (${subVar} !== null) {`,
+            `local += ${String(commaKeyBytes.length + inner.fixed)}`,
+            ...inner.bound,
+            '}',
+          )
+          fieldWriteSteps.push(
+            `const ${subVar} = packet[${subKey}]`,
+            `if (${subVar} !== null) {`,
+            `if (${sepName}) { target[at++] = 0x2c } else { ${sepName} = true }`,
+            ...JsonWritePrimitives.emitStaticLiteral(rawKeyBytes, context),
+            ...inner.write,
+            '}',
+          )
+        }
+
         if (subField.rules.length > 0) {
           const ruleParam = `rf_${subTag}`
           context.writeParameters.push(ruleParam)
           context.writeValues.push(subField)
-          nestedWriteSteps.push(
+          fieldWriteSteps.push(
             `const rr_${subTag} = ${ruleParam}.breach(${subVar})`,
             `if (rr_${subTag} !== null) throw new Failure(rr_${subTag})`,
           )
         }
       } else {
         const step = emitValue(subField, subVar, subTag, 'local', context)
-
-        nestedFixed += 1 + rawKeyBytes.length + step.fixed
         if (step.bound.length > 0) {
           nestedBoundSteps.push(
             `const ${subVar} = packet[${subKey}]`,
@@ -186,14 +241,50 @@ export class JsonWriteNested {
           )
         }
 
-        nestedWriteSteps.push(
-          `const ${subVar} = packet[${subKey}]`,
-          `if (sep_${String(helperId)}) { target[at++] = 0x2c } else { sep_${String(helperId)} = true }`,
-          ...JsonWritePrimitives.emitStaticLiteral(rawKeyBytes, context),
-          ...step.write,
-        )
+        if (sepState === 'false') {
+          const merged = JsonWire.encodeUtf8(`{${rawKey}`)
+          pendingLead = null
+          nestedFixed += merged.length + step.fixed
+          fieldWriteSteps.push(
+            `const ${subVar} = packet[${subKey}]`,
+            ...JsonWritePrimitives.emitStaticLiteral(merged, context),
+            ...step.write,
+          )
+        } else if (sepState === 'true') {
+          let keyChunk = commaKeyBytes
+          if (pendingLead !== null) {
+            const combined = new Uint8Array(
+              pendingLead.length + commaKeyBytes.length,
+            )
+            combined.set(pendingLead, 0)
+            combined.set(commaKeyBytes, pendingLead.length)
+            keyChunk = combined
+            pendingLead = null
+          }
+
+          nestedFixed += keyChunk.length + step.fixed
+          fieldWriteSteps.push(
+            `const ${subVar} = packet[${subKey}]`,
+            ...JsonWritePrimitives.emitStaticLiteral(keyChunk, context),
+            ...step.write,
+          )
+        } else {
+          nestedFixed += commaKeyBytes.length + step.fixed
+          fieldWriteSteps.push(
+            `const ${subVar} = packet[${subKey}]`,
+            `if (${sepName}) target[at++] = 0x2c`,
+            ...JsonWritePrimitives.emitStaticLiteral(rawKeyBytes, context),
+            ...step.write,
+          )
+        }
+
+        sepState = 'true'
       }
     }
+
+    flushLead()
+    if (needsSep) nestedWriteSteps.push(`let ${sepName} = false`)
+    nestedWriteSteps.push(...fieldWriteSteps)
 
     nestedBoundSteps.splice(3, 0, `let local = ${String(nestedFixed)}`)
     nestedBoundSteps.push('depth -= 1', 'return local')

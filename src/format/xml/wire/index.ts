@@ -451,6 +451,9 @@ export class XmlProtocol extends TextProtocol {
     if (entry === null) return null
     if (entry.write !== null) return entry.write(packet as object)
 
+    const fast = this.direct.format(packet, entry)
+    if (fast !== null) return fast
+
     const values: Record<string, unknown> = {}
     entry.shape.write(packet as object, values)
 

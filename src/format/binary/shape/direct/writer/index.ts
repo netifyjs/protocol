@@ -34,6 +34,26 @@ import { DirectRules } from '../rules/index.ts'
 import type { DirectWrite } from '../write/index.ts'
 
 /**
+ * Shared pieces assembled for a compiled direct byte writer
+ */
+type WriteAssembly = {
+  /**
+   * Compilation state with bound parameters and nested helpers
+   */
+  readonly context: DirectContext
+
+  /**
+   * Initial local variable declarations
+   */
+  readonly preamble: string[]
+
+  /**
+   * Field write statements
+   */
+  readonly steps: string[]
+}
+
+/**
  * Compiles direct framed byte writers for supported binary schemas
  * @class
  */
@@ -274,6 +294,32 @@ export class DirectWriteCompiler {
       context: DirectContext,
     ): string => {
       const rules = new DirectRules(field, value, tag, context)
+      if (field.entries.length <= 16) {
+        const ruleLines = rules.lines()
+        const cases: string[] = []
+        for (const entry of field.entries) {
+          const variantVar = `vt_${tag}_${String(entry.index)}`
+          context.parameters.push(variantVar)
+          context.values.push(entry.type)
+          cases.push(
+            `case ${variantVar}: {`,
+            ...ruleLines,
+            `target[at++] = ${String(entry.index)}`,
+            DirectWriteCompiler.emitNested(entry.type, value, context),
+            'break',
+            '}',
+          )
+        }
+
+        return [
+          `if (typeof ${value} !== 'object' || ${value} === null) throw new Failure('Variant is unknown')`,
+          `switch (${value}.constructor) {`,
+          ...cases,
+          "default: throw new Failure('Variant is unknown')",
+          '}',
+        ].join('\n')
+      }
+
       const cases: string[] = []
       for (const entry of field.entries) {
         cases.push(
@@ -438,70 +484,15 @@ export class DirectWriteCompiler {
     maxDecompressedBytes: number | null = null,
     stash: Stash | null = null,
   ): DirectWrite {
-    const schema = type.schema
     const little = endian === 'little'
     const compressed = maxDecompressedBytes !== null
     const header = lengthSize + (compressed ? 1 : 0) + opcodeSize
-    const entries = schema.entries
-    const parameters: string[] = [
-      'schema',
-      'Failure',
-      'Buf',
-      'Uuid',
-      'runtimeBytes',
-    ]
-    const values: unknown[] = [
-      schema,
-      EncoderError,
-      ByteBuf,
-      UuidField,
-      DirectBits.runtimeBytes,
-    ]
-    if (DirectBits.hostLittle) {
-      parameters.push('su32', 'sf32', 'sf64', 'si64', 'su64')
-      values.push(
-        DirectBits.scratchU32,
-        DirectBits.scratchF32,
-        DirectBits.scratchF64,
-        DirectBits.scratchI64,
-        DirectBits.scratchU64,
-      )
-    } else {
-      parameters.push('sb', 'sv')
-      values.push(DirectBits.scratchBytes, DirectBits.scratchView)
-    }
-    const context: DirectContext = {
-      little,
-      parameters,
-      values,
-      nesting: new Nesting(),
-      written: 0,
-      budget: Number.POSITIVE_INFINITY,
-    }
-    const steps: string[] =
-      schema.rules.length > 0
-        ? [
-            'const reason = schema.breach(packet)',
-            'if (reason !== null) throw new Failure(reason)',
-          ]
-        : []
-
-    for (let index = 0; index < entries.length; index++) {
-      const entry = entries[index]
-      if (entry === undefined) continue
-
-      const key = Compiled.key(entry.name)
-      const valueName = `v${String(index)}`
-      const tag = String(index)
-      const step = DirectWriteCompiler.emitField(
-        entry.field,
-        valueName,
-        tag,
-        context,
-      )
-      steps.push(`const ${valueName} = packet[${key}]`)
-      if (step.length > 0) steps.push(step)
-    }
+    const { context, preamble, steps } = DirectWriteCompiler.assemble(
+      type,
+      endian,
+      header,
+      stash,
+    )
 
     if (compressed) {
       steps.push(
@@ -534,6 +525,135 @@ export class DirectWriteCompiler {
       )
     }
 
+    return Compiled.build<DirectWrite>(
+      context.parameters,
+      context.values,
+      [
+        'return function fastWrite(packet, target, offset) {',
+        ...preamble,
+        context.nesting.settle(steps),
+        '}',
+      ].join('\n'),
+    )
+  }
+
+  /**
+   * Compiles a direct byte writer prefixed by one header byte, or null
+   * @param type packet class
+   * @param endian byte order of every number
+   * @param prefix leading header byte
+   * @param maxLength largest encoded byte size allowed
+   * @param stash carries values from sizing, or null
+   */
+  public static compilePrefixed(
+    type: SchemaType<unknown>,
+    endian: Endian,
+    prefix: number,
+    maxLength: number,
+    stash: Stash | null = null,
+  ): DirectWrite | null {
+    const { context, preamble, steps } = DirectWriteCompiler.assemble(
+      type,
+      endian,
+      1,
+      stash,
+    )
+
+    steps.push(
+      'const total = at - offset',
+      `if (total > ${String(maxLength)}) throw new Failure('Packet is too large')`,
+      `target[offset] = ${String(prefix)}`,
+      'return total',
+    )
+
+    return Compiled.tryBuild<DirectWrite>(
+      context.parameters,
+      context.values,
+      [
+        'return function fastPrefixedWrite(packet, target, offset) {',
+        ...preamble,
+        context.nesting.settle(steps),
+        '}',
+      ].join('\n'),
+    )
+  }
+
+  /**
+   * Builds shared parameters, preamble and field write steps for a packet class
+   * @param type packet class
+   * @param endian byte order of every number
+   * @param header bytes reserved ahead of the fields
+   * @param stash carries values from sizing, or null
+   */
+  private static assemble(
+    type: SchemaType<unknown>,
+    endian: Endian,
+    header: number,
+    stash: Stash | null,
+  ): WriteAssembly {
+    const schema = type.schema
+    const entries = schema.entries
+    const parameters: string[] = [
+      'schema',
+      'Failure',
+      'Buf',
+      'Uuid',
+      'runtimeBytes',
+    ]
+    const values: unknown[] = [
+      schema,
+      EncoderError,
+      ByteBuf,
+      UuidField,
+      DirectBits.runtimeBytes,
+    ]
+    if (DirectBits.hostLittle) {
+      parameters.push('su32', 'sf32', 'sf64', 'si64', 'su64')
+      values.push(
+        DirectBits.scratchU32,
+        DirectBits.scratchF32,
+        DirectBits.scratchF64,
+        DirectBits.scratchI64,
+        DirectBits.scratchU64,
+      )
+    } else {
+      parameters.push('sb', 'sv')
+      values.push(DirectBits.scratchBytes, DirectBits.scratchView)
+    }
+
+    const context: DirectContext = {
+      little: endian === 'little',
+      parameters,
+      values,
+      nesting: new Nesting(),
+      written: 0,
+      budget: Number.POSITIVE_INFINITY,
+    }
+    const steps: string[] =
+      schema.rules.length > 0
+        ? [
+            'const reason = schema.breach(packet)',
+            'if (reason !== null) throw new Failure(reason)',
+          ]
+        : []
+
+    for (let index = 0; index < entries.length; index++) {
+      const entry = entries[index]
+      if (entry === undefined) continue
+
+      const key = Compiled.key(entry.name)
+      const valueName = `v${String(index)}`
+      const tag = String(index)
+      const step = DirectWriteCompiler.emitField(
+        entry.field,
+        valueName,
+        tag,
+        context,
+      )
+      steps.push(`const ${valueName} = packet[${key}]`)
+      if (step.length > 0) steps.push(step)
+    }
+
     const preamble = [`let at = offset + ${String(header)}`, 'let depth = 0']
     if (stash !== null) {
       parameters.push('held')
@@ -545,16 +665,7 @@ export class DirectWriteCompiler {
       )
     }
 
-    return Compiled.build<DirectWrite>(
-      parameters,
-      values,
-      [
-        'return function fastWrite(packet, target, offset) {',
-        ...preamble,
-        context.nesting.settle(steps),
-        '}',
-      ].join('\n'),
-    )
+    return { context, preamble, steps }
   }
 
   /**

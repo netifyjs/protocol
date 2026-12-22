@@ -37,11 +37,14 @@ export class JsonWriteVariants {
     context: JsonWriteContext,
     emitValue: WriteEmitter,
   ): WritePlan {
+    const direct = field.entries.length <= 16
     const owner = `dw_${tag}`
-    context.boundParameters.push(owner)
-    context.boundValues.push(field)
-    context.writeParameters.push(owner)
-    context.writeValues.push(field)
+    if (!direct) {
+      context.boundParameters.push(owner)
+      context.boundValues.push(field)
+      context.writeParameters.push(owner)
+      context.writeValues.push(field)
+    }
 
     const bounds: string[] = []
     const writes: string[] = []
@@ -57,9 +60,42 @@ export class JsonWriteVariants {
         context,
         emitValue,
       )
-      const label = `case ${String(entry.index)}:`
+      let label: string
+      if (direct) {
+        const typeParam = `dt_${tag}_${String(entry.index)}`
+        context.boundParameters.push(typeParam)
+        context.boundValues.push(entry.type)
+        context.writeParameters.push(typeParam)
+        context.writeValues.push(entry.type)
+        label = `case ${typeParam}:`
+      } else {
+        label = `case ${String(entry.index)}:`
+      }
+
       bounds.push(`${label} nb_${tag} = ${helper.bound}(${value}); break`)
       writes.push(`${label} {`, helper.write, 'break', '}')
+    }
+
+    if (direct) {
+      return {
+        fixed: 0,
+        bound: [
+          `if (typeof ${value} !== 'object' || ${value} === null) return -1`,
+          `let nb_${tag} = -1`,
+          `switch (${value}.constructor) {`,
+          ...bounds,
+          '}',
+          `if (nb_${tag} < 0) return -1`,
+          `${sizeVar} += nb_${tag}`,
+        ],
+        write: [
+          `if (typeof ${value} !== 'object' || ${value} === null) throw new Failure('Variant is unknown')`,
+          `switch (${value}.constructor) {`,
+          ...writes,
+          "default: throw new Failure('Variant is unknown')",
+          '}',
+        ],
+      }
     }
 
     return {

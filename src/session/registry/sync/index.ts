@@ -3,7 +3,7 @@ import type { ShardLink } from '@netifyjs/netify'
 import type { Session } from '../../../dispatch/session/index.ts'
 import type { Protocol } from '../../../protocol/index.ts'
 import type { ShardSync } from '../../../shards/index.ts'
-import { RegistryFrame } from '../frame/index.ts'
+import type { RegistryFrame } from '../frame/index.ts'
 import type { LocalSessions } from '../local/index.ts'
 import type { Presence } from '../presence/index.ts'
 import { RemotePresence } from '../remote/index.ts'
@@ -200,12 +200,17 @@ export class RegistrySync<U = unknown> {
       if (!this.evictDuplicates) return
       if (!this.yieldLocal(id, shard, remoteClock)) return
 
-      this.remote.record(shard, id, remoteClock)
+      if (!this.remote.record(shard, id, remoteClock)) {
+        this.sync.unsynced.add(shard)
+      }
+
       this.local.evict(local, id)
       return
     }
 
-    this.remote.record(shard, id, remoteClock)
+    if (!this.remote.record(shard, id, remoteClock)) {
+      this.sync.unsynced.add(shard)
+    }
   }
 
   /**
@@ -235,7 +240,10 @@ export class RegistrySync<U = unknown> {
     if (local === null) return
     if (!this.yieldLocal(id, from, remoteClock)) return
 
-    this.remote.record(from, id, remoteClock)
+    if (!this.remote.record(from, id, remoteClock)) {
+      this.sync.unsynced.add(from)
+    }
+
     this.local.evict(local, id)
   }
 
@@ -279,10 +287,11 @@ export class RegistrySync<U = unknown> {
     if (session?.active !== true) return
 
     this.frame.cacheRemote(id, payload, bodyStart)
-    RegistryFrame.deliverBytes<U>(
+    this.frame.deliverBytes<U>(
       session,
       payload.subarray(bodyStart),
       this.protocol,
+      id,
     )
   }
 

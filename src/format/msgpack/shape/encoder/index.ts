@@ -2,6 +2,7 @@ import { EncoderError } from '@netifyjs/netify'
 
 import { Compiled } from '../../../compiled/index.ts'
 import type { FieldType } from '../../../../field/base/index.ts'
+import { ChoiceField } from '../../../../field/choice/index.ts'
 import type {
   DiscriminatedField,
   DiscriminatedVariants,
@@ -12,10 +13,13 @@ import {
   FieldFamily,
 } from '../../../../field/family/index.ts'
 import type { ListField } from '../../../../field/list/index.ts'
+import { LiteralField } from '../../../../field/literal/index.ts'
 import type { MapField } from '../../../../field/map/index.ts'
 import type { NestedField } from '../../../../field/nested/index.ts'
+import { NumberField } from '../../../../field/number/index.ts'
 import type { OptionalField } from '../../../../field/optional/index.ts'
 import type { SetField } from '../../../../field/set/index.ts'
+import { TextField } from '../../../../field/text/index.ts'
 import type { TransformField } from '../../../../field/transform/index.ts'
 import type { TupleField } from '../../../../field/tuple/index.ts'
 import { UuidField } from '../../../../field/uuid/index.ts'
@@ -186,12 +190,7 @@ export class EncodeCompiler {
 
       const keyVar = `mk_${tag}`
       const itemVar = `mv_${tag}`
-      const keyCheck = ShapeWriters.emitCheckMapKey(
-        field.key,
-        keyVar,
-        `${tag}_mk`,
-        plan,
-      )
+      const keyTag = `${tag}_mk`
       const valStep = EncodeCompiler.emitValue(
         field.value,
         itemVar,
@@ -206,10 +205,12 @@ export class EncodeCompiler {
         mapChecks.push(`${value}.size > ${String(field.max)}`)
       }
 
-      const keyWrite =
-        field.key instanceof UuidField
-          ? `at = Shape.writeString(target, at, Uuid.normalise(${keyVar}))`
-          : `at = Shape.writeString(target, at, typeof ${keyVar} === 'string' ? ${keyVar} : String(${keyVar}))`
+      const keyLines = EncodeCompiler.emitMapKey(
+        field.key,
+        keyVar,
+        keyTag,
+        plan,
+      )
       return [
         `if (${mapChecks.join(' || ')}) throw new Failure(${fieldName}.refusal(${value}) ?? 'Map is invalid')`,
         `const ml_${tag} = ${value}.size`,
@@ -217,9 +218,7 @@ export class EncodeCompiler {
         `else if (ml_${tag} < 0x10000) { target[at++] = 0xde; target[at++] = ml_${tag} >>> 8; target[at++] = ml_${tag} }`,
         `else { target[at++] = 0xdf; target[at++] = ml_${tag} >>> 24; target[at++] = ml_${tag} >>> 16; target[at++] = ml_${tag} >>> 8; target[at++] = ml_${tag} }`,
         `for (const [${keyVar}, ${itemVar}] of ${value}) {`,
-        `if (${keyVar} === '__proto__') throw new Failure('Key is invalid')`,
-        keyCheck,
-        keyWrite,
+        ...keyLines,
         valStep,
         '}',
       ].join('\n')
@@ -371,6 +370,82 @@ export class EncodeCompiler {
         '}',
       ].join('\n'),
     )
+  }
+
+  /**
+   * Statements validating and writing a MessagePack map key
+   * @param field map key field
+   * @param value local variable holding the key
+   * @param tag suffix for helper variables
+   * @param plan compilation state
+   */
+  private static emitMapKey(
+    field: FieldType<unknown>,
+    value: string,
+    tag: string,
+    plan: ShapePlan,
+  ): string[] {
+    if (field instanceof UuidField) {
+      const lines = [
+        'target[at] = 0xd9',
+        'target[at + 1] = 36',
+        `if (typeof ${value} !== 'string' || !Uuid.writeText(${value}, target, at + 2)) throw new Failure('UUID is invalid')`,
+        'at += 38',
+      ]
+      if (field.rules.length > 0) {
+        const ruleParam = `rkf_${tag}`
+        plan.bind(ruleParam, field)
+        lines.push(
+          `const rkr_${tag} = ${ruleParam}.breach(${value})`,
+          `if (rkr_${tag} !== null) throw new Failure(rkr_${tag})`,
+        )
+      }
+
+      return lines
+    }
+
+    const keyCheck = ShapeWriters.emitCheckMapKey(field, value, tag, plan)
+    if (field instanceof NumberField) {
+      const write = field.whole
+        ? `at = Shape.writeIntKey(target, at, ${value})`
+        : `at = Shape.writeString(target, at, String(${value}))`
+      return [keyCheck, write]
+    }
+
+    if (ChoiceField.is(field)) {
+      const lines: string[] = []
+      if (field.indexOf('__proto__') >= 0) {
+        lines.push(
+          `if (${value} === '__proto__') throw new Failure('Key is invalid')`,
+        )
+      }
+
+      lines.push(keyCheck, `at = Shape.writeString(target, at, ${value})`)
+      return lines
+    }
+
+    if (field instanceof TextField) {
+      return [
+        `if (${value} === '__proto__') throw new Failure('Key is invalid')`,
+        keyCheck,
+        `at = Shape.writeString(target, at, ${value})`,
+      ]
+    }
+
+    if (field instanceof LiteralField) {
+      const encoded = ShapeBytes.encodeName(String(field.value))
+      return [
+        `if (${value} === '__proto__') throw new Failure('Key is invalid')`,
+        keyCheck,
+        ...ShapeWriters.emitCopy(encoded, plan),
+      ]
+    }
+
+    return [
+      `if (${value} === '__proto__') throw new Failure('Key is invalid')`,
+      keyCheck,
+      `at = Shape.writeString(target, at, typeof ${value} === 'string' ? ${value} : String(${value}))`,
+    ]
   }
 
   /**

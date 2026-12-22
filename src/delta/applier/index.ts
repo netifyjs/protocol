@@ -1,6 +1,10 @@
-import type { PacketReader } from '../../format/binary/reader/index.ts'
-
 /**
- * Compiled sparse patch decoder constructing a packet directly
+ * Compiled sparse patch decoder reading straight off wire bytes
  */
-export type DeltaApplier<P> = (base: P, mask: number, reader: PacketReader) => P
+export type DeltaApplier<P> = (
+  base: P,
+  mask: number,
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+) => P

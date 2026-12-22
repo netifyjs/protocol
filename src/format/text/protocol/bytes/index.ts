@@ -16,9 +16,14 @@ export class TextWireBytes {
   private static readonly runtimeBytes: RuntimeBytes = Runtime.current.bytes
 
   /**
-   * Shared scratch buffer for decoding short WebSocket text frames
+   * Largest inbound scratch buffer kept on the class
    */
-  public static readonly inboundScratch: Uint8Array = new Uint8Array(4096)
+  private static readonly maxScratch: number = 64 * 1024
+
+  /**
+   * Shared scratch buffer for decoding WebSocket text frames
+   */
+  public static inboundScratch: Uint8Array = new Uint8Array(4096)
 
   /**
    * Shared scratch buffer for encoding short text packets
@@ -164,9 +169,19 @@ export class TextWireBytes {
    * @param byteLength known UTF-8 byte length, or -1
    */
   public static writeScratch(text: string, byteLength: number): number {
-    const scratch = TextWireBytes.inboundScratch
     const maxBytes = byteLength >= 0 ? byteLength : text.length * 3
-    if (maxBytes > scratch.length) return -1
+    if (maxBytes > TextWireBytes.maxScratch) return -1
+
+    let scratch = TextWireBytes.inboundScratch
+    if (maxBytes > scratch.length) {
+      scratch = new Uint8Array(
+        Math.min(
+          TextWireBytes.maxScratch,
+          Math.max(maxBytes, scratch.length * 2),
+        ),
+      )
+      TextWireBytes.inboundScratch = scratch
+    }
 
     return text.length === 0
       ? 0

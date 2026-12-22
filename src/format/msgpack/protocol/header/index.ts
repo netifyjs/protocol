@@ -30,9 +30,9 @@ export type MessagePackEntry = {
   readonly nameBytes: Uint8Array | null
 
   /**
-   * Pre-encoded fixmap header, type key and name bytes, or null
+   * Pre-encoded type key and name bytes, or null
    */
-  readonly prefixBytes: Uint8Array | null
+  readonly tagBytes: Uint8Array | null
 
   /**
    * Its schema as plain value steps
@@ -66,9 +66,9 @@ export class MessagePackHeader {
   private readonly keyBytes: Uint8Array | null
 
   /**
-   * Pre-encoded header bytes of the last packet read directly, or null
+   * Pre-encoded type key and name bytes of the last packet read directly, or null
    */
-  private lastNameBytes: Uint8Array | null
+  private lastTagBytes: Uint8Array | null
 
   /**
    * Entry for the last packet read directly, or null
@@ -87,7 +87,7 @@ export class MessagePackHeader {
   public constructor(key: string, keyBytes: Uint8Array | null) {
     this.key = key
     this.keyBytes = keyBytes
-    this.lastNameBytes = null
+    this.lastTagBytes = null
     this.lastNamed = null
     this.byHash = new Map<number, MessagePackEntry | null>()
   }
@@ -98,7 +98,7 @@ export class MessagePackHeader {
    */
   public register(entry: MessagePackEntry): void {
     const nameBytes = entry.nameBytes
-    if (nameBytes === null || entry.prefixBytes === null) return
+    if (nameBytes === null || entry.tagBytes === null) return
 
     const hash = MessagePackHeader.hashAscii(nameBytes, 1, nameBytes.length)
     if (hash < 0) return
@@ -112,37 +112,20 @@ export class MessagePackHeader {
   }
 
   /**
-   * Pre-encoded map header, type key and packet name bytes, or null
+   * Pre-encoded type key and packet name bytes, or null
    * @param keyBytes pre-encoded fixstr bytes for key, or null
    * @param nameBytes pre-encoded fixstr bytes for packet name, or null
-   * @param entries total map entries including the tag
    */
-  public static buildPrefix(
+  public static buildTag(
     keyBytes: Uint8Array | null,
     nameBytes: Uint8Array | null,
-    entries: number,
   ): Uint8Array | null {
     if (keyBytes === null || nameBytes === null) return null
 
-    if (entries <= 15) {
-      const prefix = new Uint8Array(1 + keyBytes.length + nameBytes.length)
-      prefix[0] = 0x80 | entries
-      prefix.set(keyBytes, 1)
-      prefix.set(nameBytes, 1 + keyBytes.length)
-      return prefix
-    }
-
-    if (entries <= 0xffff) {
-      const prefix = new Uint8Array(3 + keyBytes.length + nameBytes.length)
-      prefix[0] = 0xde
-      prefix[1] = entries >>> 8
-      prefix[2] = entries & 0xff
-      prefix.set(keyBytes, 3)
-      prefix.set(nameBytes, 3 + keyBytes.length)
-      return prefix
-    }
-
-    return null
+    const tag = new Uint8Array(keyBytes.length + nameBytes.length)
+    tag.set(keyBytes, 0)
+    tag.set(nameBytes, keyBytes.length)
+    return tag
   }
 
   /**
@@ -224,20 +207,7 @@ export class MessagePackHeader {
     end: number,
     names: Map<string, MessagePackEntry>,
   ): object | null {
-    const lastPrefix = this.lastNameBytes
-    if (
-      lastPrefix !== null &&
-      start + lastPrefix.length <= end &&
-      MessagePackHeader.matches(bytes, start, lastPrefix)
-    ) {
-      return (
-        this.lastNamed?.fast?.read(bytes, start + lastPrefix.length, end) ??
-        null
-      )
-    }
-
-    const keyBytes = this.keyBytes
-    if (keyBytes === null || start >= end) return null
+    if (start >= end) return null
 
     const head = bytes[start] ?? 0
     let count: number
@@ -251,6 +221,23 @@ export class MessagePackHeader {
     } else {
       return null
     }
+
+    const lastTag = this.lastTagBytes
+    if (
+      lastTag !== null &&
+      at + lastTag.length <= end &&
+      MessagePackHeader.matches(bytes, at, lastTag)
+    ) {
+      const fast = this.lastNamed?.fast ?? null
+      if (fast === null || count > fast.entries || count < fast.fewest) {
+        return null
+      }
+
+      return fast.read(bytes, at + lastTag.length, end, count)
+    }
+
+    const keyBytes = this.keyBytes
+    if (keyBytes === null) return null
 
     const keyLength = keyBytes.length
     if (at + keyLength > end) return null
@@ -310,8 +297,8 @@ export class MessagePackHeader {
     if (entry === null || fast === null) return null
     if (count > fast.entries || count < fast.fewest) return null
 
-    if (count === fast.entries && entry.prefixBytes !== null) {
-      this.lastNameBytes = entry.prefixBytes
+    if (entry.tagBytes !== null) {
+      this.lastTagBytes = entry.tagBytes
       this.lastNamed = entry
     }
 

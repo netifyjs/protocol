@@ -149,6 +149,92 @@ export class ShapeBytes {
   }
 
   /**
+   * Writes a validated safe integer as a MessagePack fixstr of ASCII digits
+   * @param target where the bytes go
+   * @param at index to write at
+   * @param value integer key
+   */
+  public static writeIntKey(
+    target: Uint8Array,
+    at: number,
+    value: number,
+  ): number {
+    if (value >= 0) {
+      if (value < 10) {
+        target[at] = 0xa1
+        target[at + 1] = 48 + value
+        return at + 2
+      }
+
+      if (value < 100) {
+        const tens = (value / 10) | 0
+        target[at] = 0xa2
+        target[at + 1] = 48 + tens
+        target[at + 2] = 48 + (value - tens * 10)
+        return at + 3
+      }
+
+      if (value < 1000) {
+        const hundreds = (value / 100) | 0
+        const rest = value - hundreds * 100
+        const tens = (rest / 10) | 0
+        target[at] = 0xa3
+        target[at + 1] = 48 + hundreds
+        target[at + 2] = 48 + tens
+        target[at + 3] = 48 + (rest - tens * 10)
+        return at + 4
+      }
+
+      if (value < 10000) {
+        const high = (value / 100) | 0
+        const low = value - high * 100
+        const first = (high / 10) | 0
+        const third = (low / 10) | 0
+        target[at] = 0xa4
+        target[at + 1] = 48 + first
+        target[at + 2] = 48 + (high - first * 10)
+        target[at + 3] = 48 + third
+        target[at + 4] = 48 + (low - third * 10)
+        return at + 5
+      }
+    }
+
+    let cursor = at + 1
+    let number = value
+    if (number < 0) {
+      target[cursor++] = 0x2d
+      number = -number
+    }
+
+    const start = cursor
+    if (number <= 0xffffffff) {
+      while (number >= 10) {
+        const next = (number / 10) >>> 0
+        target[cursor++] = 48 + (number - next * 10)
+        number = next
+      }
+    } else {
+      while (number >= 10) {
+        const next = Math.floor(number / 10)
+        target[cursor++] = 48 + (number - next * 10)
+        number = next
+      }
+    }
+
+    target[cursor++] = 48 + number
+    let left = start
+    let right = cursor - 1
+    while (left < right) {
+      const swap = target[left] ?? 0
+      target[left++] = target[right] ?? 0
+      target[right--] = swap
+    }
+
+    target[at] = 0xa0 | (cursor - at - 1)
+    return cursor
+  }
+
+  /**
    * Writes a string into a target buffer at offset and returns the next offset
    * @param target where the bytes go
    * @param at index to write at

@@ -30,6 +30,21 @@ import { type XmlWritePlan, XmlWriteState } from '../state/index.ts'
 import { XmlWriteScalars } from '../scalars/index.ts'
 
 /**
+ * Fixed size and trailing tag left after emitting a schema's entries
+ */
+type EntriesResult = {
+  /**
+   * Guaranteed fixed upper bound in bytes
+   */
+  readonly fixed: number
+
+  /**
+   * Closing tag not yet emitted
+   */
+  readonly trailing: string
+}
+
+/**
  * Compiles direct XML byte sizers and writers for supported schemas
  * @class
  */
@@ -226,11 +241,9 @@ export class XmlWriteCompiler {
       )
     }
 
-    const rootOpen = XmlScanner.textEncoder.encode(`<${name}>`)
-    writeSteps.push(...state.emitStaticLiteral(rootOpen))
-
-    const bodyFixed = XmlWriteCompiler.emitEntries(
+    const entriesResult = XmlWriteCompiler.emitEntries(
       schema.entries,
+      `<${name}>`,
       'v',
       '',
       'size',
@@ -239,9 +252,9 @@ export class XmlWriteCompiler {
       state,
     )
     const rootClose = XmlScanner.textEncoder.encode(
-      `</${name}>${delimiter === 0x0a ? '\n' : '\0'}`,
+      `${entriesResult.trailing}</${name}>${delimiter === 0x0a ? '\n' : '\0'}`,
     )
-    const fixed = rootOpen.length + bodyFixed + rootClose.length
+    const fixed = entriesResult.fixed + rootClose.length
     writeSteps.push(...state.emitStaticLiteral(rootClose))
     writeSteps.push('return at - offset')
 
@@ -253,17 +266,21 @@ export class XmlWriteCompiler {
     const writePreamble = ['let at = offset', 'let depth = 0']
     state.share(boundPreamble, boundSteps, writePreamble)
 
-    const bound = Compiled.build<XmlByteBound>(
-      state.boundParameters,
-      state.boundValues,
-      [
-        'return function bound(packet) {',
-        ...boundPreamble,
-        ...boundSteps,
-        'return size',
-        '}',
-      ].join('\n'),
-    )
+    const fixedBound = boundSteps.length === 0 && !state.hasStash ? fixed : -1
+    const bound =
+      fixedBound >= 0
+        ? (): number => fixedBound
+        : Compiled.build<XmlByteBound>(
+            state.boundParameters,
+            state.boundValues,
+            [
+              'return function bound(packet) {',
+              ...boundPreamble,
+              ...boundSteps,
+              'return size',
+              '}',
+            ].join('\n'),
+          )
     const write = Compiled.build<XmlByteWriter>(
       state.writeParameters,
       state.writeValues,
@@ -275,12 +292,13 @@ export class XmlWriteCompiler {
       ].join('\n'),
     )
 
-    return { bound, write }
+    return { fixedBound, bound, write }
   }
 
   /**
-   * Appends byte-sizing and byte-writing steps for all entries of a schema, or null
+   * Appends byte-sizing and byte-writing steps for all entries of a schema
    * @param entries schema entries in wire order
+   * @param opening leading tag text to merge with the first entry
    * @param varPrefix prefix for value variable names
    * @param tagPrefix prefix for helper suffixes
    * @param sizeVar accumulator variable name for bound steps
@@ -290,14 +308,16 @@ export class XmlWriteCompiler {
    */
   private static emitEntries(
     entries: readonly SchemaEntry[],
+    opening: string,
     varPrefix: string,
     tagPrefix: string,
     sizeVar: string,
     boundSteps: string[],
     writeSteps: string[],
     state: XmlWriteState,
-  ): number {
+  ): EntriesResult {
     let fixed = 0
+    let pending = opening
 
     for (let index = 0; index < entries.length; index++) {
       const entry = entries[index]
@@ -307,8 +327,33 @@ export class XmlWriteCompiler {
       const key = Compiled.key(entry.name)
       const valueName = `${varPrefix}${String(index)}`
       const tagName = `${tagPrefix}${String(index)}`
-      const frame = XmlFrame.of(entry.name)
       const optional = field instanceof OptionalField
+      const read = `const ${valueName} = packet[${key}]`
+      if (!optional && !XmlFrame.nullable(field)) {
+        const open = XmlScanner.textEncoder.encode(`${pending}<${entry.name}>`)
+        const inner = XmlWriteCompiler.emitValue(
+          field,
+          valueName,
+          tagName,
+          sizeVar,
+          state,
+        )
+        fixed += open.length + inner.fixed
+        if (inner.bound.length > 0) boundSteps.push(read, ...inner.bound)
+
+        writeSteps.push(read, ...state.emitStaticLiteral(open), ...inner.write)
+        pending = `</${entry.name}>`
+        continue
+      }
+
+      if (pending.length > 0) {
+        const chunk = XmlScanner.textEncoder.encode(pending)
+        fixed += chunk.length
+        writeSteps.push(...state.emitStaticLiteral(chunk))
+        pending = ''
+      }
+
+      const frame = XmlFrame.of(entry.name)
       const step = XmlWriteElement.emit(
         frame,
         optional ? field.inner : field,
@@ -318,7 +363,6 @@ export class XmlWriteCompiler {
         state,
         XmlWriteCompiler.emitValue,
       )
-      const read = `const ${valueName} = packet[${key}]`
       if (!optional) {
         fixed += step.fixed
         if (step.bound.length > 0) boundSteps.push(read, ...step.bound)
@@ -342,7 +386,7 @@ export class XmlWriteCompiler {
       writeSteps.push(read, ...plan.write)
     }
 
-    return fixed
+    return { fixed, trailing: pending }
   }
 
   /**
@@ -415,8 +459,9 @@ export class XmlWriteCompiler {
     sizeVar: string,
     state: XmlWriteState,
   ): XmlWritePlan {
+    const direct = field.entries.length <= 16
     const owner = `dw_${tag}`
-    state.bindBoth(owner, field)
+    if (!direct) state.bindBoth(owner, field)
 
     const bounds: string[] = []
     const writes: string[] = []
@@ -426,16 +471,47 @@ export class XmlWriteCompiler {
       const lead = XmlScanner.textEncoder.encode(
         XmlShape.write(field.tag, entry.name),
       )
+      let label: string
+      if (direct) {
+        const typeParam = `dt_${tag}_${String(entry.index)}`
+        state.bindBoth(typeParam, entry.type)
+        label = `case ${typeParam}:`
+      } else {
+        label = `case ${String(entry.index)}:`
+      }
+
       bounds.push(
-        `case ${String(entry.index)}: nb_${tag} = bn_${helperId}(${value}); ${sizeVar} += ${String(lead.length)}; break`,
+        `${label} nb_${tag} = bn_${helperId}(${value}); ${sizeVar} += ${String(lead.length)}; break`,
       )
       writes.push(
-        `case ${String(entry.index)}: {`,
+        `${label} {`,
         ...state.emitStaticLiteral(lead),
         write,
         'break',
         '}',
       )
+    }
+
+    if (direct) {
+      return {
+        fixed: 0,
+        bound: [
+          `if (typeof ${value} !== 'object' || ${value} === null) return -1`,
+          `let nb_${tag} = -1`,
+          `switch (${value}.constructor) {`,
+          ...bounds,
+          '}',
+          `if (nb_${tag} < 0) return -1`,
+          `${sizeVar} += nb_${tag}`,
+        ],
+        write: [
+          `if (typeof ${value} !== 'object' || ${value} === null) throw new Failure('Variant is unknown')`,
+          `switch (${value}.constructor) {`,
+          ...writes,
+          "default: throw new Failure('Variant is unknown')",
+          '}',
+        ],
+      }
     }
 
     return {
@@ -506,8 +582,9 @@ export class XmlWriteCompiler {
 
     nestedWriteSteps.push('depth += 1')
 
-    const nestedFixed = XmlWriteCompiler.emitEntries(
+    const nestedResult = XmlWriteCompiler.emitEntries(
       nestedSchema.entries,
+      '',
       `nv_${String(helperId)}_`,
       `n${String(helperId)}_`,
       'local',
@@ -515,6 +592,12 @@ export class XmlWriteCompiler {
       nestedWriteSteps,
       state,
     )
+    let nestedFixed = nestedResult.fixed
+    if (nestedResult.trailing.length > 0) {
+      const chunk = XmlScanner.textEncoder.encode(nestedResult.trailing)
+      nestedFixed += chunk.length
+      nestedWriteSteps.push(...state.emitStaticLiteral(chunk))
+    }
     nestedBoundSteps.splice(3, 0, `let local = ${String(nestedFixed)}`)
     nestedBoundSteps.push('depth -= 1', 'return local')
     nestedWriteSteps.push('depth -= 1')

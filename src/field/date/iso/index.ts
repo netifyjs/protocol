@@ -48,7 +48,7 @@ export class IsoDate {
    */
   public static write(target: Uint8Array, at: number, date: Date): number {
     const ms = date.getTime()
-    if (ms < IsoDate.first || ms > IsoDate.last) {
+    if (!(ms >= IsoDate.first && ms <= IsoDate.last)) {
       return IsoDate.writeLong(target, at, date.toISOString())
     }
 

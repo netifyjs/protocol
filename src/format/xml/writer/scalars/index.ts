@@ -64,14 +64,15 @@ export class XmlWriteScalars {
         String(field.min).length,
         String(field.max).length,
       )
+      const maxMagnitude = Math.max(Math.abs(field.min), Math.abs(field.max))
       const digits =
         field.min < 0
           ? [
               `let nu_${tag} = ${value}`,
               `if (nu_${tag} < 0) { target[at++] = 0x2d; nu_${tag} = -nu_${tag} }`,
-              ...XmlWriteScalars.emitWriteUint(`nu_${tag}`, tag),
+              ...XmlWriteScalars.emitWriteUint(`nu_${tag}`, tag, maxMagnitude),
             ]
-          : XmlWriteScalars.emitWriteUint(value, tag)
+          : XmlWriteScalars.emitWriteUint(value, tag, maxMagnitude)
       return {
         fixed: maxLen,
         bound: [],
@@ -198,20 +199,26 @@ export class XmlWriteScalars {
         `const fm_${tag} = ${fieldName}.pack(${value})`,
         `if (fm_${tag} < 0) throw new Failure('Flags are invalid')`,
       ]
+      let pending = ''
       for (let index = 0; index < field.names.length; index++) {
         const name = field.names[index]
         if (name === undefined) return null
 
-        const openBytes = XmlScanner.textEncoder.encode(`<${name}>`)
-        const closeBytes = XmlScanner.textEncoder.encode(`</${name}>`)
+        const openBytes = XmlScanner.textEncoder.encode(`${pending}<${name}>`)
         const bit = String((1 << index) >>> 0)
-        flagsFixed += openBytes.length + closeBytes.length + 5
+        flagsFixed += openBytes.length + 5
         writeSteps.push(
           ...state.emitStaticLiteral(openBytes),
           `if ((fm_${tag} & ${bit}) !== 0) { target[at] = 116; target[at + 1] = 114; target[at + 2] = 117; target[at + 3] = 101; at += 4 }`,
           'else { target[at] = 102; target[at + 1] = 97; target[at + 2] = 108; target[at + 3] = 115; target[at + 4] = 101; at += 5 }',
-          ...state.emitStaticLiteral(closeBytes),
         )
+        pending = `</${name}>`
+      }
+
+      if (pending.length > 0) {
+        const closeBytes = XmlScanner.textEncoder.encode(pending)
+        flagsFixed += closeBytes.length
+        writeSteps.push(...state.emitStaticLiteral(closeBytes))
       }
 
       return {
@@ -342,13 +349,50 @@ export class XmlWriteScalars {
    * Statements writing an unsigned integer as ASCII digits into target at at
    * @param value local variable holding the integer
    * @param tag suffix for helper variables
+   * @param max largest possible magnitude
    */
-  private static emitWriteUint(value: string, tag: string): string[] {
+  private static emitWriteUint(
+    value: string,
+    tag: string,
+    max: number = Number.MAX_SAFE_INTEGER,
+  ): string[] {
+    if (max < 10) return [`target[at++] = 48 + ${value}`]
+
+    const two = `const q${tag} = (${value} / 10) | 0; target[at++] = 48 + q${tag}; target[at++] = 48 + (${value} - q${tag} * 10)`
+    if (max < 100) {
+      return [
+        `if (${value} < 10) { target[at++] = 48 + ${value} }`,
+        `else { ${two} }`,
+      ]
+    }
+
+    const three = `const q${tag} = (${value} / 100) | 0; const r${tag} = ${value} - q${tag} * 100; const t${tag} = (r${tag} / 10) | 0; target[at++] = 48 + q${tag}; target[at++] = 48 + t${tag}; target[at++] = 48 + (r${tag} - t${tag} * 10)`
+    if (max < 1000) {
+      return [
+        `if (${value} < 10) { target[at++] = 48 + ${value} }`,
+        `else if (${value} < 100) { ${two} }`,
+        `else { ${three} }`,
+      ]
+    }
+
+    const four = `const q${tag} = (${value} / 100) | 0; const r${tag} = ${value} - q${tag} * 100; const a${tag} = (q${tag} / 10) | 0; const b${tag} = (r${tag} / 10) | 0; target[at++] = 48 + a${tag}; target[at++] = 48 + (q${tag} - a${tag} * 10); target[at++] = 48 + b${tag}; target[at++] = 48 + (r${tag} - b${tag} * 10)`
+    if (max < 10000) {
+      return [
+        `if (${value} < 10) { target[at++] = 48 + ${value} }`,
+        `else if (${value} < 100) { ${two} }`,
+        `else if (${value} < 1000) { ${three} }`,
+        `else { ${four} }`,
+      ]
+    }
+
+    const divide =
+      max <= 0xffffffff ? `(n${tag} / 10) >>> 0` : `Math.floor(n${tag} / 10)`
     return [
       `if (${value} < 10) { target[at++] = 48 + ${value} }`,
-      `else if (${value} < 100) { const q${tag} = (${value} / 10) | 0; target[at++] = 48 + q${tag}; target[at++] = 48 + (${value} - q${tag} * 10) }`,
-      `else if (${value} < 1000) { const q${tag} = (${value} / 100) | 0; const r${tag} = ${value} - q${tag} * 100; const t${tag} = (r${tag} / 10) | 0; target[at++] = 48 + q${tag}; target[at++] = 48 + t${tag}; target[at++] = 48 + (r${tag} - t${tag} * 10) }`,
-      `else { let n${tag} = ${value}; const s${tag} = at; while (n${tag} >= 10) { const q${tag} = Math.floor(n${tag} / 10); target[at++] = 48 + (n${tag} - q${tag} * 10); n${tag} = q${tag} } target[at++] = 48 + n${tag}; let lo${tag} = s${tag}; let hi${tag} = at - 1; while (lo${tag} < hi${tag}) { const tmp${tag} = target[lo${tag}]; target[lo${tag}++] = target[hi${tag}]; target[hi${tag}--] = tmp${tag} } }`,
+      `else if (${value} < 100) { ${two} }`,
+      `else if (${value} < 1000) { ${three} }`,
+      `else if (${value} < 10000) { ${four} }`,
+      `else { let n${tag} = ${value}; const s${tag} = at; while (n${tag} >= 10) { const q${tag} = ${divide}; target[at++] = 48 + (n${tag} - q${tag} * 10); n${tag} = q${tag} } target[at++] = 48 + n${tag}; let lo${tag} = s${tag}; let hi${tag} = at - 1; while (lo${tag} < hi${tag}) { const tmp${tag} = target[lo${tag}]; target[lo${tag}++] = target[hi${tag}]; target[hi${tag}--] = tmp${tag} } }`,
     ]
   }
 }

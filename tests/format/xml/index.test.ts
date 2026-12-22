@@ -463,3 +463,32 @@ test('marks null inside containers and keeps user text apart from it', (): void 
     read('<gaps><names><item nil="no"></item></names></gaps>\0'),
   ).toThrow('Attribute is unknown')
 })
+
+test('reads long text the same on both sides of the native scan', (): void => {
+  /**
+   * Room for a lot of text
+   * @class
+   */
+  class Story extends Packet.of({ text: Field.string() }) {}
+
+  const xml = XmlProtocol.of().add('story', Story)
+  const read = (text: string): unknown =>
+    xml.decode(
+      ByteBuf.wrap(
+        new TextEncoder().encode(`<story><text>${text}</text></story>\0`),
+      ),
+    )
+
+  for (const size of [127, 128, 129, 600]) {
+    const plain = 'b'.repeat(size)
+
+    expect<unknown>(read(plain)).toEqual(Story.of({ text: plain }))
+    expect<unknown>(read(`${plain}é`)).toEqual(Story.of({ text: `${plain}é` }))
+    expect<unknown>(read(`${plain}&amp;`)).toEqual(
+      Story.of({ text: `${plain}&` }),
+    )
+    expect<() => unknown>((): unknown => read(`${plain}\u0001`)).toThrow(
+      'XML is invalid',
+    )
+  }
+})

@@ -8,6 +8,7 @@ import {
 
 import type { PrefixSize } from '../../../field/text/index.ts'
 import { UuidField } from '../../../field/uuid/index.ts'
+import { DirectBits } from '../shape/direct/bits/index.ts'
 
 /**
  * Reads the fields of one packet straight off its bytes, never past its end
@@ -506,37 +507,9 @@ export class PacketReader {
     if (size === 0) return ''
 
     const at = this.take(size)
-    const finish = at + size
-    const bytes = this.source
-    if (size <= 24) {
-      let text = ''
-      let cursor = at
-      while (cursor + 4 <= finish) {
-        const first = bytes[cursor] ?? 0
-        const second = bytes[cursor + 1] ?? 0
-        const third = bytes[cursor + 2] ?? 0
-        const fourth = bytes[cursor + 3] ?? 0
-        if (((first | second | third | fourth) & 0x80) !== 0) {
-          return PacketReader.runtimeBytes.utf8Slice(bytes, at, finish)
-        }
-
-        text += String.fromCharCode(first, second, third, fourth)
-        cursor += 4
-      }
-
-      while (cursor < finish) {
-        const byte = bytes[cursor++] ?? 0
-        if (byte >= 0x80) {
-          return PacketReader.runtimeBytes.utf8Slice(bytes, at, finish)
-        }
-
-        text += String.fromCharCode(byte)
-      }
-
-      return text
-    }
-
-    return PacketReader.runtimeBytes.utf8Slice(bytes, at, finish)
+    return Runtime.isBun
+      ? PacketReader.runtimeBytes.utf8Slice(this.source, at, at + size)
+      : DirectBits.readUtf8(this.source, at, size)
   }
 
   /**
