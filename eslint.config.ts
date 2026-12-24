@@ -76,6 +76,13 @@ export default defineConfig(
        */
       'import-x/no-duplicates': ['error', { 'prefer-inline': true }],
       /**
+       * A leading underscore marks a parameter only overrides use
+       */
+      '@typescript-eslint/no-unused-vars': [
+        'error',
+        { argsIgnorePattern: '^_' },
+      ],
+      /**
        * No parameter properties
        */
       '@typescript-eslint/parameter-properties': 'error',
@@ -100,7 +107,7 @@ export default defineConfig(
     /**
      * The one module that turns schema-made source into functions
      */
-    files: ['src/format/compiled/index.ts'],
+    files: ['src/compiled/index.ts'],
     /**
      * Generated code is its whole job
      */

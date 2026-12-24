@@ -1,7 +1,7 @@
 {
   "name": "@netifyjs/protocol",
   "description": "Packets, codecs and dispatch for writing your own game protocol on Netify",
-  "version": "1.5.1",
+  "version": "2.0.0",
   "type": "module",
   "exports": {
     ".": {
@@ -44,11 +44,15 @@
     "./src/field/optional/index.ts",
     "./src/field/fallback/index.ts",
     "./src/field/transform/index.ts",
+    "./src/field/transform/register/index.ts",
     "./src/describe/index.ts",
+    "./src/describe/register/index.ts",
     "./dist/field/optional/index.js",
     "./dist/field/fallback/index.js",
     "./dist/field/transform/index.js",
-    "./dist/describe/index.js"
+    "./dist/field/transform/register/index.js",
+    "./dist/describe/index.js",
+    "./dist/describe/register/index.js"
   ],
   "files": [
     "src",
@@ -65,7 +69,7 @@
     "check": "bun run typecheck && bun run lint && bun --bun prettier --check . && bun test"
   },
   "engines": {
-    "bun": ">=1.4.0",
+    "bun": ">=1.4.4",
     "node": ">=22.15.0"
   },
   "author": "Sxip",
@@ -82,7 +86,7 @@
     "url": "https://github.com/netifyjs/protocol/issues"
   },
   "peerDependencies": {
-    "@netifyjs/netify": "^1.5.1"
+    "@netifyjs/netify": "^2.0.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

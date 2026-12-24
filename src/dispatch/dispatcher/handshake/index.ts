@@ -5,16 +5,17 @@ import {
 } from '@netifyjs/netify'
 
 import { PacketCodec } from '../../../protocol/codec/index.ts'
-import {
-  Hello,
-  Refused,
-  Welcome,
-} from '../../../session/handshake/packets/index.ts'
+import { ReliableCodec } from '../../../protocol/reliable/codec/index.ts'
+import type { Arrival } from '../../../session/arrival/index.ts'
+import { LaneModes } from '../../../session/resume/lanes/index.ts'
+import { returnFeature } from '../../../session/resume/return/index.ts'
+import { Hello, Refused, Welcome } from '../../../control/index.ts'
 import type { Handshake } from '../../../session/handshake/terms/index.ts'
-import { Opened } from '../../event/index.ts'
-import type { Session } from '../../session/client/index.ts'
+import { Opened } from '../../../session/event/index.ts'
+import type { Session } from '../../../session/client/session/index.ts'
 import { EventDispatch } from '../events/index.ts'
 import type { HandoffHandler } from '../handoff/index.ts'
+import type { ResumeHandler } from '../resume/index.ts'
 import type { RouteTable } from '../routes/index.ts'
 
 /**
@@ -38,18 +39,26 @@ export class HandshakeHandler {
   private readonly handoff: HandoffHandler
 
   /**
+   * Opens sessions for clients that can resume
+   */
+  private readonly resume: ResumeHandler
+
+  /**
    * @param routes route table holding registered event listeners
    * @param events lifecycle event dispatcher
    * @param handoff handoff coordinator invoked after client welcome
+   * @param resume opens sessions for clients that can resume
    */
   public constructor(
     routes: RouteTable,
     events: EventDispatch,
     handoff: HandoffHandler,
+    resume: ResumeHandler,
   ) {
     this.routes = routes
     this.events = events
     this.handoff = handoff
+    this.resume = resume
   }
 
   /**
@@ -58,7 +67,7 @@ export class HandshakeHandler {
    * @param upgraded whether a WebSocket upgrade just finished
    */
   public static begin(session: Session, upgraded: boolean): void {
-    const handshake = session.handshake
+    const handshake = session.internals.handshake
     if (handshake?.role !== 'client') return
     if (!upgraded && HandshakeHandler.upgrading(session.channel)) return
 
@@ -77,6 +86,23 @@ export class HandshakeHandler {
   }
 
   /**
+   * Whether a packet got ahead of the server's welcome on another lane
+   * @param arrival the packet and who sent it
+   */
+  public static overtook(arrival: Arrival): boolean {
+    const { session, message, lane } = arrival
+    const { peer } = session
+    if (peer === null || session.internals.handshake?.role !== 'client') {
+      return false
+    }
+
+    if (message instanceof Welcome || message instanceof Refused) return false
+
+    const preferred = ReliableCodec.on(session.channel)?.laneForType(Welcome)
+    return lane !== LaneModes.control(peer, preferred ?? 0)
+  }
+
+  /**
    * Hangs up on a session that broke the handshake
    * @param context the connection
    * @param session who broke it
@@ -87,7 +113,7 @@ export class HandshakeHandler {
     session: Session,
     error: Error,
   ): void {
-    session.refuse()
+    session.internals.refuse()
     EventDispatch.hangUp(context, session, error)
   }
 
@@ -102,8 +128,8 @@ export class HandshakeHandler {
     session: Session,
     message: object,
   ): void {
-    const handshake = session.handshake
-    if (handshake === null || session.refused) return
+    const handshake = session.internals.handshake
+    if (handshake === null || session.internals.refused) return
 
     if (handshake.role === 'server') {
       this.welcome(context, session, handshake, message)
@@ -117,13 +143,13 @@ export class HandshakeHandler {
         return
       }
 
-      session.agree(message.version, message.features)
+      session.internals.agree(message.version, message.features)
       this.handoff.open(context, session)
       return
     }
 
     if (message instanceof Refused) {
-      session.refuse()
+      session.internals.refuse()
       void session.close()
 
       if (this.routes.hasEvent(Refused)) {
@@ -151,7 +177,7 @@ export class HandshakeHandler {
     session: Session,
     message: object,
   ): boolean {
-    if (session.handshake === null) return false
+    if (session.internals.handshake === null) return false
     if (
       !(message instanceof Hello) &&
       !(message instanceof Welcome) &&
@@ -183,14 +209,22 @@ export class HandshakeHandler {
         : handshake.refused('Hello is missing')
 
     if (answer instanceof Refused) {
-      session.refuse()
+      session.internals.refuse()
       session.send(answer)
       void session.close()
       return
     }
 
-    session.agree(answer.version, answer.features)
+    session.internals.agree(answer.version, answer.features)
     session.send(answer)
+    if (session.internals.settling) {
+      if (!answer.features.includes(returnFeature)) {
+        this.resume.start(context, session)
+      }
+
+      return
+    }
+
     this.events.emit(context, session, Opened.now())
   }
 }

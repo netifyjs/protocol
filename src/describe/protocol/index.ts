@@ -1,4 +1,5 @@
 import type { Role } from '../../protocol/index.ts'
+import type { EntityDescription } from '../entity/index.ts'
 import type { ProtocolFormat } from '../format/index.ts'
 import type { PacketDescription } from '../packet/index.ts'
 
@@ -35,6 +36,16 @@ export type ProtocolDescription = {
    * Whether request and reply RPC is enabled
    */
   readonly rpc: boolean
+
+  /**
+   * Whether dropped sessions come back
+   */
+  readonly resumable: boolean
+
+  /**
+   * Entity classes both ends know
+   */
+  readonly entities: readonly EntityDescription[]
 
   /**
    * Registered packets in registration order

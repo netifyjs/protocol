@@ -12,9 +12,18 @@ import {
 } from '@netifyjs/netify'
 
 import { DatagramCodec } from '../../datagram/index.ts'
-import { Arrival } from '../../../dispatch/arrival/index.ts'
-import { Closed, Invalid, Opened } from '../../../dispatch/event/index.ts'
-import { Session, type SessionLink } from '../../../dispatch/session/index.ts'
+import { Kept } from '../../../control/kept/index.ts'
+import { ControlPackets } from '../../../control/packets/index.ts'
+import { Arrival } from '../../../session/arrival/index.ts'
+import {
+  Closed,
+  Dropped,
+  Invalid,
+  Opened,
+} from '../../../session/event/index.ts'
+import { Session, type SessionLink } from '../../../session/client/index.ts'
+import { LaneError } from '../../../session/resume/error/index.ts'
+import { LaneModes } from '../../../session/resume/lanes/index.ts'
 import type { Protocol } from '../../index.ts'
 import type { PacketLanes } from '../lanes/index.ts'
 
@@ -58,6 +67,21 @@ export class ReliableCodec
   private refusals: number
 
   /**
+   * Whether the protocol brings sessions back
+   */
+  private readonly carries: boolean
+
+  /**
+   * Whether packets on the default lane can arrive late or not at all
+   */
+  private strays: boolean
+
+  /**
+   * Hears about each new peer's session, or null
+   */
+  private greeter: ((session: Session) => void) | null
+
+  /**
    * @param protocol the packets it reads and writes
    * @param lanes which lane each packet goes out on
    */
@@ -69,6 +93,9 @@ export class ReliableCodec
     this.lanes = lanes.lanes ?? new Map<unknown, number>()
     this.sessions = new Map<ReliablePeer, Session>()
     this.refusals = 0
+    this.carries = protocol.resume !== null
+    this.strays = false
+    this.greeter = null
   }
 
   /**
@@ -77,6 +104,13 @@ export class ReliableCodec
    */
   public static on(channel: Channel): ReliableCodec | null {
     return channel.attributes.get<ReliableCodec>(ReliableCodec.key)
+  }
+
+  /**
+   * The packets it reads and writes
+   */
+  public get wire(): Protocol {
+    return this.protocol
   }
 
   /**
@@ -120,6 +154,14 @@ export class ReliableCodec
   }
 
   /**
+   * Hears about each new peer's session
+   * @param greeter called with the session
+   */
+  public greets(greeter: (session: Session) => void): void {
+    this.greeter = greeter
+  }
+
+  /**
    * A peer's session, made the first time it's asked for
    * @param channel the datagram channel
    * @param peer a connected peer
@@ -137,7 +179,26 @@ export class ReliableCodec
       this.protocol,
     )
     this.sessions.set(peer, session)
+    this.strays = LaneModes.of(peer, this.lane) !== 'counted'
+    this.greeter?.(session)
     return session
+  }
+
+  /**
+   * A peer's session, or null before there is one
+   * @param peer a connected peer
+   */
+  public known<U>(peer: ReliablePeer): Session<U> | null {
+    return (this.sessions.get(peer) as Session<U> | undefined) ?? null
+  }
+
+  /**
+   * Hands a peer's later packets to another session
+   * @param peer a connected peer
+   * @param session session that takes over
+   */
+  public assign(peer: ReliablePeer, session: Session): void {
+    if (this.sessions.has(peer)) this.sessions.set(peer, session)
   }
 
   /**
@@ -155,58 +216,107 @@ export class ReliableCodec
     const start = content.readerIndex
     const size = content.readableBytes
     let packet: object
+    let envelope: object | null = null
     try {
       packet = DatagramCodec.packet(this.protocol, content)
+      envelope = packet
+      if (this.carries) {
+        const carrier = this.sessions.get(message.peer)?.internals.carrier
+        const inner = carrier?.receive(message.lane, packet)
+        if (inner === null) return
+
+        packet = inner ?? packet
+      }
     } catch (error) {
-      if (!(error instanceof DecoderError)) {
-        this.protocol.clearFailurePolicy()
-        throw error
-      }
-
-      this.refusals += 1
-      if (!this.protocol.handlesInvalid) {
-        this.protocol.clearFailurePolicy()
-        message.peer.close()
-        return
-      }
-
-      const session = this.sessions.get(message.peer)
-      if (session === undefined || session.waiting) {
-        this.protocol.clearFailurePolicy()
-        message.peer.close()
-        return
-      }
+      if (!(error instanceof DecoderError)) throw error
 
       const from = content.arrayOffset + start
-      const to = from + size
-      const policy = this.protocol.policyFor(
-        content.array.subarray(from, to),
-        true,
-      )
-      if (policy.action === 'close') {
-        message.peer.close()
-        return
-      }
-
-      const count = session.recordInvalid()
-      if (policy.action === 'emit') {
-        context.fireChannelRead(
-          Arrival.of(
-            session,
-            Invalid.of(error, content.array.slice(from, to), count),
-          ),
-        )
-      }
-
-      if (policy.maxPerSession > 0 && count >= policy.maxPerSession) {
-        message.peer.close()
-      }
-
+      const raw =
+        envelope instanceof Kept
+          ? envelope.body
+          : content.array.subarray(from, from + size)
+      this.refuse(context, message, error, raw, envelope !== null)
       return
     }
 
     const session = this.session<unknown>(context.channel, message.peer)
-    context.fireChannelRead(Arrival.of(session, packet))
+    context.fireChannelRead(Arrival.of(session, packet, message.lane))
+  }
+
+  /**
+   * Applies the invalid packet policy to a message
+   * @param context the datagram channel
+   * @param message message that couldn't be read
+   * @param error what was wrong with it
+   * @param raw bytes of the bad packet
+   * @param whole whether only the packet inside was bad
+   */
+  private refuse(
+    context: HandlerContext,
+    message: ReliableMessage,
+    error: DecoderError,
+    raw: Uint8Array,
+    whole: boolean,
+  ): void {
+    this.refusals += 1
+
+    const session = this.sessions.get(message.peer)
+    if (
+      !this.protocol.handlesInvalid ||
+      session === undefined ||
+      session.waiting ||
+      error instanceof LaneError
+    ) {
+      this.hangUp(context, message.peer, error)
+      return
+    }
+
+    const policy = this.protocol.policyFor(error, raw, true)
+    const { carrier } = session.internals
+    if (
+      policy.action === 'close' ||
+      (!whole && carrier?.skip(message.lane) === false)
+    ) {
+      this.hangUp(context, message.peer, error)
+      return
+    }
+
+    const count = session.internals.recordInvalid()
+    if (policy.action === 'emit') {
+      context.fireChannelRead(
+        Arrival.of(
+          session,
+          Invalid.of(error, raw.slice(), count),
+          message.lane,
+        ),
+      )
+    } else if (this.carries && carrier === null) {
+      context.fireChannelRead(
+        Arrival.of(session, Invalid.dropped(error, count), message.lane),
+      )
+    }
+
+    if (policy.maxPerSession > 0 && count >= policy.maxPerSession) {
+      this.hangUp(context, message.peer, error)
+    }
+  }
+
+  /**
+   * Hangs up on a peer that sent junk, for good
+   * @param context the datagram channel
+   * @param peer peer that sent it
+   * @param error what was wrong with it
+   */
+  private hangUp(
+    context: HandlerContext,
+    peer: ReliablePeer,
+    error: DecoderError,
+  ): void {
+    this.sessions.get(peer)?.internals.carrier?.end()
+    peer.close()
+    if (this.protocol.role === 'client') {
+      context.fireExceptionCaught(error)
+    }
   }
 
   /**
@@ -227,8 +337,15 @@ export class ReliableCodec
       const session = this.sessions.get(event.peer)
       if (session !== undefined) {
         this.sessions.delete(event.peer)
-        session.end()
-        context.fireChannelRead(Arrival.of(session, Closed.now()))
+
+        const { carrier } = session.internals
+        carrier?.detach()
+        if (carrier?.canWait === true) {
+          context.fireChannelRead(Arrival.of(session, Dropped.now()))
+        } else {
+          session.internals.end()
+          context.fireChannelRead(Arrival.of(session, Closed.now()))
+        }
       }
     }
 
@@ -270,6 +387,13 @@ export class ReliableCodec
     const encoded = bytes ?? this.protocol.encode(packet)
     if (encoded === null) throw new EncoderError('Packet is unknown')
 
-    peer.send(this.laneOf(packet), encoded)
+    const lane =
+      this.strays &&
+      typeof packet === 'object' &&
+      packet !== null &&
+      ControlPackets.isLocal(packet)
+        ? LaneModes.control(peer, this.lane)
+        : this.laneOf(packet)
+    peer.send(lane, encoded)
   }
 }

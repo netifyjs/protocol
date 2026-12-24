@@ -1,4 +1,4 @@
-import { Compiled } from '../../format/compiled/index.ts'
+import { Compiled } from '../../compiled/index.ts'
 import type { SchemaType } from '../../schema/type/index.ts'
 
 /**

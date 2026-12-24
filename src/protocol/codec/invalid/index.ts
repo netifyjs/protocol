@@ -1,6 +1,6 @@
 import { DecoderError, type HandlerContext } from '@netifyjs/netify'
 
-import { Invalid } from '../../../dispatch/event/index.ts'
+import { Invalid } from '../../../session/event/index.ts'
 import type { Protocol } from '../../base/index.ts'
 import type { InvalidRecorder } from '../recorder/index.ts'
 
@@ -59,17 +59,16 @@ export class CodecInvalid {
     framed: boolean,
     emit: (packet: Invalid) => void,
   ): void {
-    if (handshaking) {
-      protocol.clearFailurePolicy()
-      throw error
-    }
+    if (handshaking) throw error
 
-    const policy = protocol.policyFor(bytes.subarray(from, to), framed)
+    const policy = protocol.policyFor(error, bytes.subarray(from, to), framed)
     if (policy.action === 'close') throw error
 
     const count = this.recordHit()
     if (policy.action === 'emit') {
       emit(Invalid.of(error, bytes.slice(from, to), count))
+    } else if (protocol.resume !== null) {
+      emit(Invalid.dropped(error, count))
     }
 
     if (policy.maxPerSession > 0 && count >= policy.maxPerSession) {
@@ -99,21 +98,19 @@ export class CodecInvalid {
     framed: boolean,
   ): DecoderError | null {
     if (!(error instanceof DecoderError)) {
-      protocol.clearFailurePolicy()
       return new DecoderError('Decoding failed', { cause: error })
     }
 
-    if (handshaking) {
-      protocol.clearFailurePolicy()
-      return error
-    }
+    if (handshaking) return error
 
-    const policy = protocol.policyFor(bytes.subarray(from, to), framed)
+    const policy = protocol.policyFor(error, bytes.subarray(from, to), framed)
     if (policy.action === 'close') return error
 
     const count = this.recordHit()
     if (policy.action === 'emit') {
       context.fireChannelRead(Invalid.of(error, bytes.slice(from, to), count))
+    } else if (protocol.resume !== null) {
+      context.fireChannelRead(Invalid.dropped(error, count))
     }
 
     if (policy.maxPerSession > 0 && count >= policy.maxPerSession) {

@@ -49,5 +49,4 @@ export type {
 } from './tree/index.ts'
 export { XmlProtocol, XmlShape } from './xml/index.ts'
 export type { XmlOptions } from './xml/index.ts'
-export { Compiled } from './compiled/index.ts'
 export { Stash } from './stash/index.ts'

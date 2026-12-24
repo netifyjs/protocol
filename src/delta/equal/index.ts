@@ -1,4 +1,4 @@
-import { EncoderError } from '@netifyjs/netify'
+import { EncoderError } from '@netifyjs/netify/errors'
 
 import type { FieldType } from '../../field/base/index.ts'
 import { DateField } from '../../field/date/index.ts'

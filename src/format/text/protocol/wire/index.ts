@@ -75,6 +75,13 @@ export abstract class TextProtocol extends Protocol {
   }
 
   /**
+   * Most bytes a packet takes
+   */
+  public override get largestFrame(): number {
+    return this.maxFrameLength
+  }
+
+  /**
    * A fresh codec for one TCP or TLS connection
    */
   public codec(): TextCodec {
@@ -84,7 +91,7 @@ export abstract class TextProtocol extends Protocol {
   /**
    * A fresh codec for one WebSocket connection, a packet per text message
    */
-  public websocket(): TextFrameCodec {
+  public override websocket(): TextFrameCodec {
     return new TextFrameCodec(this, this.decoderOptions())
   }
 
@@ -126,7 +133,6 @@ export abstract class TextProtocol extends Protocol {
    * @param byteLength known UTF-8 byte length, or -1
    */
   public decodeString(text: string, byteLength: number): object {
-    this.clearFailurePolicy()
     if (this.hasFastRead) {
       const written = TextWireBytes.writeScratch(text, byteLength)
       if (written >= 0) {
@@ -145,7 +151,6 @@ export abstract class TextProtocol extends Protocol {
    * @param end index just past the packet
    */
   public decodeBytes(bytes: Uint8Array, start: number, end: number): object {
-    this.clearFailurePolicy()
     if (this.hasFastRead) {
       const fast = this.parseBytes(bytes, start, end)
       if (fast !== null) return fast
@@ -243,7 +248,6 @@ export abstract class TextProtocol extends Protocol {
    * @param end where the delimiter sits
    */
   public take(input: ByteBuf, end: number): object | null {
-    this.clearFailurePolicy()
     const size = end - input.readerIndex
     if (size === 0) {
       input.skipBytes(1)
@@ -279,17 +283,15 @@ export abstract class TextProtocol extends Protocol {
 
   /**
    * Reads one packet straight off raw bytes without its delimiter, or null
-   * @param bytes backing array
-   * @param start first byte of the packet
-   * @param end index just past the packet
+   * @param _bytes backing array
+   * @param _start first byte of the packet
+   * @param _end index just past the packet
    */
   protected parseBytes(
-    bytes: Uint8Array,
-    start: number,
-    end: number,
+    _bytes: Uint8Array,
+    _start: number,
+    _end: number,
   ): object | null {
-    if (bytes.length === 0 || start >= end) return null
-
     return null
   }
 
@@ -298,7 +300,6 @@ export abstract class TextProtocol extends Protocol {
    * @param text packet without its delimiter
    */
   public message(text: string): object {
-    this.clearFailurePolicy()
     try {
       return this.parse(text)
     } catch (cause) {

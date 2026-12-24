@@ -1,4 +1,4 @@
-import { Compiled } from '../../format/compiled/index.ts'
+import { Compiled } from '../../compiled/index.ts'
 import { FieldType } from '../base/type/index.ts'
 import type { Rule } from '../rule/type/index.ts'
 

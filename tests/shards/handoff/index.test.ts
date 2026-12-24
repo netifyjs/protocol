@@ -1,4 +1,6 @@
 import { afterEach, expect, test } from 'bun:test'
+import { subscribe, unsubscribe } from 'node:diagnostics_channel'
+
 import {
   Bootstrap,
   EmbeddedChannel,
@@ -26,6 +28,7 @@ import {
   Session,
   on,
   when,
+  type PlayerMove,
 } from '../../../src/index.ts'
 import { Chat } from '../../fixtures/packets/index.ts'
 import { Notes } from '../../fixtures/tally/index.ts'
@@ -236,6 +239,12 @@ const shards = async (): Promise<[ShardLink, ShardLink, ShardMap]> => {
 }
 
 test('moves a player to another shard with their state and the client follows', async (): Promise<void> => {
+  const moves: PlayerMove[] = []
+  const note = (move: unknown): void => {
+    moves.push(move as PlayerMove)
+  }
+
+  subscribe('netifyjs:move', note)
   const [first, second, map] = await shards()
   const seen: string[] = []
   const notes = new Notes()
@@ -278,6 +287,14 @@ test('moves a player to another shard with their state and the client follows', 
   expect<string[]>(seen.toSorted()).toEqual(['0 closed true', '1 moved ada 7'])
   expect<string[]>(notes.warnings).toEqual([])
   expect<number>(first.stats.handoffs).toBe(1)
+
+  unsubscribe('netifyjs:move', note)
+  expect(
+    moves.map(
+      ({ direction, shard }): string => `${direction} ${String(shard)}`,
+    ),
+  ).toEqual(['out 1', 'in 0'])
+  expect(moves[0]?.token).toBe(moves[1]?.token)
 })
 
 test('sends a player back for a failed claim and hangs up once nobody has them', async (): Promise<void> => {
@@ -322,13 +339,13 @@ test('sends a player back for a failed claim and hangs up once nobody has them',
   }).toThrow('Protocol is already sharded')
 })
 
-test('rate limits arrival claims per address and refuses repeated moves', async (): Promise<void> => {
+test('rate limits failed arrivals per address and refuses repeated moves', async (): Promise<void> => {
   const [first, second, map] = await shards()
   const protocol = game('server').sharded({ link: second, shards: map })
   const client = game('client').sharded()
   const arrive = client.encode(Arrive.of({ token: '0.gone' }))
 
-  for (let attempt = 0; attempt < 20; attempt++) {
+  for (let attempt = 0; attempt < 21; attempt++) {
     const channel = EmbeddedChannel.of(protocol.codec(), PacketDispatcher.of())
     channel.writeInbound(arrive)
     while (channel.isActive) await channel.settle()
@@ -374,7 +391,7 @@ test('rate limits arrival claims per address and refuses repeated moves', async 
     }) as unknown as ReliablePeer
   const link = { deliver: (): void => undefined }
 
-  for (let attempt = 0; attempt < 20; attempt++) {
+  for (let attempt = 0; attempt < 21; attempt++) {
     const channel = EmbeddedChannel.of(PacketDispatcher.of())
     const peerSession = Session.peer(
       channel,
@@ -387,6 +404,8 @@ test('rate limits arrival claims per address and refuses repeated moves', async 
       Arrival.of(peerSession, Arrive.of({ token: '0.gone' })),
     )
   }
+
+  await Bun.sleep(20)
 
   const blockedChannel = EmbeddedChannel.of(PacketDispatcher.of())
   const blockedPeer = Session.peer(
@@ -429,25 +448,57 @@ test('rate limits arrival claims per address and refuses repeated moves', async 
     shards: map,
     store: asyncStore,
   })
-  const firstArrival = EmbeddedChannel.of(
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const failed = EmbeddedChannel.of(
+      sharedProtocol.codec(),
+      PacketDispatcher.of(),
+    )
+    failed.writeInbound(arrive)
+    while (failed.isActive) await failed.settle()
+  }
+
+  const denied = EmbeddedChannel.of(
     sharedProtocol.codec(),
     PacketDispatcher.of(),
   )
-  firstArrival.writeInbound(arrive)
-  while (firstArrival.isActive) await firstArrival.settle()
-
-  const deniedArrival = EmbeddedChannel.of(
-    sharedProtocol.codec(),
-    PacketDispatcher.of(),
-  )
-  deniedArrival.writeInbound(arrive)
-  await Bun.sleep(10)
-
   expect<() => void>((): void => {
-    deniedArrival.checkException()
+    denied.writeInbound(arrive)
   }).toThrow('Too many arrival attempts')
-  expect<boolean>(deniedArrival.isActive).toBe(false)
+  expect<boolean>(denied.isActive).toBe(false)
   expect<number>(sharedCalls.length).toBe(2)
+})
+
+test('lets a crowd behind one address move at once', async (): Promise<void> => {
+  const [first, second, map] = await shards()
+  const seen: string[] = []
+  const store = {
+    take: (): boolean => {
+      seen.push('counted')
+      return false
+    },
+  }
+  const protocol = game('server').sharded({ link: second, shards: map, store })
+  const client = game('client').sharded()
+  const dispatcher = PacketDispatcher.of<Player>().add<Door>(
+    new Door(second.id, seen),
+  )
+
+  const channels: EmbeddedChannel[] = []
+  for (let index = 0; index < 60; index++) {
+    const token = first.handoffs.start(second.id, { name: 'ada', health: 7 })
+    const channel = EmbeddedChannel.of(protocol.codec(), dispatcher)
+    channel.writeInbound(client.encode(Arrive.of({ token })))
+    channels.push(channel)
+  }
+
+  for (let wait = 0; wait < 100 && seen.length < 60; wait++) {
+    await Bun.sleep(10)
+  }
+
+  expect<string[]>(seen).toEqual(new Array<string>(60).fill('1 moved ada 7'))
+  expect<boolean>(
+    channels.every((channel: EmbeddedChannel): boolean => channel.isActive),
+  ).toBe(true)
 })
 
 test('emits Closed once on disconnect during in-flight shard handoff', async (): Promise<void> => {

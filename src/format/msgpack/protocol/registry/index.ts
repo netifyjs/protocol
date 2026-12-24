@@ -3,7 +3,7 @@ import {
   type ProtocolDescription,
   type RegisteredPacket,
 } from '../../../../describe/index.ts'
-import type { Role } from '../../../../protocol/index.ts'
+import type { Protocol, Role } from '../../../../protocol/index.ts'
 import type { SchemaType } from '../../../../schema/index.ts'
 import {
   TreeFields,
@@ -188,24 +188,12 @@ export class MessagePackRegistry {
 
   /**
    * Structured introspection summary of the registered packets
-   * @param maxFrameLength most bytes a packet takes
-   * @param handshake whether handshake is active
-   * @param handoff whether handoff is active
-   * @param calls whether RPC calls are active
+   * @param protocol protocol they belong to
    */
-  public describe(
-    maxFrameLength: number,
-    handshake: boolean,
-    handoff: boolean,
-    calls: boolean,
-  ): ProtocolDescription {
+  public describe(protocol: Protocol): ProtocolDescription {
     return SchemaDescriber.describeProtocol(
       'msgpack',
-      this.role,
-      maxFrameLength,
-      handshake,
-      handoff,
-      calls,
+      protocol,
       this.registered,
     )
   }

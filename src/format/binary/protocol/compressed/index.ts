@@ -1,5 +1,6 @@
 import { type ByteBuf, DecoderError, EncoderError } from '@netifyjs/netify'
 
+import { Kept } from '../../../../control/kept/index.ts'
 import type { InvalidOptions } from '../../../../protocol/invalid/index.ts'
 import { BinaryShape } from '../../shape/index.ts'
 import type { PacketWriter } from '../../writer/index.ts'
@@ -49,9 +50,9 @@ export class BinaryCompressedCodec {
   private readonly writer: PacketWriter
 
   /**
-   * Callback recording a per-packet invalid-frame policy
+   * Hears which packet a failure happened in
    */
-  private readonly onInvalid: (policy: InvalidOptions) => void
+  private readonly onInvalid: (error: unknown, invalid: InvalidOptions) => void
 
   /**
    * @param config resolved compression settings
@@ -61,7 +62,7 @@ export class BinaryCompressedCodec {
    * @param little whether wire integers are little endian
    * @param opcodes inbound packet table by opcode
    * @param writer shared packet writer
-   * @param onInvalid callback recording a per-packet invalid policy
+   * @param onInvalid hears which packet a failure happened in
    */
   public constructor(
     config: CompressionConfig,
@@ -71,7 +72,7 @@ export class BinaryCompressedCodec {
     little: boolean,
     opcodes: readonly (BinaryEntry | null)[],
     writer: PacketWriter,
-    onInvalid: (policy: InvalidOptions) => void,
+    onInvalid: (error: unknown, invalid: InvalidOptions) => void,
   ) {
     this.config = config
     this.lengthSize = lengthSize
@@ -258,10 +259,14 @@ export class BinaryCompressedCodec {
       throw new DecoderError('Packet is unknown')
     }
 
+    if (entry.type === Kept) {
+      throw new DecoderError('Nested compression is not allowed')
+    }
+
     try {
       return fast(decompressed, this.opcodeSize, decompressed.length)
     } catch (error) {
-      if (entry.invalid !== null) this.onInvalid(entry.invalid)
+      if (entry.invalid !== null) this.onInvalid(error, entry.invalid)
       throw error
     }
   }

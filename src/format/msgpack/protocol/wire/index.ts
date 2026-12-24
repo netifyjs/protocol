@@ -16,7 +16,10 @@ import { MessagePackEncoder } from '../encoder/index.ts'
 import { MessagePackFraming } from '../framing/index.ts'
 import { MessagePackHeader } from '../header/index.ts'
 import { MessagePackRegistry } from '../registry/index.ts'
-import { MessagePackReserved } from '../reserved/index.ts'
+import {
+  ControlPackets,
+  type ControlPacket,
+} from '../../../../control/index.ts'
 
 /**
  * How a MessagePack protocol frames and tags its packets
@@ -179,51 +182,49 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
    * Structured introspection summary of this protocol and its packets
    */
   public override describe(): ProtocolDescription {
-    return this.registry.describe(
-      this.maxFrameLength,
-      this.handshake !== null,
-      this.handoff !== null,
-      this.calls !== null,
-    )
+    return this.registry.describe(this)
   }
 
   /**
    * Adds the handshake packets under names of their own
    */
   protected override reserve(): void {
-    MessagePackReserved.handshake(
-      <P extends object>(
-        name: string,
-        type: SchemaType<P>,
-        sender?: Role | null,
-      ): this => this.add<P>(name, type, sender),
-    )
+    this.addControl(ControlPackets.handshake)
   }
 
   /**
    * Adds the move and arrive packets under names of their own
    */
   protected override reserveMoves(): void {
-    MessagePackReserved.moves(
-      <P extends object>(
-        name: string,
-        type: SchemaType<P>,
-        sender?: Role | null,
-      ): this => this.add<P>(name, type, sender),
-    )
+    this.addControl(ControlPackets.moves)
+  }
+
+  /**
+   * Registers the packets that bring sessions back
+   */
+  protected override reserveResume(): void {
+    this.addControl(ControlPackets.resumes)
+  }
+
+  /**
+   * Registers the packets that carry entities
+   */
+  protected override reserveSync(): void {
+    this.addControl(ControlPackets.syncs)
+  }
+
+  /**
+   * Most bytes a packet takes
+   */
+  public override get largestFrame(): number {
+    return this.maxFrameLength
   }
 
   /**
    * Adds the RPC envelope packets under names of their own
    */
   protected override reserveRpc(): void {
-    MessagePackReserved.rpc(
-      <P extends object>(
-        name: string,
-        type: SchemaType<P>,
-        sender?: Role | null,
-      ): this => this.add<P>(name, type, sender),
-    )
+    this.addControl(ControlPackets.rpc)
   }
 
   /**
@@ -236,7 +237,7 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
   /**
    * A fresh codec for one WebSocket connection, a packet per binary message
    */
-  public websocket(): MessagePackFrameCodec {
+  public override websocket(): MessagePackFrameCodec {
     return new MessagePackFrameCodec(this, this.framing.decoderOptions())
   }
 
@@ -304,7 +305,6 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
    * @param input bytes so far
    */
   public override decode(input: ByteBuf): object | null {
-    this.clearFailurePolicy()
     const available = input.readableBytes
     const lengthSize = this.lengthSize
     if (available < lengthSize) return null
@@ -349,7 +349,6 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
    * @param end index just past the packet
    */
   public readRange(bytes: Uint8Array, start: number, end: number): object {
-    this.clearFailurePolicy()
     const fast = this.header.tryFastRead(bytes, start, end, this.registry.names)
     if (fast !== null) return fast
 
@@ -365,7 +364,7 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
       try {
         return entry.shape.readPlain(raw, this.registry.key)
       } catch (error) {
-        this.markFailurePolicy(entry.invalid)
+        this.noteFailure(error, entry.invalid)
         throw error
       }
     }
@@ -395,6 +394,16 @@ export class MessagePackProtocol extends Protocol implements DirectWriter {
       return this.registry.readEntry(name)?.invalid ?? null
     } catch {
       return null
+    }
+  }
+
+  /**
+   * Adds packets the library sends for itself
+   * @param packets which ones
+   */
+  private addControl(packets: readonly ControlPacket[]): void {
+    for (const packet of packets) {
+      this.add<object>(packet.name, packet.type, packet.sender)
     }
   }
 }

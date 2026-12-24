@@ -1008,6 +1008,9 @@ class FakeSocket implements BrowserSocket {
    */
   public close(code?: number, reason?: string): void {
     this.readyState = 3
+    if (code !== undefined && code !== 1000 && (code < 3000 || code > 4999))
+      throw new Error('Close code is invalid')
+
     this.closes.push({ code, reason })
   }
 
@@ -1144,7 +1147,13 @@ test.skipIf(!('bun' in process.versions))(
       })
 
       expect<boolean>(result.success).toBe(true)
+      expect<number>(result.logs.length).toBe(0)
       expect<number>(result.outputs.length).toBeGreaterThan(0)
+
+      const exported = (await import(entry)) as Record<string, unknown>
+      expect(exported).toHaveProperty('Entity')
+      expect(exported).toHaveProperty('EntitySmoother')
+      expect(exported).toHaveProperty('EntityPredictor')
 
       const output = result.outputs[0]
       if (output === undefined) throw new Error('Bundle output is missing')
@@ -1499,8 +1508,11 @@ test('handles handshake decode errors, re-entrant listeners and reconnect failur
   sockets[0]?.triggerMessage('{not-json')
   const corruptError = await corruptReady
   expect<boolean>(corruptError instanceof DecoderError).toBe(true)
-  expect<number | undefined>(sockets[0]?.closes[0]?.code).toBe(1002)
-  corruptClient.close()
+  expect<number | undefined>(sockets[0]?.closes[0]?.code).toBe(4002)
+  expect((): void => {
+    corruptClient.close(5)
+  }).toThrow('Close code is invalid')
+  expect<number | undefined>(sockets[0]?.closes.length).toBe(2)
 
   sockets.length = 0
   let handshakesFired = 0
@@ -1599,7 +1611,7 @@ test('handles handshake decode errors, re-entrant listeners and reconnect failur
   expect<boolean>(arriveFailClient.connected).toBe(false)
   expect<number>(arriveOpens).toBe(1)
   expect<string[]>(arriveErrors).toEqual(['Send boom'])
-  expect<number | undefined>(movedSocket.closes[0]?.code).toBe(1002)
+  expect<number | undefined>(movedSocket.closes[0]?.code).toBe(4002)
   arriveFailClient.close()
 
   sockets.length = 0
@@ -1726,14 +1738,14 @@ test('works under strict CSP, without native base64, and handles nested containe
   expect<typeof BrowserMessagePackProtocol>(
     RootBrowserMessagePackProtocol,
   ).toBe(BrowserMessagePackProtocol)
-  expect<typeof ProtocolClient>(RootProtocolClient).toBe(ProtocolClient)
+  expect<unknown>(Object.getPrototypeOf(RootProtocolClient) as unknown).toBe(
+    Object.getPrototypeOf(ProtocolClient) as unknown,
+  )
 
   const browserEntry = new URL('../../src/browser/index.ts', import.meta.url)
     .pathname
-  const compiledEntry = new URL(
-    '../../src/format/compiled/index.ts',
-    import.meta.url,
-  ).pathname
+  const compiledEntry = new URL('../../src/compiled/index.ts', import.meta.url)
+    .pathname
   const script = [
     "Object.defineProperty(Uint8Array, 'fromBase64', { value: undefined, configurable: true })",
     "Object.defineProperty(Uint8Array.prototype, 'toBase64', { value: undefined, configurable: true })",
@@ -1898,10 +1910,8 @@ test('guards custom shard resolvers, repeated unsubscribes, flags and trusted ty
     ),
   ).toThrow('Flags are invalid')
 
-  const compiledEntry = new URL(
-    '../../src/format/compiled/index.ts',
-    import.meta.url,
-  ).pathname
+  const compiledEntry = new URL('../../src/compiled/index.ts', import.meta.url)
+    .pathname
   const trustedScript = [
     'Object.defineProperty(globalThis, "trustedTypes", { value: {}, configurable: true })',
     'const Blocked = function () { throw new TypeError("Requires TrustedScript") }',

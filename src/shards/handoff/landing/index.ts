@@ -1,4 +1,4 @@
-import type { Move } from '../packets/index.ts'
+import type { Move } from '../../../control/index.ts'
 
 /**
  * How a player's arrival on a shard turned out

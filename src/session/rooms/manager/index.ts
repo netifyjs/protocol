@@ -5,7 +5,7 @@ import {
   type SlowConsumerOptions,
 } from '@netifyjs/netify'
 
-import type { Session } from '../../../dispatch/session/index.ts'
+import type { Session } from '../../client/index.ts'
 import type { PacketGroup, PacketGroupOptions } from '../../group/index.ts'
 import type { Protocol } from '../../../protocol/index.ts'
 import { RoomDirectory } from '../room/index.ts'

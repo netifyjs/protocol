@@ -1,4 +1,4 @@
-import type { Session } from '../../session/client/index.ts'
+import type { Session } from '../../../session/client/session/index.ts'
 
 /**
  * Context passed to dispatcher middleware around a matched packet route

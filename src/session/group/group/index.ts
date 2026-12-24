@@ -1,7 +1,8 @@
 import { SlowConsumerGuard, type SlowConsumerOptions } from '@netifyjs/netify'
 
-import type { Session } from '../../../dispatch/session/index.ts'
+import type { Session } from '../../client/index.ts'
 import type { Protocol } from '../../../protocol/index.ts'
+import { CarriedSender } from '../carried/index.ts'
 import { GroupMembers } from '../members/index.ts'
 import { MessageSender } from '../messages/index.ts'
 import { GroupPayload } from '../payload/index.ts'
@@ -49,6 +50,11 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
   private readonly peers: PeerSender<U>
 
   /**
+   * Sends to members that can outlive their connection
+   */
+  private readonly carried: CarriedSender<U>
+
+  /**
    * @param protocol turns packets into bytes
    * @param slow policy guard for unwritable members, or null
    */
@@ -58,6 +64,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
     this.streams = new StreamSender<U>(this.members)
     this.messages = new MessageSender<U>(this.members)
     this.peers = new PeerSender<U>(protocol, this.members)
+    this.carried = new CarriedSender<U>(this.members)
   }
 
   /**
@@ -133,6 +140,10 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
    */
   public send(packet: object, except: Session<U> | null = null): number {
     if (this.members.size === 0) return 0
+    if (this.protocol.watchers !== null) {
+      return this.deliver(new GroupPayload(this.protocol, packet, null), except)
+    }
+
     if (this.members.streamsOnly) {
       return this.streams.broadcast(this.protocol, packet, except)
     }
@@ -178,7 +189,66 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
     packet: object,
     predicate: (session: Session<U>) => boolean,
   ): void {
+    if (this.protocol.watchers !== null) {
+      this.sendChosen(packet, predicate)
+      return
+    }
+
+    this.sendTo(new GroupPayload(this.protocol, packet, null), predicate)
+  }
+
+  /**
+   * Sends to matching members and shows who they were
+   * @param packet what matching members hear
+   * @param predicate chooses which members receive the packet
+   */
+  private sendChosen(
+    packet: object,
+    predicate: (session: Session<U>) => boolean,
+  ): void {
+    const chosen = new Set<Session>()
     const payload = new GroupPayload(this.protocol, packet, null)
+    this.sendTo(payload, (session: Session<U>): boolean => {
+      const isChosen = predicate(session)
+      if (isChosen) chosen.add(session)
+
+      return isChosen
+    })
+
+    this.show(payload, chosen.size, (session: Session): boolean =>
+      chosen.has(session),
+    )
+  }
+
+  /**
+   * Shows a payload to whoever watches the protocol
+   * @param payload what was sent
+   * @param count how many got it
+   * @param includes whether a session is among them
+   */
+  private show(
+    payload: GroupPayload,
+    count: number,
+    includes: (session: Session) => boolean,
+  ): void {
+    for (const watcher of this.protocol.watchers ?? []) {
+      watcher.sent(payload.packet, payload.bytes, count, includes)
+    }
+  }
+
+  /**
+   * Hands a payload to every kind of member that matches
+   * @param payload what matching members hear
+   * @param predicate chooses which members receive it
+   */
+  private sendTo(
+    payload: GroupPayload,
+    predicate: (session: Session<U>) => boolean,
+  ): void {
+    if (this.members.carriedCount > 0) {
+      this.carried.sendWhere(payload, predicate)
+    }
+
     if (this.members.streamCount > 0) this.streams.sendWhere(payload, predicate)
     if (this.members.messageCount > 0) {
       this.messages.sendWhere(payload, predicate)
@@ -197,9 +267,18 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
     if (members.size === 1 && except !== null && members.has(except)) return 0
 
     let count = 0
+    if (members.carriedCount > 0) count += this.carried.send(payload, except)
     if (members.streamCount > 0) count += this.streams.send(payload, except)
     if (members.messageCount > 0) count += this.messages.send(payload, except)
     if (members.peerCount > 0) count += this.peers.send(payload, except)
+    if (this.protocol.watchers !== null) {
+      this.show(
+        payload,
+        count,
+        (session: Session): boolean =>
+          session !== except && members.has(session as Session<U>),
+      )
+    }
 
     return count
   }

@@ -9,8 +9,8 @@ import {
   type PacketAddress,
 } from '@netifyjs/netify'
 
-import { Arrival } from '../../dispatch/arrival/index.ts'
-import { Session, type SessionLink } from '../../dispatch/session/index.ts'
+import { Arrival } from '../../session/arrival/index.ts'
+import { Session, type SessionLink } from '../../session/client/index.ts'
 import type { Protocol } from '../index.ts'
 
 /**
@@ -98,7 +98,6 @@ export class DatagramCodec extends DuplexHandlerAdapter implements SessionLink {
     try {
       packet = DatagramCodec.packet(this.protocol, message.content)
     } catch (error) {
-      this.protocol.clearFailurePolicy()
       if (!(error instanceof DecoderError)) throw error
 
       this.refusals += 1

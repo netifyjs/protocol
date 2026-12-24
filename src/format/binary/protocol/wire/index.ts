@@ -12,19 +12,17 @@ import {
   type ProtocolDescription,
   type RegisteredPacket,
 } from '../../../../describe/index.ts'
-import { Arrive, Move } from '../../../../shards/handoff/packets/index.ts'
 import {
-  Hello,
-  Refused,
-  Welcome,
-} from '../../../../session/handshake/packets/index.ts'
+  ControlPackets,
+  Kept,
+  type ControlPacket,
+} from '../../../../control/index.ts'
 import type { InvalidOptions } from '../../../../protocol/invalid/index.ts'
 import {
   Protocol,
   type DirectWriter,
   type Role,
 } from '../../../../protocol/index.ts'
-import { RpcReply, RpcRequest } from '../../../../session/rpc/packets/index.ts'
 import type { SchemaType } from '../../../../schema/index.ts'
 import { BinaryCodec } from '../../codec/index.ts'
 import { BinaryFrameCodec } from '../../frames/index.ts'
@@ -314,8 +312,8 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
             this.little,
             this.opcodes,
             this.writer,
-            (policy: InvalidOptions): void => {
-              this.markFailurePolicy(policy)
+            (error: unknown, invalid: InvalidOptions): void => {
+              this.noteFailure(error, invalid)
             },
           )
   }
@@ -409,48 +407,49 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
    * Structured introspection summary of this protocol and its packets
    */
   public override describe(): ProtocolDescription {
-    return SchemaDescriber.describeProtocol(
-      'binary',
-      this.role,
-      this.maxFrameLength,
-      this.handshake !== null,
-      this.handoff !== null,
-      this.calls !== null,
-      this.registered,
-    )
+    return SchemaDescriber.describeProtocol('binary', this, this.registered)
   }
 
   /**
    * Adds the handshake packets under the top three opcodes
    */
   protected override reserve(): void {
-    const top = 2 ** (8 * this.opcodeSize) - 1
-
-    this.add<Hello>(top - 2, Hello, 'client')
-      .add<Welcome>(top - 1, Welcome, 'server')
-      .add<Refused>(top, Refused, 'server')
+    this.addControl(ControlPackets.handshake)
   }
 
   /**
    * Adds the move and arrive packets under the two opcodes below the handshake
    */
   protected override reserveMoves(): void {
-    const top = 2 ** (8 * this.opcodeSize) - 1
+    this.addControl(ControlPackets.moves)
+  }
 
-    this.add<Move>(top - 4, Move, 'server').add<Arrive>(
-      top - 3,
-      Arrive,
-      'client',
-    )
+  /**
+   * Registers the packets that bring sessions back
+   */
+  protected override reserveResume(): void {
+    this.addControl(ControlPackets.resumes)
+  }
+
+  /**
+   * Registers the packets that carry entities
+   */
+  protected override reserveSync(): void {
+    this.addControl(ControlPackets.syncs)
+  }
+
+  /**
+   * Most bytes a packet takes
+   */
+  public override get largestFrame(): number {
+    return this.maxFrameLength
   }
 
   /**
    * Adds the RPC envelope packets under the two opcodes below the handoff
    */
   protected override reserveRpc(): void {
-    const top = 2 ** (8 * this.opcodeSize) - 1
-
-    this.add<RpcRequest>(top - 6, RpcRequest).add<RpcReply>(top - 5, RpcReply)
+    this.addControl(ControlPackets.rpc)
   }
 
   /**
@@ -463,7 +462,7 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
   /**
    * A fresh codec for one WebSocket connection, a packet per binary message
    */
-  public websocket(): BinaryFrameCodec {
+  public override websocket(): BinaryFrameCodec {
     return new BinaryFrameCodec(this, this.decoderOptions())
   }
 
@@ -481,7 +480,7 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
     const fast = entry.fastWrite
     if (fast !== null && room >= 0) {
       if (compressed?.squeezes(body) === true) {
-        if (body <= this.maxFrameLength) {
+        if (body <= this.maxFrameLength && !(packet instanceof Kept)) {
           const scratch = this.ensureScratch(room)
           const total = fast(packet as object, scratch, 0)
           return compressed.pack(scratch, total)
@@ -500,7 +499,11 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
     }
 
     entry.shape.forget()
-    if (compressed !== null) return compressed.encode(entry, packet as object)
+    if (compressed !== null) {
+      return packet instanceof Kept
+        ? compressed.encodePlain(entry, packet)
+        : compressed.encode(entry, packet as object)
+    }
 
     return this.fillEntry(entry, packet as object) < 0
       ? null
@@ -610,7 +613,6 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
    * @param input bytes so far
    */
   public override decode(input: ByteBuf): object | null {
-    this.clearFailurePolicy()
     if (this.compressed !== null) {
       return this.compressed.decode(input, true)
     }
@@ -666,7 +668,6 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
   public override decodeInner(input: ByteBuf): object | null {
     if (this.compressed === null) return this.decode(input)
 
-    this.clearFailurePolicy()
     return this.compressed.decode(input, false)
   }
 
@@ -839,5 +840,16 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
     this.lastType = type
     this.lastEntry = entry
     return entry
+  }
+
+  /**
+   * Adds packets the library sends for itself
+   * @param packets which ones
+   */
+  private addControl(packets: readonly ControlPacket[]): void {
+    const top = 2 ** (8 * this.opcodeSize) - 1
+    for (const packet of packets) {
+      this.add<object>(top - packet.below, packet.type, packet.sender)
+    }
   }
 }

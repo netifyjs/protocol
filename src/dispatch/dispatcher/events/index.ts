@@ -5,9 +5,9 @@ import {
 } from '@netifyjs/netify'
 
 import type { Handler } from '../../../guard/chain/index.ts'
-import { Blocked, Closed } from '../../event/index.ts'
-import type { Session } from '../../session/client/index.ts'
-import type { HoldSlot } from '../../session/hold/index.ts'
+import { Blocked, Closed } from '../../../session/event/index.ts'
+import type { Session } from '../../../session/client/session/index.ts'
+import type { HoldSlot } from '../../../session/client/hold/index.ts'
 import type { RouteTable } from '../routes/index.ts'
 
 /**
@@ -92,6 +92,21 @@ export class EventDispatch {
   }
 
   /**
+   * Emits an event once a peer's running handler is done
+   * @param context the connection
+   * @param session whose event it is
+   * @param event what happened
+   */
+  public raise(context: HandlerContext, session: Session, event: object): void {
+    if (session.peer !== null && session.internals.isBusy) {
+      session.internals.enqueue(event, true)
+      return
+    }
+
+    this.emit(context, session, event)
+  }
+
+  /**
    * Deals with what a handler gave back
    * @param context the connection
    * @param session who sent the packet
@@ -121,23 +136,27 @@ export class EventDispatch {
   ): void {
     const channel = context.channel
     const shared = EventDispatch.shared(channel)
-    const paused = channel.isActive && !shared
+    const carrier = shared ? null : (session?.internals.carrier ?? null)
+    const paused = (channel.isActive || carrier !== null) && !shared
     const serializePeer = shared && session !== null && session.peer !== null
 
-    if (paused) channel.pauseReads()
-    if (serializePeer) session.beginWork()
+    if (carrier !== null) carrier.pause()
+    else if (paused) channel.pauseReads()
+
+    if (serializePeer) session.internals.beginWork()
 
     if ((paused || serializePeer) && session !== null) {
-      let slot = session.holdSlot
+      let slot = session.internals.holdSlot
       if (slot === null) {
         slot = this.createHoldSlot(session)
-        session.holdSlot = slot
+        session.internals.holdSlot = slot
       }
 
       if (!slot.busy && slot.owner === this) {
         slot.busy = true
         slot.peer = serializePeer
         slot.context = context
+        slot.carrier = carrier
         outcome.then(slot.fulfilled, slot.rejected)
         return
       }
@@ -152,7 +171,8 @@ export class EventDispatch {
         } catch (error) {
           context.fireExceptionCaught(error)
         } finally {
-          if (paused) channel.resumeReads()
+          if (carrier !== null) carrier.resume()
+          else if (paused) channel.resumeReads()
           else if (serializePeer) this.drainPeer(context, session)
         }
       },
@@ -160,7 +180,8 @@ export class EventDispatch {
         try {
           context.fireExceptionCaught(error)
         } finally {
-          if (paused) channel.resumeReads()
+          if (carrier !== null) carrier.resume()
+          else if (paused) channel.resumeReads()
           else if (serializePeer) this.drainPeer(context, session)
         }
       },
@@ -173,9 +194,18 @@ export class EventDispatch {
    * @param session the peer session
    */
   public drainPeer(context: HandlerContext, session: Session): void {
-    session.endWork()
-    while (!session.isBusy) {
-      const next = session.dequeue()
+    session.internals.endWork()
+    this.release(context, session)
+  }
+
+  /**
+   * Hands on packets a peer had to wait with
+   * @param context the datagram channel
+   * @param session the peer session
+   */
+  public release(context: HandlerContext, session: Session): void {
+    while (!session.waiting && !session.internals.isBusy) {
+      const next = session.internals.dequeue()
       if (next === undefined) return
       if (typeof next !== 'object' || next === null) continue
       if (!session.active && !(next instanceof Closed)) continue
@@ -198,10 +228,13 @@ export class EventDispatch {
       busy: false,
       peer: false,
       context: null,
+      carrier: null,
       fulfilled: (value: unknown): void => {
         const active = slot.context
         const drain = slot.peer
+        const carrier = slot.carrier
         slot.context = null
+        slot.carrier = null
         slot.peer = false
         slot.busy = false
         if (active === null) return
@@ -212,13 +245,16 @@ export class EventDispatch {
           active.fireExceptionCaught(error)
         } finally {
           if (drain) this.drainPeer(active, session)
+          else if (carrier !== null) carrier.resume()
           else active.channel.resumeReads()
         }
       },
       rejected: (error: unknown): void => {
         const active = slot.context
         const drain = slot.peer
+        const carrier = slot.carrier
         slot.context = null
+        slot.carrier = null
         slot.peer = false
         slot.busy = false
         if (active === null) return
@@ -227,6 +263,7 @@ export class EventDispatch {
           active.fireExceptionCaught(error)
         } finally {
           if (drain) this.drainPeer(active, session)
+          else if (carrier !== null) carrier.resume()
           else active.channel.resumeReads()
         }
       },

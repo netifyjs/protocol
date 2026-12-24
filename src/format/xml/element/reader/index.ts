@@ -1,6 +1,6 @@
 import { DecoderError } from '@netifyjs/netify'
 
-import { Compiled } from '../../../compiled/index.ts'
+import { Compiled } from '../../../../compiled/index.ts'
 import type { FieldType } from '../../../../field/base/index.ts'
 import { BooleanField } from '../../../../field/boolean/index.ts'
 import { NumberField } from '../../../../field/number/index.ts'

@@ -1,4 +1,6 @@
+import type { ResumeLimits } from '../../../session/resume/limits/index.ts'
 import type { SchemaType } from '../../../schema/index.ts'
+import type { EntityKinds } from '../../../sync/kinds/index.ts'
 import type { BrowserHandshakeOptions } from '../handshake/index.ts'
 import type { BrowserRole } from '../role/index.ts'
 import type { BrowserRpcOptions } from '../rpc/index.ts'
@@ -84,4 +86,14 @@ export type BrowserWire = {
    * Registers reserved shard handoff packets
    */
   enableHandoff(): BrowserWire
+
+  /**
+   * How much to keep for a dropped connection, or null
+   */
+  readonly resumeLimits?: ResumeLimits | null
+
+  /**
+   * Entity classes both ends know, or null
+   */
+  readonly entityKinds?: EntityKinds | null
 }

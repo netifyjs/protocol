@@ -1,7 +1,4 @@
-import type {
-  GroupMembership,
-  Session,
-} from '../../../dispatch/session/index.ts'
+import type { GroupMembership, Session } from '../../client/index.ts'
 
 /**
  * Local session tables, reverse lookup, logical clocks and eviction hooks
@@ -177,7 +174,7 @@ export class LocalSessions<U = unknown> {
     this.byId.set(id, session)
     this.localClocks.set(id, registrationClock)
     this.bySession.set(session, id)
-    session.trackGroup(this.membership)
+    session.internals.trackGroup(this.membership)
     return registrationClock
   }
 
@@ -192,7 +189,7 @@ export class LocalSessions<U = unknown> {
     this.byId.delete(id)
     this.localClocks.delete(id)
     this.bySession.delete(existing)
-    existing.untrackGroup(this.membership)
+    existing.internals.untrackGroup(this.membership)
     return existing
   }
 
@@ -228,7 +225,7 @@ export class LocalSessions<U = unknown> {
    */
   public clear(): void {
     for (const session of this.bySession.keys()) {
-      session.untrackGroup(this.membership)
+      session.internals.untrackGroup(this.membership)
     }
 
     this.byId.clear()

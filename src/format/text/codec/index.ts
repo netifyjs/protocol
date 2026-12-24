@@ -76,7 +76,6 @@ export class TextCodec extends PacketCodec<object> {
         if (packet !== null) this.push(out, packet, start)
       } catch (error) {
         if (!(error instanceof DecoderError) || input.readerIndex === start) {
-          this.protocol.clearFailurePolicy()
           throw error
         }
 

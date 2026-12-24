@@ -1,4 +1,4 @@
-import type { PacketType } from '../../../dispatch/route/index.ts'
+import type { PacketType } from '../../../packet/index.ts'
 
 /**
  * Which reliable UDP lane each packet goes out on

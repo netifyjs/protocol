@@ -5,7 +5,7 @@ import {
   type GuardPlan,
 } from '../../../guard/table/index.ts'
 import type { Route } from '../../route/index.ts'
-import type { Session } from '../../session/client/index.ts'
+import type { Session } from '../../../session/client/session/index.ts'
 
 /**
  * One class-level guard plan paired with its owner label

@@ -1,6 +1,6 @@
 import { EncoderError } from '@netifyjs/netify'
 
-import type { Session } from '../../../dispatch/session/index.ts'
+import type { Session } from '../../client/index.ts'
 import type { Protocol } from '../../../protocol/index.ts'
 import type { GroupMembers } from '../members/index.ts'
 import type { GroupPayload } from '../payload/index.ts'

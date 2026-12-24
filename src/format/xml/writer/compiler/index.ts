@@ -1,6 +1,6 @@
 import { EncoderError, Runtime, type RuntimeBytes } from '@netifyjs/netify'
 
-import { Compiled } from '../../../compiled/index.ts'
+import { Compiled } from '../../../../compiled/index.ts'
 import type { FieldType } from '../../../../field/base/index.ts'
 import type {
   DiscriminatedField,

@@ -539,7 +539,7 @@ test('evicts every displaced session on a snapshot over the limit even if onEvic
   const fakeLink = {
     id: 1,
     isOpen: true,
-    has: (shard: number): boolean => shard === 2,
+    members: { has: (shard: number): boolean => shard === 2 },
     send: (): boolean => true,
   } as unknown as ShardLink
   const remote = new RemotePresence(1)

@@ -1,4 +1,4 @@
-import type { Session } from '../../../dispatch/session/client/index.ts'
+import type { Session } from '../../../session/client/session/index.ts'
 import { Clock } from '../../clock/index.ts'
 import { MemoryLimitStore } from '../../memory/index.ts'
 import type { Guard } from '../../table/guard/index.ts'
@@ -178,7 +178,7 @@ export class RateLimit {
       )
     }
 
-    const meters = session.metersOf(this.owner)
+    const meters = session.internals.metersOf(this.owner)
     const slot = this.slot
     while (meters.length <= slot) meters.push(0)
 
@@ -212,7 +212,7 @@ export class RateLimit {
       )
     }
 
-    const meters = session.metersOf(this.owner)
+    const meters = session.internals.metersOf(this.owner)
     const slot = this.slot
     while (meters.length <= slot) meters.push(0)
 

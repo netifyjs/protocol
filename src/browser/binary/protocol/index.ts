@@ -1,15 +1,15 @@
+import type { ResumeLimits } from '../../../session/resume/limits/index.ts'
+import { ResumeLog } from '../../../session/resume/log/index.ts'
+import type { AnyEntity } from '../../../sync/any/index.ts'
+import type { EntityType } from '../../../sync/entity/index.ts'
+import type { EntityKinds } from '../../../sync/kinds/index.ts'
 import { DecoderError, EncoderError } from '@netifyjs/netify/errors'
 
-import { Arrive, Move } from '../../../shards/handoff/packets/index.ts'
-import {
-  Hello,
-  Refused,
-  Welcome,
-} from '../../../session/handshake/packets/index.ts'
-import { RpcReply, RpcRequest } from '../../../session/rpc/packets/index.ts'
+import { ControlPackets, type ControlPacket } from '../../../control/index.ts'
 import type { SchemaType } from '../../../schema/index.ts'
 import { BrowserRpcTerms } from '../../terms/check/index.ts'
 import type { BrowserHandshakeOptions } from '../../terms/handshake/index.ts'
+import type { BrowserResumeOptions } from '../../terms/resume/index.ts'
 import type { BrowserRole } from '../../terms/role/index.ts'
 import type { BrowserRpcOptions } from '../../terms/rpc/index.ts'
 import type { BrowserWire } from '../../terms/wire/index.ts'
@@ -154,6 +154,16 @@ export class BrowserBinaryProtocol implements BrowserWire {
   private hasHandoff: boolean
 
   /**
+   * How much to keep for a dropped connection, or null
+   */
+  private keeps: ResumeLimits | null
+
+  /**
+   * Entity classes both ends know, or null
+   */
+  private kinds: EntityKinds | null
+
+  /**
    * @param options frame layout settings
    * @param maxFrameLength resolved maximum frame length
    */
@@ -181,6 +191,8 @@ export class BrowserBinaryProtocol implements BrowserWire {
     this.hasHandshake = false
     this.hasRpc = false
     this.hasHandoff = false
+    this.keeps = null
+    this.kinds = null
   }
 
   /**
@@ -253,6 +265,54 @@ export class BrowserBinaryProtocol implements BrowserWire {
   }
 
   /**
+   * Brings the session back after a dropped connection
+   * @param options how much to keep
+   */
+  public resumable(options: BrowserResumeOptions = {}): this {
+    if (this.keeps !== null) throw new Error('Protocol is already resumable')
+
+    const limits = ResumeLog.limits(options)
+    this.addControl(ControlPackets.resumes)
+    this.keeps = limits
+    return this
+  }
+
+  /**
+   * How much to keep for a dropped connection, or null
+   */
+  public get resumeLimits(): ResumeLimits | null {
+    return this.keeps
+  }
+
+  /**
+   * Adds a class of entities the server shares
+   * @param number number on the wire, the same on both ends
+   * @param type the entity class
+   */
+  public entity<E extends AnyEntity>(
+    number: number,
+    type: EntityType<E>,
+  ): this {
+    if (this.kinds !== null) {
+      this.kinds.add<E>(number, type)
+      return this
+    }
+
+    const kinds = type.kinds()
+    kinds.add<E>(number, type)
+    this.addControl(ControlPackets.syncs)
+    this.kinds = kinds
+    return this
+  }
+
+  /**
+   * Entity classes both ends know, or null
+   */
+  public get entityKinds(): EntityKinds | null {
+    return this.kinds
+  }
+
+  /**
    * Registers reserved handshake packets under the top three opcodes
    * @param options optional handshake terms
    */
@@ -260,10 +320,7 @@ export class BrowserBinaryProtocol implements BrowserWire {
     if (options !== undefined) this.handshakeOptions = options
     if (this.hasHandshake) return this
 
-    const top = 2 ** (8 * this.opcodeSize) - 1
-    this.add<Hello>(top - 2, Hello, 'client')
-      .add<Welcome>(top - 1, Welcome, 'server')
-      .add<Refused>(top, Refused, 'server')
+    this.addControl(ControlPackets.handshake)
     this.hasHandshake = true
     return this
   }
@@ -280,8 +337,7 @@ export class BrowserBinaryProtocol implements BrowserWire {
 
     if (this.hasRpc) return this
 
-    const top = 2 ** (8 * this.opcodeSize) - 1
-    this.add<RpcRequest>(top - 6, RpcRequest).add<RpcReply>(top - 5, RpcReply)
+    this.addControl(ControlPackets.rpc)
     this.hasRpc = true
     return this
   }
@@ -292,12 +348,7 @@ export class BrowserBinaryProtocol implements BrowserWire {
   public enableHandoff(): this {
     if (this.hasHandoff) return this
 
-    const top = 2 ** (8 * this.opcodeSize) - 1
-    this.add<Move>(top - 4, Move, 'server').add<Arrive>(
-      top - 3,
-      Arrive,
-      'client',
-    )
+    this.addControl(ControlPackets.moves)
     this.hasHandoff = true
     return this
   }
@@ -467,5 +518,16 @@ export class BrowserBinaryProtocol implements BrowserWire {
     }
 
     return null
+  }
+
+  /**
+   * Adds packets the library sends for itself
+   * @param packets which ones
+   */
+  private addControl(packets: readonly ControlPacket[]): void {
+    const top = 2 ** (8 * this.opcodeSize) - 1
+    for (const packet of packets) {
+      this.add<object>(top - packet.below, packet.type, packet.sender)
+    }
   }
 }

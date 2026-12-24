@@ -6,7 +6,7 @@ import {
   type WebSocketChannel,
 } from '@netifyjs/netify'
 
-import { Compiled } from '../../../src/format/compiled/index.ts'
+import { Compiled } from '../../../src/compiled/index.ts'
 import {
   BinaryProtocol,
   Field,

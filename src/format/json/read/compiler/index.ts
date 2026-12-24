@@ -1,7 +1,7 @@
 import type { RuntimeBytes } from '@netifyjs/netify'
 
 import { Nesting } from '../../../nesting/index.ts'
-import { Compiled } from '../../../compiled/index.ts'
+import { Compiled } from '../../../../compiled/index.ts'
 import type { FieldType } from '../../../../field/base/index.ts'
 import { Packet } from '../../../../packet/index.ts'
 import type { SchemaType } from '../../../../schema/index.ts'

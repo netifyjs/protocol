@@ -2,6 +2,7 @@ import { EncoderError } from '@netifyjs/netify'
 
 import type { PacketCodec } from '../../../protocol/codec/index.ts'
 import type { Protocol } from '../../../protocol/index.ts'
+import { ResumeCarrier } from '../../resume/carrier/index.ts'
 
 /**
  * What one codec class made of a group's packet
@@ -86,6 +87,13 @@ export class GroupPayload {
 
     this.encoded = bytes
     return bytes
+  }
+
+  /**
+   * Makes sure the bytes can be kept
+   */
+  public own(): void {
+    if (this.encoded !== null) this.encoded = ResumeCarrier.own(this.encoded)
   }
 
   /**

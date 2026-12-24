@@ -1,6 +1,6 @@
 import { ConsoleLogger, type Logger, type ShardLink } from '@netifyjs/netify'
 
-import type { Session } from '../../../dispatch/session/index.ts'
+import type { Session } from '../../client/index.ts'
 import type { Protocol } from '../../../protocol/index.ts'
 import { LocalSessions } from '../local/index.ts'
 import { RegistryCluster } from '../cluster/index.ts'

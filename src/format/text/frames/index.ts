@@ -71,7 +71,6 @@ export class TextFrameCodec extends PacketCodec<object> {
             decoded = this.text.decodeString(raw, cached)
           } catch (error) {
             if (!this.protocol.handlesInvalid) {
-              this.protocol.clearFailurePolicy()
               this.fail(context, error)
               return
             }
@@ -106,7 +105,6 @@ export class TextFrameCodec extends PacketCodec<object> {
           decoded = this.text.decodeBytes(content.array, start, start + size)
         } catch (error) {
           if (!this.protocol.handlesInvalid) {
-            this.protocol.clearFailurePolicy()
             this.fail(context, error)
             return
           }
@@ -302,10 +300,7 @@ export class TextFrameCodec extends PacketCodec<object> {
         start,
       )
     } catch (error) {
-      if (!(error instanceof DecoderError)) {
-        this.protocol.clearFailurePolicy()
-        throw error
-      }
+      if (!(error instanceof DecoderError)) throw error
 
       this.handleStreamInvalid(
         error,

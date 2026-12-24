@@ -2,12 +2,12 @@ import { ByteBuf, DecoderError, type HandlerContext } from '@netifyjs/netify'
 
 import type { Protocol } from '../../../protocol/index.ts'
 import {
+  ControlPackets,
   RpcReply,
   type RpcRequest,
-} from '../../../session/rpc/packets/index.ts'
-import { Blocked, Invalid } from '../../event/index.ts'
-import { ReservedPackets } from '../../reserved/index.ts'
-import type { Session } from '../../session/client/index.ts'
+} from '../../../control/index.ts'
+import { Blocked, Invalid } from '../../../session/event/index.ts'
+import type { Session } from '../../../session/client/session/index.ts'
 import { EventDispatch } from '../events/index.ts'
 import type { MiddlewareChain } from '../middleware/index.ts'
 import type { RouteTable } from '../routes/index.ts'
@@ -96,7 +96,6 @@ export class RpcDispatch {
         message = error.message
         decodeError = error
       } else {
-        protocol.clearFailurePolicy()
         if (terms.exposeErrors) {
           message = error instanceof Error ? error.message : 'Packet is invalid'
         } else {
@@ -134,7 +133,7 @@ export class RpcDispatch {
       return
     }
 
-    if (ReservedPackets.has(inner)) {
+    if (ControlPackets.has(inner)) {
       this.replyError(session, request.id, 'Packet is reserved')
       return
     }
@@ -249,7 +248,7 @@ export class RpcDispatch {
       return
     }
 
-    session.sendEncoded(reply, encoded)
+    session.internals.sendEncoded(reply, encoded)
   }
 
   /**
@@ -271,7 +270,7 @@ export class RpcDispatch {
     error: DecoderError,
     message: string,
   ): void {
-    const policy = protocol.policyFor(raw, true)
+    const policy = protocol.policyFor(error, raw, true)
     this.replyError(session, id, message)
 
     if (policy.action === 'close') {
@@ -279,7 +278,7 @@ export class RpcDispatch {
       return
     }
 
-    const count = session.recordInvalid()
+    const count = session.internals.recordInvalid()
     if (policy.action === 'emit') {
       this.events.emit(context, session, Invalid.of(error, raw.slice(), count))
     }

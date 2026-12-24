@@ -4,7 +4,8 @@ import type { LimitStore } from '../../../guard/limit/index.ts'
 import { MemoryLimitStore } from '../../../guard/memory/index.ts'
 import type { Role } from '../../../protocol/index.ts'
 import { Landing } from '../landing/index.ts'
-import { Move } from '../packets/move/index.ts'
+import { ArrivalStrikes } from '../strikes/index.ts'
+import { Move } from '../../../control/move/index.ts'
 
 /**
  * Where players move between shards
@@ -26,7 +27,7 @@ export type HandoffOptions = {
   readonly host?: string
 
   /**
-   * Rate limit store for arrival claims, an in-process store by default
+   * Where failed arrivals are counted, this process by default
    */
   readonly store?: LimitStore
 
@@ -55,16 +56,6 @@ export class Handoff {
     /^(?:0|[1-9]\d{0,4})\.[A-Za-z0-9][A-Za-z0-9-]{0,57}$/
 
   /**
-   * Most arrival claims one address can attempt per window
-   */
-  private static readonly arrivalLimit: number = 20
-
-  /**
-   * Window over which arrival attempts are counted, in ms
-   */
-  private static readonly arrivalWindow: number = 10_000
-
-  /**
    * Which end this is
    */
   public readonly role: Role
@@ -85,9 +76,9 @@ export class Handoff {
   private readonly host: string
 
   /**
-   * Per-address rate limiter for unauthenticated arrival claims
+   * Failed arrivals of each address
    */
-  private readonly arrivals: LimitStore
+  private readonly strikes: ArrivalStrikes
 
   /**
    * Whether client shard redirects may switch hosts
@@ -99,7 +90,7 @@ export class Handoff {
    * @param link the shard's link, or null
    * @param shards ports of every shard, or null
    * @param host host sent with each move
-   * @param store arrival rate limit store
+   * @param store where failed arrivals are counted
    * @param allowCrossHostMove whether client redirects may switch hosts
    */
   private constructor(
@@ -114,7 +105,7 @@ export class Handoff {
     this.link = link
     this.shards = shards
     this.host = host
-    this.arrivals = store
+    this.strikes = new ArrivalStrikes(store)
     this.allowCrossHostMove = allowCrossHostMove
   }
 
@@ -151,27 +142,74 @@ export class Handoff {
 
     if (shard === link.id) throw new Error('Player is already on this shard')
 
-    const token = link.handoff(shard, state)
+    const token = link.handoffs.start(shard, state)
     return Move.of({ host: this.host, port: shards.portOf(shard), token })
   }
 
   /**
-   * Whether an address may attempt another arrival claim
-   * @param address remote address of the arriving connection
+   * Shard this end runs on, or null
    */
-  public allow(address: string): boolean | Promise<boolean> {
-    return this.arrivals.take(
-      Handoff.sourceKey(address),
-      Handoff.arrivalLimit,
-      Handoff.arrivalWindow,
-    )
+  public get shard(): number | null {
+    return this.link?.id ?? null
+  }
+
+  /**
+   * Lets other shards find a session
+   * @param token what the client comes back with
+   */
+  public list(token: string): void {
+    this.link?.sessions.add(token)
+  }
+
+  /**
+   * Forgets a session that ended
+   * @param token what the client would come back with
+   */
+  public unlist(token: string): void {
+    this.link?.sessions.delete(token)
+  }
+
+  /**
+   * Sends a client back to the shard with its session, or null
+   * @param shard shard the session came from
+   * @param token what the client came back with
+   */
+  public async reroute(shard: number, token: string): Promise<Move | null> {
+    const { link, shards } = this
+    if (link === null || shards === null || shard === link.id) return null
+    if (shard >= shards.count || !link.members.has(shard)) return null
+    if (!(await link.sessions.isOn(shard, token))) return null
+
+    return Move.of({ host: this.host, port: shards.portOf(shard), token })
+  }
+
+  /**
+   * Whether an address has failed to arrive too often
+   * @param address where the player connects from
+   */
+  public isBlocked(address: string): boolean {
+    return this.strikes.isBlocked(address)
   }
 
   /**
    * Picks up a player who handed in a token
    * @param token from their old shard
+   * @param address where they connect from
    */
-  public async land(token: string): Promise<Landing> {
+  public async land(token: string, address: string): Promise<Landing> {
+    const landing = await this.claim(token)
+    if (!landing.arrived && landing.cause === null) {
+      await this.strikes.add(address)
+    }
+
+    return landing
+  }
+
+  /**
+   * Claims a player from the shard holding them
+   * @param token from their old shard
+   */
+  private async claim(token: string): Promise<Landing> {
     const link = this.link
     const shards = this.shards
     if (link === null || shards === null) {
@@ -189,12 +227,12 @@ export class Handoff {
     }
 
     if (origin === link.id) {
-      const state = await link.recall<unknown>(token)
+      const state = await link.handoffs.recall<unknown>(token)
       return state === null ? Landing.lost() : Landing.arrived(state)
     }
 
     try {
-      const state = await link.claim<unknown>(token)
+      const state = await link.handoffs.claim<unknown>(token)
       if (state !== null) return Landing.arrived(state)
 
       return Landing.bounced(
@@ -215,14 +253,6 @@ export class Handoff {
         cause,
       )
     }
-  }
-
-  /**
-   * Normalises an address into an IPv4 host or IPv6 /64 bucket
-   * @param address remote address
-   */
-  private static sourceKey(address: string): string {
-    return MemoryLimitStore.sourceKey(address)
   }
 
   /**

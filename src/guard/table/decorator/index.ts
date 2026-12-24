@@ -1,4 +1,4 @@
-import type { Session } from '../../../dispatch/session/client/index.ts'
+import type { Session } from '../../../session/client/session/index.ts'
 
 /**
  * Constructor of any handler class

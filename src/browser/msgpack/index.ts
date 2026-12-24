@@ -1,4 +1,4 @@
-export { Arrive } from '../../shards/handoff/packets/arrive/index.ts'
+export { Arrive } from '../../control/arrive/index.ts'
 export { BigIntField } from '../../field/bigint/index.ts'
 export { BooleanField } from '../../field/boolean/index.ts'
 export { BytesField } from '../../field/bytes/index.ts'
@@ -11,21 +11,21 @@ export { FallbackField } from '../../field/fallback/index.ts'
 export { Field } from '../../field/builder/index.ts'
 export { FieldType } from '../../field/base/type/index.ts'
 export { FlagsField } from '../../field/flags/index.ts'
-export { Hello } from '../../session/handshake/packets/hello/index.ts'
+export { Hello } from '../../control/hello/index.ts'
 export { JsonField } from '../../field/json/index.ts'
 export { ListField } from '../../field/list/index.ts'
 export { LiteralField } from '../../field/literal/field/index.ts'
 export { MapField } from '../../field/map/index.ts'
-export { Move } from '../../shards/handoff/packets/move/index.ts'
+export { Move } from '../../control/move/index.ts'
 export { NestedField } from '../../field/nested/index.ts'
 export { NumberField } from '../../field/number/index.ts'
 export { OptionalField } from '../../field/optional/index.ts'
 export { Packet } from '../../packet/builder/index.ts'
 export { ProtocolClient } from '../client/connection/index.ts'
 export { QuantizedField } from '../../field/quantized/index.ts'
-export { Refused } from '../../session/handshake/packets/refused/index.ts'
-export { RpcReply } from '../../session/rpc/packets/reply/index.ts'
-export { RpcRequest } from '../../session/rpc/packets/request/index.ts'
+export { Refused } from '../../control/refused/index.ts'
+export { RpcReply } from '../../control/reply/index.ts'
+export { RpcRequest } from '../../control/request/index.ts'
 export { Rules } from '../../field/rule/runner/index.ts'
 export { Schema } from '../../schema/layout/index.ts'
 export { SetField } from '../../field/set/index.ts'
@@ -34,22 +34,55 @@ export { TransformField } from '../../field/transform/field/index.ts'
 export { TupleField } from '../../field/tuple/index.ts'
 export { UnionField } from '../../field/union/field/index.ts'
 export { UuidField } from '../../field/uuid/index.ts'
-export { Welcome } from '../../session/handshake/packets/welcome/index.ts'
+export { Welcome } from '../../control/welcome/index.ts'
 export type { BigIntOptions } from '../../field/bigint/index.ts'
-export type { BrowserAskOptions } from '../client/ask/index.ts'
-export type {
-  BrowserCloseEvent,
-  BrowserMessageEvent,
-  ProtocolClientOptions,
-} from '../client/connection/index.ts'
 export type { BrowserDelimiter } from '../terms/delimiter/index.ts'
 export type { BrowserFormat, BrowserWire } from '../terms/wire/index.ts'
 export type { BrowserHandshakeOptions } from '../terms/handshake/index.ts'
-export type { BrowserReconnectOptions } from '../client/reconnect/index.ts'
 export type { BrowserRole } from '../terms/role/index.ts'
+export type { BrowserResumeOptions } from '../terms/resume/index.ts'
 export type { BrowserRpcOptions } from '../terms/rpc/index.ts'
-export type { BrowserSocket } from '../client/socket/index.ts'
-export type { BrowserSocketConstructor } from '../client/constructor/index.ts'
+export type {
+  BrowserClientOptions,
+  BrowserCloseEvent,
+  BrowserMessageEvent,
+  BrowserSocket,
+  BrowserSocketConstructor,
+} from '../client/index.ts'
+export type { BrowserClientOptions as ProtocolClientOptions } from '../client/index.ts'
+export type { AnyEntity } from '../../sync/any/index.ts'
+export { Entity } from '../../sync/entity/index.ts'
+export type {
+  EntityClass,
+  EntityType,
+  EntityValues,
+} from '../../sync/entity/index.ts'
+export { EntityPredictor } from '../../motion/predictor/index.ts'
+export type {
+  PredictorClient,
+  PredictorOptions,
+  TurnPacket,
+} from '../../motion/predictor/index.ts'
+export { EntitySmoother } from '../../motion/smoother/index.ts'
+export type { SmootherOptions } from '../../motion/smoother/index.ts'
+export type { NumericField } from '../../motion/numeric/index.ts'
+export { ClientEntities } from '../../client/entities/view/index.ts'
+export type {
+  ChangeListener,
+  EnterListener,
+  LeaveListener,
+} from '../../client/entities/listeners/index.ts'
+export type { LeaveReason } from '../../client/entities/reason/index.ts'
+export type { ClientAskOptions } from '../../client/ask/index.ts'
+export type { CloseListener } from '../../client/closed/index.ts'
+export type { HandshakeListener } from '../../client/greeted/index.ts'
+export type {
+  ClientInbox,
+  ClientInboxOptions,
+  InboxWaitOptions,
+} from '../../client/inbox/index.ts'
+export type { ClientOptions } from '../../client/options/index.ts'
+export type { ClientReconnectOptions } from '../../client/reconnect/index.ts'
 export type { BytesOptions } from '../../field/bytes/index.ts'
 export type { CustomOptions } from '../../field/custom/index.ts'
 export type { DateOptions } from '../../field/date/index.ts'

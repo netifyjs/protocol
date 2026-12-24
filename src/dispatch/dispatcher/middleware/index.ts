@@ -1,10 +1,10 @@
-import { Compiled } from '../../../format/compiled/index.ts'
+import { Compiled } from '../../../compiled/index.ts'
 import type { Handler } from '../../../guard/chain/index.ts'
 import type {
   MiddlewareContext,
   PacketMiddleware,
 } from '../../middleware/index.ts'
-import type { Session } from '../../session/client/index.ts'
+import type { Session } from '../../../session/client/session/index.ts'
 
 /**
  * Runs a pre-composed middleware chain around a matched route handler
@@ -39,7 +39,7 @@ export class MiddlewareChain {
   ].join('\n')
 
   /**
-   * Runner rebuilt on every add, or null
+   * Runner built from the layers, or null
    */
   public runner: MiddlewareRunner | null
 
@@ -62,9 +62,31 @@ export class MiddlewareChain {
    */
   public add<U>(middleware: PacketMiddleware<U>): void {
     this.layers.push(middleware)
-    this.runner = MiddlewareChain.compile([
-      ...this.layers,
-    ] as PacketMiddleware<unknown>[])
+    this.rebuild()
+  }
+
+  /**
+   * Takes a middleware interceptor out and rebuilds the runner
+   * @param middleware the one to stop running
+   */
+  public delete<U>(middleware: PacketMiddleware<U>): void {
+    const place = this.layers.indexOf(middleware)
+    if (place < 0) return
+
+    this.layers.splice(place, 1)
+    this.rebuild()
+  }
+
+  /**
+   * Builds the runner from the layers there are now
+   */
+  private rebuild(): void {
+    this.runner =
+      this.layers.length === 0
+        ? null
+        : MiddlewareChain.compile([
+            ...this.layers,
+          ] as PacketMiddleware<unknown>[])
   }
 
   /**

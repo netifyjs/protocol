@@ -1,13 +1,15 @@
 import { DecoderError, EncoderError } from '@netifyjs/netify/errors'
 
-import { Arrive, Move } from '../../../../shards/handoff/packets/index.ts'
 import {
-  Hello,
-  Refused,
-  Welcome,
-} from '../../../../session/handshake/packets/index.ts'
-import { RpcReply, RpcRequest } from '../../../../session/rpc/packets/index.ts'
+  ControlPackets,
+  type ControlPacket,
+} from '../../../../control/index.ts'
 import type { SchemaType } from '../../../../schema/index.ts'
+import type { ResumeLimits } from '../../../../session/resume/limits/index.ts'
+import { ResumeLog } from '../../../../session/resume/log/index.ts'
+import type { AnyEntity } from '../../../../sync/any/index.ts'
+import type { EntityType } from '../../../../sync/entity/index.ts'
+import type { EntityKinds } from '../../../../sync/kinds/index.ts'
 import {
   TreeShape,
   type TreeStyle,
@@ -16,6 +18,7 @@ import {
 import { BrowserRpcTerms } from '../../../terms/check/index.ts'
 import type { BrowserEndian } from '../../../terms/endian/index.ts'
 import type { BrowserHandshakeOptions } from '../../../terms/handshake/index.ts'
+import type { BrowserResumeOptions } from '../../../terms/resume/index.ts'
 import type { BrowserRole } from '../../../terms/role/index.ts'
 import type { BrowserRpcOptions } from '../../../terms/rpc/index.ts'
 import type { BrowserWire } from '../../../terms/wire/index.ts'
@@ -173,6 +176,16 @@ export class BrowserMessagePackProtocol implements BrowserWire {
   private hasHandoff: boolean
 
   /**
+   * How much to keep for a dropped connection, or null
+   */
+  private keeps: ResumeLimits | null
+
+  /**
+   * Entity classes both ends know, or null
+   */
+  private kinds: EntityKinds | null
+
+  /**
    * @param key type tag key name
    * @param unknownFields unknown field handling policy
    * @param maxFrameLength maximum frame length
@@ -205,6 +218,8 @@ export class BrowserMessagePackProtocol implements BrowserWire {
     this.hasHandshake = false
     this.hasRpc = false
     this.hasHandoff = false
+    this.keeps = null
+    this.kinds = null
   }
 
   /**
@@ -289,6 +304,54 @@ export class BrowserMessagePackProtocol implements BrowserWire {
   }
 
   /**
+   * Brings the session back after a dropped connection
+   * @param options how much to keep
+   */
+  public resumable(options: BrowserResumeOptions = {}): this {
+    if (this.keeps !== null) throw new Error('Protocol is already resumable')
+
+    const limits = ResumeLog.limits(options)
+    this.addControl(ControlPackets.resumes)
+    this.keeps = limits
+    return this
+  }
+
+  /**
+   * How much to keep for a dropped connection, or null
+   */
+  public get resumeLimits(): ResumeLimits | null {
+    return this.keeps
+  }
+
+  /**
+   * Adds a class of entities the server shares
+   * @param number number on the wire, the same on both ends
+   * @param type the entity class
+   */
+  public entity<E extends AnyEntity>(
+    number: number,
+    type: EntityType<E>,
+  ): this {
+    if (this.kinds !== null) {
+      this.kinds.add<E>(number, type)
+      return this
+    }
+
+    const kinds = type.kinds()
+    kinds.add<E>(number, type)
+    this.addControl(ControlPackets.syncs)
+    this.kinds = kinds
+    return this
+  }
+
+  /**
+   * Entity classes both ends know, or null
+   */
+  public get entityKinds(): EntityKinds | null {
+    return this.kinds
+  }
+
+  /**
    * Registers reserved handshake packets
    * @param options optional handshake terms
    */
@@ -296,9 +359,7 @@ export class BrowserMessagePackProtocol implements BrowserWire {
     if (options !== undefined) this.handshakeOptions = options
     if (this.hasHandshake) return this
 
-    this.add<Hello>('_hello', Hello, 'client')
-      .add<Welcome>('_welcome', Welcome, 'server')
-      .add<Refused>('_refused', Refused, 'server')
+    this.addControl(ControlPackets.handshake)
     this.hasHandshake = true
     return this
   }
@@ -315,7 +376,7 @@ export class BrowserMessagePackProtocol implements BrowserWire {
 
     if (this.hasRpc) return this
 
-    this.add<RpcRequest>('_req', RpcRequest).add<RpcReply>('_res', RpcReply)
+    this.addControl(ControlPackets.rpc)
     this.hasRpc = true
     return this
   }
@@ -326,11 +387,7 @@ export class BrowserMessagePackProtocol implements BrowserWire {
   public enableHandoff(): this {
     if (this.hasHandoff) return this
 
-    this.add<Move>('_move', Move, 'server').add<Arrive>(
-      '_arrive',
-      Arrive,
-      'client',
-    )
+    this.addControl(ControlPackets.moves)
     this.hasHandoff = true
     return this
   }
@@ -453,5 +510,15 @@ export class BrowserMessagePackProtocol implements BrowserWire {
     }
 
     return null
+  }
+
+  /**
+   * Adds packets the library sends for itself
+   * @param packets which ones
+   */
+  private addControl(packets: readonly ControlPacket[]): void {
+    for (const packet of packets) {
+      this.add<object>(packet.name, packet.type, packet.sender)
+    }
   }
 }

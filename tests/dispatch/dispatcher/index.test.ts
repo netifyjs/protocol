@@ -594,9 +594,9 @@ describe('PacketDispatcher', (): void => {
     }
 
     expect<number[]>(decoded).toEqual([20, 30, 40])
-    expect<number[]>(session.meters).toEqual([])
-    session.meters.push(42)
-    expect<number[]>(session.meters).toEqual([42])
+    expect<number[]>(session.internals.meters).toEqual([])
+    session.internals.meters.push(42)
+    expect<number[]>(session.internals.meters).toEqual([42])
   })
 
   test.each<[number]>([[1], [2], [3], [4]])(

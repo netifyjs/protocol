@@ -1,4 +1,4 @@
-import { Compiled } from '../../../compiled/index.ts'
+import { Compiled } from '../../../../compiled/index.ts'
 import type { FieldType } from '../../../../field/base/index.ts'
 import type { BytesField } from '../../../../field/bytes/index.ts'
 import { ChoiceField } from '../../../../field/choice/index.ts'

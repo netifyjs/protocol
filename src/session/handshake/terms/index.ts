@@ -1,7 +1,8 @@
 import type { Role } from '../../../protocol/index.ts'
-import { Hello } from '../packets/hello/index.ts'
-import { Refused } from '../packets/refused/index.ts'
-import { Welcome } from '../packets/welcome/index.ts'
+import { Hello } from '../../../control/hello/index.ts'
+import { Refused } from '../../../control/refused/index.ts'
+import { Welcome } from '../../../control/welcome/index.ts'
+import { returnFeature } from '../../resume/return/index.ts'
 
 /**
  * Versions and features one end speaks
@@ -87,13 +88,27 @@ export class Handshake {
   }
 
   /**
+   * The same terms with one more feature
+   * @param feature extra to add
+   */
+  public with(feature: string): Handshake {
+    const features = [...this.features, feature]
+    const reason = Handshake.refusal(this.newest, this.oldest, features)
+    if (reason !== null) throw new Error(reason)
+
+    return new Handshake(this.role, this.newest, this.oldest, features)
+  }
+
+  /**
    * The opening packet a client sends
    */
   public hello(): Hello {
     return Hello.of({
       newest: this.newest,
       oldest: this.oldest,
-      features: [...this.features],
+      features: [...this.features].filter(
+        (feature: string): boolean => feature !== returnFeature,
+      ),
     })
   }
 

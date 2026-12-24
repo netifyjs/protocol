@@ -1,6 +1,6 @@
 import { SendQueueFullError } from '@netifyjs/netify'
 
-import type { Session } from '../../../dispatch/session/index.ts'
+import type { Session } from '../../client/index.ts'
 import type { Protocol } from '../../../protocol/index.ts'
 import { ReliableCodec } from '../../../protocol/reliable/index.ts'
 import type { GroupMembers } from '../members/index.ts'

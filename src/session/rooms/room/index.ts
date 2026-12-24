@@ -1,7 +1,4 @@
-import type {
-  GroupMembership,
-  Session,
-} from '../../../dispatch/session/index.ts'
+import type { GroupMembership, Session } from '../../client/index.ts'
 import { PacketGroup, type PacketGroupOptions } from '../../group/index.ts'
 import type { Protocol } from '../../../protocol/index.ts'
 
@@ -196,7 +193,7 @@ export class RoomDirectory<U = unknown> {
       joined.add(room)
     } else {
       this.memberships.set(session, new Set<string>([room]))
-      session.trackGroup(this.membership)
+      session.internals.trackGroup(this.membership)
     }
 
     return true
@@ -213,7 +210,7 @@ export class RoomDirectory<U = unknown> {
 
     if (joined.size === 0) {
       this.memberships.delete(session)
-      session.untrackGroup(this.membership)
+      session.internals.untrackGroup(this.membership)
     }
 
     const group = this.rooms.get(room)
@@ -234,7 +231,7 @@ export class RoomDirectory<U = unknown> {
     if (joined === undefined) return 0
 
     this.memberships.delete(session)
-    session.untrackGroup(this.membership)
+    session.internals.untrackGroup(this.membership)
     let left = 0
 
     for (const room of joined) {
@@ -294,7 +291,7 @@ export class RoomDirectory<U = unknown> {
     }
 
     for (const [session, joined] of this.memberships) {
-      session.untrackGroup(this.membership)
+      session.internals.untrackGroup(this.membership)
       for (const room of joined) {
         this.rooms.get(room)?.remove(session)
       }

@@ -590,7 +590,7 @@ test('hardens RPC against plain UDP, send failures, error leakage, reserved repl
   const pendingReserved = hiddenSession
     .ask<Doubled>(Double.of({ value: 3 }))
     .catch((error: unknown): unknown => error)
-  hiddenSession.settleRpc(
+  hiddenSession.internals.settleRpc(
     RpcReply.of({ id: 1, ok: true, body: welcomeWire, error: '' }),
   )
   const reservedError = await pendingReserved

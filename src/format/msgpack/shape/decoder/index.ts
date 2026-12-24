@@ -1,7 +1,7 @@
 import { Runtime } from '@netifyjs/netify'
 
 import { DoubleWords } from '../../../double/index.ts'
-import { Compiled } from '../../../compiled/index.ts'
+import { Compiled } from '../../../../compiled/index.ts'
 import type { FieldType } from '../../../../field/base/index.ts'
 import { ChoiceField } from '../../../../field/choice/index.ts'
 import type {

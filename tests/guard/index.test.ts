@@ -308,7 +308,7 @@ test('scopes rate limit meter slots per dispatcher', (): void => {
   )
   channel.writeInbound(line('one'))
 
-  expect<number>(Session.of(channel).meters.length).toBe(1)
+  expect<number>(Session.of(channel).internals.meters.length).toBe(1)
 })
 
 test('refuses guards that could never run', (): void => {

@@ -1,6 +1,6 @@
 import type { ShardLink } from '@netifyjs/netify'
 
-import type { Session } from '../../../dispatch/session/index.ts'
+import type { Session } from '../../client/index.ts'
 import type { Protocol } from '../../../protocol/index.ts'
 import type { ShardSync } from '../../../shards/index.ts'
 import type { RegistryFrame } from '../frame/index.ts'

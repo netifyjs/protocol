@@ -1,6 +1,6 @@
 import { EncoderError } from '@netifyjs/netify'
 
-import type { Session } from '../../../dispatch/session/index.ts'
+import type { Session } from '../../client/index.ts'
 import type { PacketCodec } from '../../../protocol/codec/index.ts'
 import type { GroupMembers } from '../members/index.ts'
 import type { GroupPayload } from '../payload/index.ts'
@@ -69,7 +69,7 @@ export class MessageSender<U = unknown> {
       if (session === undefined || session === except) continue
 
       const channel = session.channel
-      if (session.directOutbound === codecs[index]) {
+      if (session.internals.directOutbound === codecs[index]) {
         channel.queueOutbound(raw)
         channel.flushDirect()
       } else {
@@ -118,7 +118,7 @@ export class MessageSender<U = unknown> {
         continue
       }
 
-      if (session.directOutbound === codec) {
+      if (session.internals.directOutbound === codec) {
         if (raw === null || !uniform) raw = payload.raw(codec)
         if (raw !== null) {
           channel.queueOutbound(raw)

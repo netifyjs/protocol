@@ -1,5 +1,5 @@
 import type { RouteMethod } from '../method/index.ts'
-import type { PacketType } from '../packet/index.ts'
+import type { PacketType } from '../../../packet/type/index.ts'
 
 /**
  * What a decorated method answers to

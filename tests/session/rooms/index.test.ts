@@ -792,11 +792,11 @@ test('drops unsynced absent or closed shards, survives re-entrant send and ignor
       unknownRoom.set(new TextEncoder().encode('ghost'), 4)
       unknownRoom.set(validBody, 9)
 
-      link0.relay([1], 'netify:rooms:data', new Uint8Array([0, 0, 0, 1]))
-      link0.relay([1], 'netify:rooms:data', zeroName)
-      link0.relay([1], 'netify:rooms:data', longName)
-      link0.relay([1], 'netify:rooms:data', emptyBody)
-      link0.relay([1], 'netify:rooms:data', unknownRoom)
+      link0.bytes.relay([1], 'netify:rooms:data', new Uint8Array([0, 0, 0, 1]))
+      link0.bytes.relay([1], 'netify:rooms:data', zeroName)
+      link0.bytes.relay([1], 'netify:rooms:data', longName)
+      link0.bytes.relay([1], 'netify:rooms:data', emptyBody)
+      link0.bytes.relay([1], 'netify:rooms:data', unknownRoom)
       await Bun.sleep(60)
 
       expect<Uint8Array | null>(remoteChannel.readOutbound()).toBeNull()

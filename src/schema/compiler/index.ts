@@ -1,4 +1,4 @@
-import { Compiled } from '../../format/compiled/index.ts'
+import { Compiled } from '../../compiled/index.ts'
 import { FallbackField } from '../../field/fallback/index.ts'
 import type { SchemaCheck } from '../check/index.ts'
 import type { SchemaEntry } from '../layout/index.ts'

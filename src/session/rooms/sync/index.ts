@@ -90,12 +90,13 @@ export class RoomSync<U = unknown> implements SyncTarget<
     )
     this.dataTopic = `${topicPrefix}data`
     this.targets = []
-    link
-      .onBytes(this.dataTopic, (payload: Uint8Array, from: number): void => {
-        if (!this.sync.accepts(from)) return
+    link.bytes.on(this.dataTopic, (payload: Uint8Array, from: number): void => {
+      if (!this.sync.accepts(from)) return
 
-        this.deliverRemote(payload)
-      })
+      this.deliverRemote(payload)
+    })
+
+    link
       .on(this.topicsTopic, (data: unknown, from: number): void => {
         if (!this.sync.accepts(from)) return
 
@@ -147,7 +148,7 @@ export class RoomSync<U = unknown> implements SyncTarget<
 
     if (targets.length === 0) return
 
-    this.link.relay(targets, this.dataTopic, this.frame.pack(room, bytes))
+    this.link.bytes.relay(targets, this.dataTopic, this.frame.pack(room, bytes))
   }
 
   /**
@@ -188,8 +189,8 @@ export class RoomSync<U = unknown> implements SyncTarget<
 
     this.sync.close()
 
+    this.link.bytes.off(this.dataTopic)
     this.link
-      .offBytes(this.dataTopic)
       .off(this.topicsTopic)
       .off(this.changeTopic)
       .unhandle(this.syncTopic)

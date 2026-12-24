@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test'
 import { encode } from '@msgpack/msgpack'
 import {
   BinaryWebSocketFrame,
+  ByteBuf,
   EmbeddedChannel,
   ReliableBootstrap,
   TextWebSocketFrame,
@@ -16,6 +17,7 @@ import {
   MessagePackProtocol,
   Packet,
   PacketDispatcher,
+  type BinaryOptions,
   type ReliableCodec,
   type Session,
   on,
@@ -411,4 +413,63 @@ test('supports emit, drop, per-packet overrides and maxPerSession without swallo
     preHandshakeChannel.writeInbound(new Uint8Array([0, 3, 1, 0, 0])),
   ).toThrow('Text is too short')
   expect<boolean>(preHandshakeChannel.isActive).toBe(false)
+})
+
+test('applies a compressed packet override to its own connection', (): void => {
+  /**
+   * Roomier packet the client gets past its own checks
+   * @class
+   */
+  class LooseMessage extends Packet.of({
+    text: Field.string({ max: 200 }),
+  }) {}
+
+  const layout: BinaryOptions = {
+    /**
+     * Two byte length
+     */
+    length: 2,
+    /**
+     * One byte opcode
+     */
+    opcode: 1,
+    /**
+     * Compress packets of 32 bytes and up
+     */
+    compression: {
+      threshold: 32,
+    },
+  }
+  const server = BinaryProtocol.of(layout)
+    .add<Message>(1, Message)
+    .add<SoftMessage>(2, SoftMessage)
+  const client = BinaryProtocol.of(layout).add<LooseMessage>(2, LooseMessage)
+  const loose = client.encode(LooseMessage.of({ text: 'a'.repeat(200) }))
+  if (loose === null) throw new Error('Packet did not encode')
+
+  const collector = new Collector()
+  const lenient = EmbeddedChannel.of(
+    server.codec(),
+    PacketDispatcher.of<unknown>().add<Collector>(collector),
+  )
+  const strict = EmbeddedChannel.of(
+    server.codec(),
+    PacketDispatcher.of<unknown>().add<Collector>(collector),
+  )
+
+  expect<number | undefined>(loose[2]).toBe(1)
+  expect<() => unknown>((): unknown =>
+    server.decode(ByteBuf.wrap(loose)),
+  ).toThrow('Text is too long')
+
+  lenient.writeInbound(loose)
+  expect<string[]>(
+    collector.invalid.map((event: Invalid): string => event.reason),
+  ).toEqual(['Text is too long'])
+  expect<boolean>(lenient.isActive).toBe(true)
+
+  expect<() => unknown>((): unknown =>
+    strict.writeInbound(new Uint8Array([0, 3, 0, 1, 0])),
+  ).toThrow()
+  expect<boolean>(strict.isActive).toBe(false)
 })

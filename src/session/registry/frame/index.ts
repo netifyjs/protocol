@@ -7,7 +7,7 @@ import {
 } from '@netifyjs/netify'
 
 import { PacketCodec } from '../../../protocol/codec/index.ts'
-import type { Session } from '../../../dispatch/session/index.ts'
+import type { Session } from '../../client/index.ts'
 import type { Protocol } from '../../../protocol/index.ts'
 import { ReliableCodec } from '../../../protocol/reliable/index.ts'
 
@@ -103,6 +103,11 @@ export class RegistryFrame {
   ): void {
     if (!session.active) return
 
+    if (session.internals.carrier !== null) {
+      this.carry<U>(session, bytes, id)
+      return
+    }
+
     const peer = session.peer
     if (peer !== null) {
       const reliable = ReliableCodec.on(session.channel)
@@ -129,7 +134,7 @@ export class RegistryFrame {
 
     const codec = PacketCodec.on(session.channel)
     if (codec?.framed() === true) {
-      if (session.directOutbound === codec) {
+      if (session.internals.directOutbound === codec) {
         const raw = codec.rawFrame(bytes)
         if (raw !== null) {
           session.channel.queueOutbound(raw)
@@ -142,12 +147,29 @@ export class RegistryFrame {
       return
     }
 
-    if (codec !== null && session.directOutbound === codec) {
+    if (codec !== null && session.internals.directOutbound === codec) {
       session.channel.send(bytes)
       return
     }
 
     session.channel.writeAndFlush(bytes)
+  }
+
+  /**
+   * Hands bytes to a session that can outlive its connection
+   * @param session who they're for
+   * @param bytes encoded packet
+   * @param id who that is in the registry
+   */
+  private carry<U>(session: Session<U>, bytes: Uint8Array, id: string): void {
+    try {
+      session.internals.sendEncoded(null, bytes)
+    } catch (error) {
+      if (!(error instanceof SendQueueFullError)) throw error
+
+      this.logger.warn({ err: error, id }, 'Session send queue is full')
+      void session.close()
+    }
   }
 
   /**

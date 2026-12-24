@@ -1,11 +1,11 @@
-import { Closed } from '../../event/closed/index.ts'
-import { Invalid } from '../../event/invalid/index.ts'
-import { Opened } from '../../event/opened/index.ts'
-import type { Session } from '../../session/client/index.ts'
+import { Closed } from '../../../session/event/closed/index.ts'
+import { Invalid } from '../../../session/event/invalid/index.ts'
+import { Opened } from '../../../session/event/opened/index.ts'
+import type { Session } from '../../../session/client/session/index.ts'
 import type { RouteDecorator } from '../decorator/index.ts'
 import type { Route } from '../entry/index.ts'
 import type { RouteMethod } from '../method/index.ts'
-import type { PacketType } from '../packet/index.ts'
+import type { PacketType } from '../../../packet/type/index.ts'
 
 /**
  * Remembers which methods handle which packets

@@ -1,10 +1,11 @@
 import { ReconnectingClient, type HandlerContext } from '@netifyjs/netify'
 
 import type { Landing } from '../../../shards/handoff/landing/index.ts'
-import { Arrive, Move } from '../../../shards/handoff/packets/index.ts'
+import { Arrive, Move } from '../../../control/index.ts'
 import { Handoff } from '../../../shards/handoff/terms/index.ts'
-import { Closed, Moved, Opened } from '../../event/index.ts'
-import type { Session } from '../../session/client/index.ts'
+import { Closed, Moved, Opened } from '../../../session/event/index.ts'
+import { News } from '../../../news/index.ts'
+import type { Session } from '../../../session/client/session/index.ts'
 import { EventDispatch } from '../events/index.ts'
 import type { RouteTable } from '../routes/index.ts'
 
@@ -60,7 +61,7 @@ export class HandoffHandler {
    * @param move where to go
    */
   public follow(context: HandlerContext, session: Session, move: Move): void {
-    const handoff = session.handoff
+    const handoff = session.internals.handoff
     if (handoff?.role !== 'client') {
       EventDispatch.hangUp(context, session, new Error('Move is unexpected'))
       return
@@ -80,7 +81,7 @@ export class HandoffHandler {
 
     const client = ReconnectingClient.of(session.channel)
     if (client === null) {
-      session.leave()
+      session.internals.leave()
       if (this.routes.hasEvent(Move)) {
         this.events.emit(context, session, move)
         return
@@ -112,7 +113,7 @@ export class HandoffHandler {
       return
     }
 
-    session.leave()
+    session.internals.leave()
     if (this.routes.hasEvent(Move)) this.events.emit(context, session, move)
 
     client.attributes.set<string>(Handoff.token, move.token)
@@ -139,18 +140,13 @@ export class HandoffHandler {
     session: Session<U>,
     packet: Arrive,
   ): void {
-    const handoff = session.handoff
+    const handoff = session.internals.handoff
     if (handoff === null || session.user !== null || session.arriving) {
       EventDispatch.hangUp(context, session, new Error('Arrival is unexpected'))
       return
     }
 
-    const source =
-      session.peer?.address.hostname ??
-      session.address?.hostname ??
-      context.channel.remoteAddress
-    const allowed = handoff.allow(source)
-    if (allowed === false) {
+    if (handoff.isBlocked(session.internals.origin)) {
       EventDispatch.hangUp(
         context,
         session,
@@ -159,43 +155,9 @@ export class HandoffHandler {
       return
     }
 
-    session.beginArrival()
-    const work =
-      allowed === true
-        ? this.landed(context, session, handoff, packet.token)
-        : this.checkAndLand(context, session, handoff, packet.token, allowed)
+    session.internals.beginArrival()
+    const work = this.landed(context, session, handoff, packet.token)
     this.events.hold(context, work, session)
-  }
-
-  /**
-   * Awaits an async arrival rate limit check before claiming the player
-   * @param context the connection
-   * @param session the player's new connection
-   * @param handoff how players move between shards
-   * @param token from their old shard
-   * @param allowed pending rate limit decision
-   */
-  private async checkAndLand<U>(
-    context: HandlerContext,
-    session: Session<U>,
-    handoff: Handoff,
-    token: string,
-    allowed: Promise<boolean>,
-  ): Promise<void> {
-    let ok: boolean
-    try {
-      ok = await allowed
-    } catch (cause) {
-      this.abandon(context, session, new Error('Arrival failed', { cause }))
-      return
-    }
-
-    if (!ok) {
-      this.abandon(context, session, new Error('Too many arrival attempts'))
-      return
-    }
-
-    await this.landed(context, session, handoff, token)
   }
 
   /**
@@ -213,19 +175,19 @@ export class HandoffHandler {
   ): Promise<void> {
     let landing: Landing
     try {
-      landing = await handoff.land(token)
+      landing = await handoff.land(token, session.internals.origin)
     } catch (cause) {
       this.abandon(context, session, new Error('Arrival failed', { cause }))
       return
     }
 
-    session.finishArrival()
+    session.internals.finishArrival()
     if (!session.active) {
       if (landing.arrived && session.user === null) {
         session.user = landing.state as U
       }
 
-      if (session.markClosed()) {
+      if (session.internals.markClosed()) {
         this.events.emit(context, session, Closed.now())
       }
 
@@ -237,6 +199,7 @@ export class HandoffHandler {
     if (landing.arrived) {
       session.user = landing.state as U
       this.events.emit(context, session, Moved.now())
+      News.arrived<U>(session, token)
       return
     }
 
@@ -245,7 +208,7 @@ export class HandoffHandler {
       return
     }
 
-    session.leave()
+    session.internals.leave()
     session.send(landing.move)
     void session.close()
     if (landing.cause !== null) {
@@ -266,13 +229,14 @@ export class HandoffHandler {
     session: Session<U>,
     reason: Error,
   ): void {
-    session.finishArrival()
+    session.internals.finishArrival()
     if (session.active) {
       EventDispatch.hangUp(context, session, reason)
       return
     }
 
-    if (session.markClosed()) this.events.emit(context, session, Closed.now())
+    if (session.internals.markClosed())
+      this.events.emit(context, session, Closed.now())
   }
 
   /**
@@ -280,7 +244,7 @@ export class HandoffHandler {
    * @param session a new connection
    */
   private static pending(session: Session): string | null {
-    if (session.handoff?.role !== 'client') return null
+    if (session.internals.handoff?.role !== 'client') return null
 
     const attributes = ReconnectingClient.of(session.channel)?.attributes
     const token = attributes?.get<string>(Handoff.token) ?? null

@@ -105,12 +105,16 @@ export class RegistryCluster<U = unknown> implements SyncTarget<Presence> {
         this.announce(id, online, clock)
       },
     )
-    link
-      .onBytes(this.topics.data, (payload: Uint8Array, from: number): void => {
+    link.bytes.on(
+      this.topics.data,
+      (payload: Uint8Array, from: number): void => {
         if (!this.sync.accepts(from)) return
 
         this.reconciler.deliverRemote(payload)
-      })
+      },
+    )
+
+    link
       .on(this.topics.sessions, (data: unknown, from: number): void => {
         this.reconciler.applySnapshot(from, data)
       })
@@ -189,14 +193,14 @@ export class RegistryCluster<U = unknown> implements SyncTarget<Presence> {
     if (
       remoteOwner !== undefined &&
       this.evictDuplicates &&
-      this.link.has(remoteOwner)
+      this.link.members.has(remoteOwner)
     ) {
       this.link.send(remoteOwner, this.topics.evict, [id, this.link.id, clock])
     }
 
     if (this.evictDuplicates && this.sync.unsynced.size > 0) {
       for (const shard of this.sync.unsynced) {
-        if (shard !== remoteOwner && this.link.has(shard)) {
+        if (shard !== remoteOwner && this.link.members.has(shard)) {
           this.link.send(shard, this.topics.evict, [id, this.link.id, clock])
         }
       }
@@ -227,9 +231,9 @@ export class RegistryCluster<U = unknown> implements SyncTarget<Presence> {
 
     const owner = this.remote.ownerOf(id)
     if (owner !== null) {
-      if (!this.link.has(owner)) return false
+      if (!this.link.members.has(owner)) return false
 
-      return this.link.sendBytes(
+      return this.link.bytes.send(
         owner,
         this.topics.data,
         this.packDirect(id, packet),
@@ -241,10 +245,10 @@ export class RegistryCluster<U = unknown> implements SyncTarget<Presence> {
     let packed: Uint8Array | null = null
     let relayed = false
     for (const shard of this.sync.unsynced) {
-      if (!this.link.has(shard)) continue
+      if (!this.link.members.has(shard)) continue
 
       packed ??= this.packDirect(id, packet)
-      if (this.link.sendBytes(shard, this.topics.data, packed)) relayed = true
+      if (this.link.bytes.send(shard, this.topics.data, packed)) relayed = true
     }
 
     return relayed
@@ -260,7 +264,7 @@ export class RegistryCluster<U = unknown> implements SyncTarget<Presence> {
 
     const owner = this.remote.ownerOf(id)
     if (owner !== null) {
-      if (!this.link.has(owner)) return false
+      if (!this.link.members.has(owner)) return false
 
       return this.link.send(
         owner,
@@ -274,7 +278,7 @@ export class RegistryCluster<U = unknown> implements SyncTarget<Presence> {
     const payload = reason === undefined ? [id] : [id, reason]
     let relayed = false
     for (const shard of this.sync.unsynced) {
-      if (!this.link.has(shard)) continue
+      if (!this.link.members.has(shard)) continue
       if (this.link.send(shard, this.topics.kick, payload)) relayed = true
     }
 
@@ -292,8 +296,8 @@ export class RegistryCluster<U = unknown> implements SyncTarget<Presence> {
 
     this.sync.close()
 
+    this.link.bytes.off(this.topics.data)
     this.link
-      .offBytes(this.topics.data)
       .off(this.topics.sessions)
       .off(this.topics.change)
       .off(this.topics.evict)

@@ -1,7 +1,7 @@
 import type { Channel, SlowConsumerGuard } from '@netifyjs/netify'
 
 import { PacketCodec } from '../../../protocol/codec/index.ts'
-import type { Session } from '../../../dispatch/session/index.ts'
+import type { Session } from '../../client/index.ts'
 import type { Protocol } from '../../../protocol/index.ts'
 
 /**
@@ -43,6 +43,11 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
    * Reliable UDP peers
    */
   private readonly peers: Set<Session<U>>
+
+  /**
+   * Members that can outlive their connection
+   */
+  private readonly carried: Set<Session<U>>
 
   /**
    * Cached flat snapshot of stream sessions, or null
@@ -105,6 +110,7 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
     this.streams = new Set<Session<U>>()
     this.messages = new Set<Session<U>>()
     this.peers = new Set<Session<U>>()
+    this.carried = new Set<Session<U>>()
     this.streamList = null
     this.streamChannelList = null
     this.messageList = null
@@ -125,7 +131,12 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
    * How many members there are
    */
   public get size(): number {
-    return this.streams.size + this.messages.size + this.peers.size
+    return (
+      this.streams.size +
+      this.messages.size +
+      this.peers.size +
+      this.carried.size
+    )
   }
 
   /**
@@ -147,6 +158,13 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
    */
   public get peerCount(): number {
     return this.peers.size
+  }
+
+  /**
+   * How many members can outlive their connection
+   */
+  public get carriedCount(): number {
+    return this.carried.size
   }
 
   /**
@@ -188,6 +206,7 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
     yield* this.streamSessions()
     yield* this.messageSessions()
     yield* this.peerSessions()
+    yield* this.carried
   }
 
   /**
@@ -201,10 +220,16 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
 
     this.settled = false
 
+    if (session.internals.carrier !== null) {
+      this.carried.add(session)
+      session.internals.trackGroup(this)
+      return
+    }
+
     if (session.peer !== null) {
       this.peers.add(session)
       this.peerList = null
-      session.trackGroup(this)
+      session.internals.trackGroup(this)
       return
     }
 
@@ -221,7 +246,7 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
     }
 
     this.byChannel?.set(session.channel, session)
-    session.trackGroup(this)
+    session.internals.trackGroup(this)
   }
 
   /**
@@ -231,11 +256,17 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
   public remove(session: Session<U>): boolean {
     this.settled = false
 
+    if (this.carried.delete(session)) {
+      this.slow?.forget(session.channel)
+      session.internals.untrackGroup(this)
+      return true
+    }
+
     if (session.peer !== null) {
       if (!this.peers.delete(session)) return false
 
       this.peerList = null
-      session.untrackGroup(this)
+      session.internals.untrackGroup(this)
       return true
     }
 
@@ -244,7 +275,7 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
       this.streamChannelList = null
       this.byChannel?.delete(session.channel)
       this.slow?.forget(session.channel)
-      session.untrackGroup(this)
+      session.internals.untrackGroup(this)
       return true
     }
 
@@ -254,7 +285,7 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
       this.messageVersions = null
       this.byChannel?.delete(session.channel)
       this.slow?.forget(session.channel)
-      session.untrackGroup(this)
+      session.internals.untrackGroup(this)
       return true
     }
 
@@ -266,6 +297,7 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
    * @param session who to look for
    */
   public has(session: Session<U>): boolean {
+    if (this.carried.has(session)) return true
     if (session.peer !== null) return this.peers.has(session)
 
     return this.streams.has(session) || this.messages.has(session)
@@ -331,6 +363,28 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
   }
 
   /**
+   * Whether a resumable member may be sent more
+   * @param session member to check
+   */
+  public admitsCarried(session: Session<U>): boolean {
+    const { slow } = this
+    const { channel } = session
+    if (slow === null || session.peer !== null || session.dropped) return true
+    if (channel.isWritable && !slow.isTracked(channel)) return true
+
+    return slow.check(channel, (): void => {
+      void session.close()
+    })
+  }
+
+  /**
+   * Members that can outlive their connection
+   */
+  public carriedSessions(): Iterable<Session<U>> {
+    return this.carried
+  }
+
+  /**
    * Flat snapshot of reliable UDP peer members, rebuilt after membership changes
    */
   public peerSessions(): readonly Session<U>[] {
@@ -347,7 +401,10 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
     if (this.messages.size === 0) {
       this.common = null
       this.onlyStreams =
-        this.slow === null && this.peers.size === 0 && this.streams.size > 0
+        this.slow === null &&
+        this.peers.size === 0 &&
+        this.carried.size === 0 &&
+        this.streams.size > 0
       this.settled = true
       return
     }
@@ -360,7 +417,7 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
       this.syncMessages()
     }
 
-    const others = this.streams.size + this.peers.size
+    const others = this.streams.size + this.peers.size + this.carried.size
     const codecs = this.messageCodecs ?? []
     const first = codecs[0] ?? null
     const shareable =

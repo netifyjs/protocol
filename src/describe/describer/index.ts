@@ -1,5 +1,7 @@
 import type { FieldType } from '../../field/base/index.ts'
-import type { Role } from '../../protocol/index.ts'
+import type { Protocol } from '../../protocol/index.ts'
+import type { EntityKind } from '../../sync/kind/index.ts'
+import type { EntityDescription } from '../entity/index.ts'
 import type { Schema } from '../../schema/index.ts'
 import { JsonSchemaBuilder } from '../builder/index.ts'
 import type { FieldDescription } from '../field/index.ts'
@@ -59,20 +61,12 @@ export class SchemaDescriber {
   /**
    * Builds a protocol description from metadata and registered packets
    * @param format wire format name
-   * @param role end the protocol speaks for
-   * @param maxFrameLength maximum frame body size
-   * @param handshake whether version handshake is enabled
-   * @param sharded whether shard handoff is enabled
-   * @param rpc whether RPC is enabled
+   * @param protocol protocol being described
    * @param packets registered packet records
    */
   public static describeProtocol(
     format: ProtocolFormat,
-    role: Role,
-    maxFrameLength: number,
-    handshake: boolean,
-    sharded: boolean,
-    rpc: boolean,
+    protocol: Protocol,
     packets: readonly RegisteredPacket[],
   ): ProtocolDescription {
     return {
@@ -83,23 +77,46 @@ export class SchemaDescriber {
       /**
        * Protocol role
        */
-      role,
+      role: protocol.role,
       /**
        * Maximum frame body size
        */
-      maxFrameLength,
+      maxFrameLength: protocol.largestFrame,
       /**
        * Version handshake flag
        */
-      handshake,
+      handshake: protocol.handshake !== null,
       /**
        * Shard handoff flag
        */
-      sharded,
+      sharded: protocol.handoff !== null,
       /**
        * RPC flag
        */
-      rpc,
+      rpc: protocol.calls !== null,
+      /**
+       * Resume flag
+       */
+      resumable: protocol.resume !== null,
+      /**
+       * Entity classes
+       */
+      entities: (protocol.entities?.all ?? []).map(
+        (kind: EntityKind): EntityDescription => ({
+          /**
+           * Number on the wire
+           */
+          number: kind.number,
+          /**
+           * Entity class name
+           */
+          type: TypeName.of(kind.type),
+          /**
+           * Schema fields
+           */
+          fields: FieldDescriber.describeSchema(kind.type.schema),
+        }),
+      ),
       /**
        * Registered packets
        */

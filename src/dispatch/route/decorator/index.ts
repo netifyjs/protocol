@@ -1,4 +1,4 @@
-import type { Session } from '../../session/client/index.ts'
+import type { Session } from '../../../session/client/session/index.ts'
 
 /**
  * Decorator for a method that takes one kind of packet

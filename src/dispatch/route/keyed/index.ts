@@ -1,6 +1,6 @@
 import type { RouteDecorator } from '../decorator/index.ts'
 import type { Keyed } from '../key/index.ts'
-import type { PacketType } from '../packet/index.ts'
+import type { PacketType } from '../../../packet/type/index.ts'
 import { Routes } from '../table/index.ts'
 
 /**

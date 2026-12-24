@@ -10,7 +10,8 @@ import {
   type OutboundHandler,
 } from '@netifyjs/netify'
 
-import type { Invalid } from '../../../dispatch/event/index.ts'
+import { Welcome } from '../../../control/welcome/index.ts'
+import type { Invalid } from '../../../session/event/index.ts'
 import type { Handoff } from '../../../shards/handoff/terms/index.ts'
 import type { Handshake } from '../../../session/handshake/terms/index.ts'
 import type { Protocol } from '../../base/index.ts'
@@ -201,11 +202,9 @@ export abstract class PacketCodec<O = unknown>
 
   /**
    * Encodes a packet into a raw WebSocket payload, or null
-   * @param message anything heading out
+   * @param _message anything heading out
    */
-  public encodeRaw(message: unknown): Uint8Array | string | null {
-    if (message === null) return null
-
+  public encodeRaw(_message: unknown): Uint8Array | string | null {
     return null
   }
 
@@ -246,7 +245,7 @@ export abstract class PacketCodec<O = unknown>
 
     if (
       context.writesToSocket &&
-      CodecOutbound.stage(this.direct, context, message)
+      CodecOutbound.stage(this.direct, context.channel, message)
     ) {
       return
     }
@@ -294,9 +293,12 @@ export abstract class PacketCodec<O = unknown>
     out: O[],
     framed: boolean,
   ): void {
+    const isWelcome = out.some(
+      (packet: O): boolean => packet instanceof Welcome,
+    )
     this.invalid.stream(
       this.protocol,
-      this.handshaking,
+      this.handshaking && !isWelcome,
       error,
       bytes,
       from,

@@ -43,7 +43,7 @@ export class BinaryFieldInspector {
    * Whether a field takes whatever is left of the packet
    * @param field any field
    */
-  private static readonly rest = (field: FieldType<unknown>): boolean => {
+  public static readonly rest = (field: FieldType<unknown>): boolean => {
     if (FallbackField.is(field) || TransformField.is(field)) {
       return BinaryFieldInspector.rest(field.inner)
     }

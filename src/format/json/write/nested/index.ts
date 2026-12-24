@@ -1,4 +1,4 @@
-import { Compiled } from '../../../compiled/index.ts'
+import { Compiled } from '../../../../compiled/index.ts'
 import type { SchemaType } from '../../../../schema/index.ts'
 import { OptionalField } from '../../../../field/optional/index.ts'
 import { JsonWire } from '../../wire/index.ts'

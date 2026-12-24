@@ -5,15 +5,9 @@ import {
   type ProtocolDescription,
 } from '../../../describe/index.ts'
 import { JsonField } from '../../../field/json/index.ts'
-import { Arrive, Move } from '../../../shards/handoff/packets/index.ts'
-import {
-  Hello,
-  Refused,
-  Welcome,
-} from '../../../session/handshake/packets/index.ts'
+import { ControlPackets, type ControlPacket } from '../../../control/index.ts'
 import type { InvalidOptions } from '../../../protocol/invalid/index.ts'
 import type { Role } from '../../../protocol/index.ts'
-import { RpcReply, RpcRequest } from '../../../session/rpc/packets/index.ts'
 import type { SchemaType } from '../../../schema/index.ts'
 import { TextProtocol, type TextFraming } from '../../text/protocol/index.ts'
 import type { TreeStyle, UnknownFields } from '../../tree/index.ts'
@@ -140,27 +134,35 @@ export class JsonProtocol extends TextProtocol {
    * Adds the handshake packets under names of their own
    */
   protected override reserve(): void {
-    this.add<Hello>('_hello', Hello, 'client')
-      .add<Welcome>('_welcome', Welcome, 'server')
-      .add<Refused>('_refused', Refused, 'server')
+    this.addControl(ControlPackets.handshake)
   }
 
   /**
    * Adds the move and arrive packets under names of their own
    */
   protected override reserveMoves(): void {
-    this.add<Move>('_move', Move, 'server').add<Arrive>(
-      '_arrive',
-      Arrive,
-      'client',
-    )
+    this.addControl(ControlPackets.moves)
+  }
+
+  /**
+   * Registers the packets that bring sessions back
+   */
+  protected override reserveResume(): void {
+    this.addControl(ControlPackets.resumes)
+  }
+
+  /**
+   * Registers the packets that carry entities
+   */
+  protected override reserveSync(): void {
+    this.addControl(ControlPackets.syncs)
   }
 
   /**
    * Adds the RPC envelope packets under names of their own
    */
   protected override reserveRpc(): void {
-    this.add<RpcRequest>('_req', RpcRequest).add<RpcReply>('_res', RpcReply)
+    this.addControl(ControlPackets.rpc)
   }
 
   /**
@@ -189,15 +191,7 @@ export class JsonProtocol extends TextProtocol {
    * Structured introspection summary of this protocol and its packets
    */
   public override describe(): ProtocolDescription {
-    return SchemaDescriber.describeProtocol(
-      'json',
-      this.role,
-      this.maxFrameLength,
-      this.handshake !== null,
-      this.handoff !== null,
-      this.calls !== null,
-      this.table.registered,
-    )
+    return SchemaDescriber.describeProtocol('json', this, this.table.registered)
   }
 
   /**
@@ -326,7 +320,7 @@ export class JsonProtocol extends TextProtocol {
       try {
         return entry.shape.readPlain(record, this.key)
       } catch (error) {
-        this.markFailurePolicy(entry.invalid)
+        this.noteFailure(error, entry.invalid)
         throw error
       }
     }
@@ -426,5 +420,15 @@ export class JsonProtocol extends TextProtocol {
       ),
     )
     return this.scratch
+  }
+
+  /**
+   * Adds packets the library sends for itself
+   * @param packets which ones
+   */
+  private addControl(packets: readonly ControlPacket[]): void {
+    for (const packet of packets) {
+      this.add<object>(packet.name, packet.type, packet.sender)
+    }
   }
 }

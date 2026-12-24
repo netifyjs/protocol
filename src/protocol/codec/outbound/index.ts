@@ -139,18 +139,17 @@ export class CodecOutbound {
   /**
    * Writes a packet straight into the channel's staging slab
    * @param writer direct writer for the protocol, or null
-   * @param context next to the socket
+   * @param channel connection to write onto
    * @param message anything heading out
    */
   public static stage(
     writer: DirectWriter | null,
-    context: HandlerContext,
+    channel: Channel,
     message: unknown,
   ): boolean {
     const room = writer === null ? -1 : writer.measure(message)
     if (writer === null || room < 0) return false
 
-    const channel = context.channel
     const offset = channel.reserve(room)
     if (offset < 0) return false
 

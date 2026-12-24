@@ -66,7 +66,6 @@ export class MessagePackFrameCodec extends PacketCodec<object> {
           decoded = this.packets.readRange(content.array, from, from + size)
         } catch (error) {
           if (!this.protocol.handlesInvalid) {
-            this.protocol.clearFailurePolicy()
             this.fail(context, error)
             return
           }
@@ -240,10 +239,7 @@ export class MessagePackFrameCodec extends PacketCodec<object> {
     try {
       this.push(out, this.unpack(input), start)
     } catch (error) {
-      if (!(error instanceof DecoderError)) {
-        this.protocol.clearFailurePolicy()
-        throw error
-      }
+      if (!(error instanceof DecoderError)) throw error
 
       this.handleStreamInvalid(
         error,

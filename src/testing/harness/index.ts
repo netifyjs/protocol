@@ -9,24 +9,19 @@ import {
   type WebSocketFrame,
 } from '@netifyjs/netify'
 
+import type {
+  ClientEntities,
+  EntityStore,
+} from '../../client/entities/index.ts'
+import { Ack, Resume, Resumed, State, Welcome } from '../../control/index.ts'
 import type { PacketCodec } from '../../protocol/codec/index.ts'
-import { Session } from '../../dispatch/session/index.ts'
+import { Session } from '../../session/client/index.ts'
 import { MessagePackProtocol } from '../../format/msgpack/protocol/index.ts'
 import type { Protocol } from '../../protocol/index.ts'
 import { TextProtocol } from '../../format/text/protocol/index.ts'
 import { FrameSink } from '../sink/index.ts'
 import type { ProtocolTestTransport } from '../transport/index.ts'
 import type { PacketDispatcher } from '../../dispatch/dispatcher/index.ts'
-
-/**
- * Protocol capable of creating a WebSocket frame codec
- */
-export type WebSocketCapable = Protocol & {
-  /**
-   * Builds a WebSocket frame codec for one connection
-   */
-  readonly websocket?: () => PacketCodec
-}
 
 /**
  * Configuration for opening an embedded protocol test harness
@@ -46,6 +41,11 @@ export type ProtocolTestOptions<U = unknown> = {
    * Transport framing mode, stream by default
    */
   readonly transport?: ProtocolTestTransport
+
+  /**
+   * The client's side of the protocol, for handshakes, resume and entities
+   */
+  readonly client?: Protocol
 }
 
 /**
@@ -69,6 +69,16 @@ export class ProtocolTest<U = unknown> {
   private readonly transport: ProtocolTestTransport
 
   /**
+   * Entities the client got, or null
+   */
+  private readonly store: EntityStore | null
+
+  /**
+   * Packets that were read past
+   */
+  private readonly passed: unknown[]
+
+  /**
    * WebSocket frame codec for inbound framing, or null
    */
   private readonly frameCodec: PacketCodec | null
@@ -84,7 +94,7 @@ export class ProtocolTest<U = unknown> {
   private readonly outboundBuffer: ByteBuf | null
 
   /**
-   * @param protocol wire protocol under test
+   * @param protocol the client's side of the protocol
    * @param channel embedded pipeline channel
    * @param transport transport framing mode
    * @param frameCodec WebSocket frame codec, or null
@@ -98,6 +108,8 @@ export class ProtocolTest<U = unknown> {
     frameSink: FrameSink | null,
   ) {
     this.protocol = protocol
+    this.store = protocol.entities?.copies() ?? null
+    this.passed = []
     this.channel = channel
     this.transport = transport
     this.frameCodec = frameCodec
@@ -117,13 +129,16 @@ export class ProtocolTest<U = unknown> {
       throw new Error('Transport is invalid')
     }
 
-    if (transport === 'websocket') {
-      const factory = (options.protocol as WebSocketCapable).websocket
-      if (typeof factory !== 'function') {
-        throw new Error('Protocol has no websocket codec')
-      }
+    const client = options.client ?? options.protocol
+    if (
+      client.role !== 'client' &&
+      (options.protocol.resume !== null || options.protocol.entities !== null)
+    ) {
+      throw new Error("Test needs the client's protocol")
+    }
 
-      const codec = factory.call(options.protocol)
+    if (transport === 'websocket') {
+      const codec = options.protocol.websocket()
       const sink = new FrameSink()
       const channel = EmbeddedChannel.of(sink, codec, options.dispatcher)
       channel.pipeline.fireUserEventTriggered(
@@ -131,20 +146,24 @@ export class ProtocolTest<U = unknown> {
       )
       channel.checkException()
 
-      return new ProtocolTest<U>(
-        options.protocol,
+      const test = new ProtocolTest<U>(
+        client,
         channel,
         'websocket',
         codec,
         sink,
       )
+      test.greet()
+      return test
     }
 
     const channel = EmbeddedChannel.of(
       options.protocol.codec(),
       options.dispatcher,
     )
-    return new ProtocolTest<U>(options.protocol, channel, 'stream', null, null)
+    const test = new ProtocolTest<U>(client, channel, 'stream', null, null)
+    test.greet()
+    return test
   }
 
   /**
@@ -188,35 +207,24 @@ export class ProtocolTest<U = unknown> {
   }
 
   /**
+   * Entities the client can see now
+   */
+  public get entities(): ClientEntities {
+    if (this.store === null) throw new Error('Protocol has no entities')
+
+    for (;;) {
+      const packet = this.next()
+      if (packet === null) return this.store.view
+
+      this.passed.push(packet)
+    }
+  }
+
+  /**
    * Reads and decodes the next outbound packet from the server, or null
    */
   public read<T = unknown>(): T | null {
-    if (this.transport === 'websocket') {
-      const frame = this.frameSink?.take() ?? null
-      if (frame === null) return null
-
-      return this.decodeFrame<T>(frame)
-    }
-
-    const buffer = this.outboundBuffer
-    if (buffer === null) return null
-
-    for (;;) {
-      if (buffer.readableBytes > 0) {
-        const packet = this.protocol.decode(buffer)
-        if (packet !== null) {
-          if (buffer.readableBytes === 0) buffer.clear()
-          else buffer.discardReadBytes()
-
-          return packet as T
-        }
-      }
-
-      const chunk = this.channel.readOutbound()
-      if (chunk === null) return null
-
-      buffer.writeBytes(chunk)
-    }
+    return (this.passed.shift() ?? this.next()) as T | null
   }
 
   /**
@@ -256,6 +264,70 @@ export class ProtocolTest<U = unknown> {
    */
   public close(): Promise<void> {
     return this.channel.close()
+  }
+
+  /**
+   * Connects the way a client does
+   */
+  private greet(): void {
+    const { handshake, role } = this.protocol
+    if (role !== 'client') return
+
+    if (handshake !== null) this.send(handshake.hello())
+    if (this.session.internals.settling && !this.session.waiting) {
+      this.send(Resume.of({ token: '', marks: [] }))
+    }
+  }
+
+  /**
+   * Next outbound packet the app cares about, or null
+   */
+  private next(): unknown {
+    for (;;) {
+      const packet =
+        this.transport === 'websocket' ? this.nextFrame() : this.nextPacket()
+      if (packet instanceof State) this.store?.apply(packet)
+      else if (
+        !(packet instanceof Welcome) &&
+        !(packet instanceof Resumed) &&
+        !(packet instanceof Ack)
+      ) {
+        return packet
+      }
+    }
+  }
+
+  /**
+   * Next packet in a WebSocket frame, or null
+   */
+  private nextFrame(): unknown {
+    const frame = this.frameSink?.take() ?? null
+    return frame === null ? null : this.decodeFrame<unknown>(frame)
+  }
+
+  /**
+   * Next packet on the stream, or null
+   */
+  private nextPacket(): unknown {
+    const buffer = this.outboundBuffer
+    if (buffer === null) return null
+
+    for (;;) {
+      if (buffer.readableBytes > 0) {
+        const packet = this.protocol.decode(buffer)
+        if (packet !== null) {
+          if (buffer.readableBytes === 0) buffer.clear()
+          else buffer.discardReadBytes()
+
+          return packet
+        }
+      }
+
+      const chunk = this.channel.readOutbound()
+      if (chunk === null) return null
+
+      buffer.writeBytes(chunk)
+    }
   }
 
   /**

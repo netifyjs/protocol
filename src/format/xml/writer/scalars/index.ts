@@ -1,4 +1,4 @@
-import { Compiled } from '../../../compiled/index.ts'
+import { Compiled } from '../../../../compiled/index.ts'
 import type { FieldType } from '../../../../field/base/index.ts'
 import { BigIntField } from '../../../../field/bigint/index.ts'
 import { BooleanField } from '../../../../field/boolean/index.ts'

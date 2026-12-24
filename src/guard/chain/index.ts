@@ -1,6 +1,6 @@
-import { Compiled } from '../../format/compiled/index.ts'
-import { Blocked } from '../../dispatch/event/blocked/index.ts'
-import type { Session } from '../../dispatch/session/client/index.ts'
+import { Compiled } from '../../compiled/index.ts'
+import { Blocked } from '../../session/event/blocked/index.ts'
+import type { Session } from '../../session/client/session/index.ts'
 import type { Guard } from '../table/guard/index.ts'
 
 /**

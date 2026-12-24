@@ -8,7 +8,7 @@ import {
   type BrowserJsonProtocol,
   type BrowserMessagePackProtocol,
 } from '../../../../src/browser/index.ts'
-import { Compiled } from '../../../../src/format/compiled/index.ts'
+import { Compiled } from '../../../../src/compiled/index.ts'
 import {
   BinaryProtocol,
   JsonProtocol,

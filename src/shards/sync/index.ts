@@ -83,7 +83,7 @@ export class ShardSync<R> {
       if (this.closed || shard === link.id) return
 
       target.forget(shard)
-      if (link.has(shard)) this.unsynced.add(shard)
+      if (link.members.has(shard)) this.unsynced.add(shard)
       this.owe(shard)
     }
     this.joined = (shard: number): void => {
@@ -112,7 +112,7 @@ export class ShardSync<R> {
    * Whether there's another shard to tell
    */
   public get hasPeers(): boolean {
-    return this.live && this.link.members.length >= 2
+    return this.live && this.link.members.count >= 2
   }
 
   /**
@@ -120,15 +120,20 @@ export class ShardSync<R> {
    * @param shard remote shard id
    */
   public accepts(shard: number): boolean {
-    return !this.closed && shard !== this.link.id && this.link.has(shard)
+    return (
+      !this.closed && shard !== this.link.id && this.link.members.has(shard)
+    )
   }
 
   /**
    * Follows membership and asks every shard already there
    */
   public start(): void {
-    this.link.watch(this.lost).onJoin(this.joined).onLeave(this.left)
-    for (const shard of this.link.members) this.joined(shard)
+    this.link.events.on('lost', this.lost)
+    this.link.events.on('join', this.joined)
+    this.link.events.on('leave', this.left)
+
+    for (const shard of this.link.members.ids) this.joined(shard)
   }
 
   /**
@@ -139,7 +144,10 @@ export class ShardSync<R> {
     if (this.timer !== null) clearTimeout(this.timer)
 
     this.timer = null
-    this.link.unwatch(this.lost).offJoin(this.joined).offLeave(this.left)
+    this.link.events.off('lost', this.lost)
+    this.link.events.off('join', this.joined)
+    this.link.events.off('leave', this.left)
+
     this.unsynced.clear()
     this.owed.clear()
   }

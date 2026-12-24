@@ -642,6 +642,10 @@ test('relays server-only packets to reliable UDP peers without decoding and cach
     const defaultChannel = EmbeddedChannel.of(defaultCodec)
     const defaultPeer = {
       /**
+       * Every lane is ordered
+       */
+      deliveryOf: (): string => 'reliable-ordered',
+      /**
        * Captures lane and payload
        * @param lane target lane
        * @param payload encoded wire bytes
@@ -682,6 +686,10 @@ test('relays server-only packets to reliable UDP peers without decoding and cach
 
     const lanedChannel = EmbeddedChannel.of(lanedCodec)
     const lanedPeer = {
+      /**
+       * Every lane is ordered
+       */
+      deliveryOf: (): string => 'reliable-ordered',
       /**
        * Captures lane and payload
        * @param lane target lane
@@ -753,6 +761,10 @@ test('relays server-only packets to reliable UDP peers without decoding and cach
   })
   const compressedChannel = EmbeddedChannel.of(compressedCodec)
   const compressedSession = compressedCodec.session<string>(compressedChannel, {
+    /**
+     * Every lane is ordered
+     */
+    deliveryOf: (): string => 'reliable-ordered',
     /**
      * Records relayed lane
      * @param lane target lane

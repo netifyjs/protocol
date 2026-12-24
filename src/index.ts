@@ -37,10 +37,26 @@ export {
   BrowserMessagePackReader,
   BrowserMessagePackWriter,
   BrowserProtocol,
-  ProtocolClient,
 } from './browser/index.ts'
+export { ClientEntities, ProtocolClient } from './client/index.ts'
 export type {
-  BrowserAskOptions,
+  ChangeListener,
+  EnterListener,
+  LeaveListener,
+  LeaveReason,
+  ClientAskOptions,
+  ClientInbox,
+  ClientInboxOptions,
+  ClientOptions,
+  ClientReconnectOptions,
+  CloseListener,
+  HandshakeListener,
+  InboxWaitOptions,
+  NativeClientOptions,
+  ProtocolClientOptions,
+} from './client/index.ts'
+export type {
+  BrowserClientOptions,
   BrowserBinaryOptions,
   BrowserCloseEvent,
   BrowserDelimiter,
@@ -50,14 +66,23 @@ export type {
   BrowserJsonOptions,
   BrowserMessageEvent,
   BrowserMessagePackOptions,
-  BrowserReconnectOptions,
   BrowserRole,
+  BrowserResumeOptions,
   BrowserRpcOptions,
   BrowserSocket,
   BrowserSocketConstructor,
   BrowserWire,
-  ProtocolClientOptions,
 } from './browser/index.ts'
+export { DatagramListener, ProtocolServer } from './server/index.ts'
+export type {
+  ProbedMessage,
+  ProbedPacket,
+  ProtocolServerOptions,
+  ServerProbe,
+  TcpListenOptions,
+  UdpListenOptions,
+  WebSocketListenOptions,
+} from './server/index.ts'
 export {
   PacketCodec,
   DatagramCodec,
@@ -73,34 +98,35 @@ export type {
   JsonSchemaObject,
   MapEntryDescription,
   PacketDescription,
+  EntityDescription,
   ProtocolDescription,
   ProtocolFormat,
   RegisteredPacket,
   SchemaDescription,
 } from './describe/index.ts'
 export {
-  Arrival,
-  Blocked,
-  Closed,
-  Invalid,
-  Moved,
-  Opened,
-  PacketDispatcher,
-  Routes,
-  Session,
-  keyed,
-  on,
-  when,
-} from './dispatch/index.ts'
+  Ack,
+  Arrive,
+  Hello,
+  Kept,
+  LaneMark,
+  Leave,
+  Move,
+  Refused,
+  Resume,
+  Resumed,
+  RpcReply,
+  RpcRequest,
+  Welcome,
+} from './control/index.ts'
+export { PacketDispatcher, Routes, keyed, on, when } from './dispatch/index.ts'
 export type {
   Keyed,
   MiddlewareContext,
   PacketMiddleware,
-  PacketType,
   Route,
   RouteDecorator,
   RouteMethod,
-  SessionLink,
 } from './dispatch/index.ts'
 export {
   BigIntField,
@@ -162,17 +188,25 @@ export type {
   Wired,
 } from './field/index.ts'
 export {
-  PacketGroup,
+  Arrival,
+  Blocked,
+  Closed,
+  Dropped,
   Handshake,
-  Hello,
-  Refused,
-  Welcome,
+  Invalid,
+  Moved,
+  Opened,
+  PacketGroup,
   PacketRooms,
-  SessionRegistry,
-  SessionResume,
+  FileSessionStore,
+  RedisSessionStore,
+  Restored,
+  ResumeTerms,
+  Returned,
   Rpc,
-  RpcReply,
-  RpcRequest,
+  Session,
+  SessionRegistry,
+  Suspended,
 } from './session/index.ts'
 export type {
   PacketGroupOptions,
@@ -180,10 +214,15 @@ export type {
   PacketRoomsOptions,
   RoomSendOptions,
   SessionRegistryOptions,
-  ResumeResult,
-  SessionResumeOptions,
+  ResumeOptions,
+  RedisSessionClient,
+  FileSessionStoreOptions,
+  RedisSessionStoreOptions,
+  SessionStore,
+  StoredSession,
   AskOptions,
   RpcOptions,
+  SessionLink,
 } from './session/index.ts'
 export {
   GuardChain,
@@ -209,7 +248,7 @@ export type {
   RequiresOptions,
   Verdict,
 } from './guard/index.ts'
-export { Arrive, Handoff, Landing, Move } from './shards/index.ts'
+export { Handoff, Landing } from './shards/index.ts'
 export type { HandoffOptions } from './shards/index.ts'
 export type {
   InvalidAction,
@@ -228,6 +267,7 @@ export type {
   PacketAttempt,
   PacketClass,
   PacketOptions,
+  PacketType,
 } from './packet/index.ts'
 export { Schema } from './schema/index.ts'
 export type {
@@ -238,3 +278,40 @@ export type {
   SchemaType,
   Values,
 } from './schema/index.ts'
+export { Entity, SyncViewer, SyncWorld } from './sync/index.ts'
+export {
+  EntityPredictor,
+  EntitySmoother,
+  WorldHistory,
+} from './motion/index.ts'
+export type {
+  HistoryOptions,
+  NumericField,
+  PredictorClient,
+  PredictorOptions,
+  SmootherOptions,
+  TurnPacket,
+} from './motion/index.ts'
+export type {
+  AnyEntity,
+  EntityClass,
+  EntityType,
+  EntityValues,
+  PlayerNamer,
+  ProbedCost,
+  ProbedCosts,
+  ProbedEntity,
+  ProbedKind,
+  ProbedPlayer,
+  ProbedPulse,
+  ProbedStats,
+  ProbedView,
+  ProbedWeight,
+  ProbedWorld,
+  SyncPoint,
+  SyncWorldOptions,
+  WatchOptions,
+  WorldProbe,
+  WorldPulse,
+} from './sync/index.ts'
+export type { PlayerMove } from './news/index.ts'

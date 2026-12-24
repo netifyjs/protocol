@@ -82,7 +82,6 @@ export class BinaryCodec extends PacketCodec<object> {
         this.push(out, packet, start)
       } catch (error) {
         if (!(error instanceof DecoderError) || input.readerIndex === start) {
-          this.protocol.clearFailurePolicy()
           throw error
         }
 

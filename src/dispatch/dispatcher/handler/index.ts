@@ -1,20 +1,34 @@
 import {
+  DecoderError,
   InboundHandlerAdapter,
   WebSocketHandshakeComplete,
   type Channel,
   type HandlerContext,
 } from '@netifyjs/netify'
 
-import { Arrive, Move } from '../../../shards/handoff/packets/index.ts'
-import { RpcReply, RpcRequest } from '../../../session/rpc/packets/index.ts'
-import { Arrival } from '../../arrival/index.ts'
-import { Closed, Invalid, Opened } from '../../event/index.ts'
+import {
+  Arrive,
+  Move,
+  Resume,
+  RpcReply,
+  RpcRequest,
+  Seen,
+  State,
+} from '../../../control/index.ts'
+import { Arrival } from '../../../session/arrival/index.ts'
+import {
+  Closed,
+  Dropped,
+  Invalid,
+  Opened,
+} from '../../../session/event/index.ts'
 import type { PacketMiddleware } from '../../middleware/index.ts'
-import { Session } from '../../session/client/index.ts'
+import { Session } from '../../../session/client/session/index.ts'
 import { EventDispatch } from '../events/index.ts'
 import { HandoffHandler } from '../handoff/index.ts'
 import { HandshakeHandler } from '../handshake/index.ts'
 import { MiddlewareChain } from '../middleware/index.ts'
+import { ResumeHandler } from '../resume/index.ts'
 import { RouteTable } from '../routes/index.ts'
 import { RpcDispatch } from '../rpc/index.ts'
 
@@ -49,6 +63,11 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   private readonly handshake: HandshakeHandler
 
   /**
+   * Matches returning clients to their sessions
+   */
+  private readonly resume: ResumeHandler
+
+  /**
    * Inbound RPC request decoder and responder
    */
   private readonly rpc: RpcDispatch
@@ -74,10 +93,12 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
       },
     )
     this.handoff = new HandoffHandler(this.routes, this.events)
+    this.resume = new ResumeHandler(this.events)
     this.handshake = new HandshakeHandler(
       this.routes,
       this.events,
       this.handoff,
+      this.resume,
     )
     this.rpc = new RpcDispatch(this.routes, this.middleware, this.events)
   }
@@ -95,6 +116,15 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
    */
   public use(middleware: PacketMiddleware<U>): this {
     this.middleware.add(middleware)
+    return this
+  }
+
+  /**
+   * Takes a middleware interceptor out again
+   * @param middleware the one to stop running
+   */
+  public unuse(middleware: PacketMiddleware<U>): this {
+    this.middleware.delete(middleware)
     return this
   }
 
@@ -124,11 +154,18 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     }
 
     const session = this.session(context.channel)
-    if (session.gated) {
+    if (session.internals.gated) {
       if (session.waiting) {
         this.handshake.greet(context, session, message)
         return
       }
+
+      if (session.internals.settling) {
+        this.resume.greet(context, session, message)
+        return
+      }
+
+      if (session.internals.carrier?.receive(0, message) === null) return
 
       if (session.arriving) {
         EventDispatch.hangUp(
@@ -143,6 +180,8 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     }
 
     if (message.constructor === Invalid) {
+      if ((message as Invalid).quiet) return
+
       this.events.emit(context, session, message)
       return
     }
@@ -173,8 +212,13 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   public override channelActive(context: HandlerContext): void {
     if (!EventDispatch.shared(context.channel)) {
       const session = this.session(context.channel)
+      if (ResumeHandler.refuses(context, session)) return
+
       if (session.waiting) HandshakeHandler.begin(session, false)
-      else if (!HandshakeHandler.upgrading(context.channel)) {
+      else if (
+        !session.internals.settling &&
+        !HandshakeHandler.upgrading(context.channel)
+      ) {
         this.handoff.open(context, session)
       }
     }
@@ -189,10 +233,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   public override channelInactive(context: HandlerContext): void {
     if (!EventDispatch.shared(context.channel)) {
       const session = this.session(context.channel)
-      session.abortPending('Session closed')
-      if (!session.waiting && !session.arriving && session.markClosed()) {
-        this.events.emit(context, session, Closed.now())
-      }
+      if (!this.resume.drop(context, session)) this.finish(context, session)
     }
 
     if (this.lastSession?.channel === context.channel) this.lastSession = null
@@ -212,13 +253,48 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     const session = this.session(context.channel)
     if (event instanceof WebSocketHandshakeComplete) {
       if (session.waiting) HandshakeHandler.begin(session, true)
-      else if (HandshakeHandler.upgrading(context.channel)) {
+      else if (
+        !session.internals.settling &&
+        HandshakeHandler.upgrading(context.channel)
+      ) {
         this.handoff.open(context, session)
       }
     }
 
     this.events.emit(context, session, event)
     context.fireUserEventTriggered(event)
+  }
+
+  /**
+   * Ends a resumable session that sent junk, then passes the error on
+   * @param context the connection
+   * @param error what went wrong
+   */
+  public override exceptionCaught(
+    context: HandlerContext,
+    error: unknown,
+  ): void {
+    if (
+      error instanceof DecoderError &&
+      !EventDispatch.shared(context.channel)
+    ) {
+      this.session(context.channel).internals.carrier?.end()
+    }
+
+    context.fireExceptionCaught(error)
+  }
+
+  /**
+   * Tells listeners a session is over
+   * @param context the connection
+   * @param session session that lost its connection
+   */
+  private finish(context: HandlerContext, session: Session): void {
+    const { internals } = session
+    internals.abortPending('Session closed')
+    if (internals.carrier !== null) internals.end()
+    if (session.waiting || session.arriving || internals.settling) return
+    if (internals.markClosed()) this.events.emit(context, session, Closed.now())
   }
 
   /**
@@ -229,19 +305,33 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
   private arrive(context: HandlerContext, arrival: Arrival): void {
     const session = arrival.session
     const message = arrival.message
-    if (session.peer !== null && session.isBusy) {
-      if (!session.enqueue(message, message instanceof Closed)) {
-        EventDispatch.hangUp(
-          context,
-          session,
-          new Error('Session queue is full'),
-        )
-      }
+    if (message.constructor === Dropped) {
+      this.resume.drop(context, session)
+      return
+    }
 
+    if (session.peer !== null && session.internals.isBusy) {
+      this.hold(context, session, message)
       return
     }
 
     this.dispatchArrival(context, session, message, arrival)
+  }
+
+  /**
+   * Keeps a peer's packet or event for later
+   * @param context the datagram channel
+   * @param session who sent it
+   * @param message packet or event
+   */
+  private hold(
+    context: HandlerContext,
+    session: Session,
+    message: object,
+  ): void {
+    if (session.internals.enqueue(message, message instanceof Closed)) return
+
+    EventDispatch.hangUp(context, session, new Error('Session queue is full'))
   }
 
   /**
@@ -257,10 +347,26 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     message: object,
     arrival: Arrival | null,
   ): void {
+    if (message instanceof Opened && ResumeHandler.refuses(context, session)) {
+      return
+    }
+
     if (session.waiting) {
       if (message instanceof Opened) HandshakeHandler.begin(session, false)
-      else if (!(message instanceof Closed)) {
+      else if (message instanceof Closed) return
+      else if (arrival !== null && HandshakeHandler.overtook(arrival)) {
+        this.hold(context, session, message)
+      } else {
         this.handshake.greet(context, session, message)
+        this.events.release(context, session)
+      }
+
+      return
+    }
+
+    if (session.internals.settling) {
+      if (!(message instanceof Opened) && !(message instanceof Closed)) {
+        this.resume.greet(context, session, message)
       }
 
       return
@@ -278,9 +384,11 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     }
 
     if (session.moving && !(message instanceof Closed)) return
-    if (message instanceof Closed && !session.markClosed()) return
+    if (message instanceof Closed && !session.internals.markClosed()) return
 
     if (message.constructor === Invalid) {
+      if ((message as Invalid).quiet) return
+
       this.events.emit(context, session, message)
       return
     }
@@ -317,7 +425,7 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
     message: object,
   ): boolean {
     if (message instanceof RpcReply) {
-      session.settleRpc(message)
+      session.internals.settleRpc(message)
       return true
     }
 
@@ -333,6 +441,25 @@ export class PacketDispatcher<U = unknown> extends InboundHandlerAdapter {
 
     if (message instanceof Arrive) {
       this.handoff.land<U>(context, session as Session<U>, message)
+      return true
+    }
+
+    if (message instanceof Seen) {
+      session.internals.viewer?.confirm(message)
+      return true
+    }
+
+    if (message instanceof State) {
+      EventDispatch.hangUp(
+        context,
+        session,
+        new Error('Entities need ProtocolClient'),
+      )
+      return true
+    }
+
+    if (message instanceof Resume && session.internals.carrier !== null) {
+      EventDispatch.hangUp(context, session, new Error('Resume is repeated'))
       return true
     }
 

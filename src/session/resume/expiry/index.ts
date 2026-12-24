@@ -1,169 +1,126 @@
-import type { ResumeEntry } from '../entry/index.ts'
+import type { ResumeCarrier } from '../carrier/index.ts'
 
 /**
- * Shared expiry sweeper for parked resumable sessions
+ * Ends dropped sessions nobody came back for
  * @class
  */
-export class ResumeExpiry<U = unknown> {
+export class ResumeExpiry {
   /**
-   * Maximum signed 32-bit timer delay in milliseconds
+   * Milliseconds a dropped session waits
    */
-  public static readonly maxTimeoutMs: number = 2_147_483_647
+  private readonly timeout: number
 
   /**
-   * Detached entries awaiting reconnection or expiry
+   * Deadline of each waiting session, soonest first
    */
-  private readonly parkedEntries: Set<ResumeEntry<U>>
+  private readonly waiting: Map<ResumeCarrier, number>
 
   /**
-   * Purges an expired entry from indexes and buffers
+   * Waiting sessions that never said who they are, oldest first
    */
-  private readonly onPurge: (entry: ResumeEntry<U>) => void
+  private readonly guests: Set<ResumeCarrier>
 
   /**
-   * Delivers the expiry callback for a purged entry
-   */
-  private readonly onNotify: (entry: ResumeEntry<U>) => void
-
-  /**
-   * Bound sweeper callback for the shared expiry timer
-   */
-  private readonly sweepCallback: () => void
-
-  /**
-   * Single shared expiry sweeper timer, or null
+   * Fires for the next one, or null
    */
   private timer: ReturnType<typeof setTimeout> | null
 
   /**
-   * Monotonic deadline the shared timer is armed for
+   * @param timeout milliseconds a dropped session waits
    */
-  private nextExpiry: number
+  public constructor(timeout: number) {
+    this.timeout = timeout
+    this.waiting = new Map<ResumeCarrier, number>()
+    this.guests = new Set<ResumeCarrier>()
+    this.timer = null
+  }
 
   /**
-   * Whether the owner has been closed
+   * How many sessions are waiting
    */
-  private closed: boolean
+  public get size(): number {
+    return this.waiting.size
+  }
 
   /**
-   * @param onPurge removes an expired entry from state tables
-   * @param onNotify invokes the user expiry hook
+   * Session that has waited longest, or null
    */
-  public constructor(
-    onPurge: (entry: ResumeEntry<U>) => void,
-    onNotify: (entry: ResumeEntry<U>) => void,
-  ) {
-    this.parkedEntries = new Set<ResumeEntry<U>>()
-    this.onPurge = onPurge
-    this.onNotify = onNotify
-    this.sweepCallback = (): void => {
-      this.sweep()
+  public get oldest(): ResumeCarrier | null {
+    for (const carrier of this.waiting.keys()) return carrier
+
+    return null
+  }
+
+  /**
+   * Session to give up first, or null
+   */
+  public get least(): ResumeCarrier | null {
+    for (const carrier of this.guests) {
+      if (carrier.session.user === null) return carrier
+
+      this.guests.delete(carrier)
     }
+
+    return this.oldest
+  }
+
+  /**
+   * Starts the clock on a session
+   * @param carrier session that dropped
+   */
+  public add(carrier: ResumeCarrier): void {
+    this.waiting.delete(carrier)
+    this.waiting.set(carrier, performance.now() + this.timeout)
+    if (carrier.session.user === null) this.guests.add(carrier)
+
+    if (this.timer === null) this.arm(this.timeout)
+  }
+
+  /**
+   * Stops the clock on a session
+   * @param carrier session that came back or ended
+   */
+  public delete(carrier: ResumeCarrier): void {
+    this.waiting.delete(carrier)
+    this.guests.delete(carrier)
+    if (this.waiting.size > 0 || this.timer === null) return
+
+    clearTimeout(this.timer)
     this.timer = null
-    this.nextExpiry = Number.POSITIVE_INFINITY
-    this.closed = false
   }
 
   /**
-   * Detached sessions currently waiting for reconnection
+   * Ends whoever ran out of time
    */
-  public get count(): number {
-    return this.parkedEntries.size
-  }
-
-  /**
-   * Parks an entry under its deadline and arms the shared timer
-   * @param entry detached session record
-   * @param deadline monotonic expiry timestamp in milliseconds
-   */
-  public park(entry: ResumeEntry<U>, deadline: number): void {
-    entry.expiresAt = deadline
-    this.parkedEntries.add(entry)
-    this.armTimer(deadline)
-  }
-
-  /**
-   * Removes an entry from the parked set and cancels the timer if empty
-   * @param entry session record leaving the parked state
-   */
-  public unpark(entry: ResumeEntry<U>): void {
-    this.parkedEntries.delete(entry)
-    if (this.parkedEntries.size === 0) this.clearTimer()
-  }
-
-  /**
-   * Evicts expired parked entries and reschedules the shared timer
-   */
-  public sweep(): void {
+  private sweep(): void {
     this.timer = null
-    this.nextExpiry = Number.POSITIVE_INFINITY
-
-    if (this.closed || this.parkedEntries.size === 0) return
 
     const now = performance.now()
-    let earliest = Number.POSITIVE_INFINITY
-    let expired: ResumeEntry<U>[] | null = null
-
-    for (const entry of this.parkedEntries) {
-      if (entry.expiresAt <= now) {
-        this.parkedEntries.delete(entry)
-        this.onPurge(entry)
-        if (expired === null) expired = [entry]
-        else expired.push(entry)
-      } else {
-        earliest = entry.expiresAt
-        break
+    for (const [carrier, deadline] of this.waiting) {
+      if (deadline > now) {
+        this.arm(deadline - now)
+        return
       }
-    }
 
-    if (earliest < Number.POSITIVE_INFINITY) {
-      this.armTimer(Math.max(earliest, now + 1))
-    }
-
-    if (expired !== null) {
-      for (const entry of expired) {
-        this.onNotify(entry)
-      }
+      this.waiting.delete(carrier)
+      this.guests.delete(carrier)
+      carrier.expire()
     }
   }
 
   /**
-   * Marks the sweeper closed, cancels any timer and drops parked entries
+   * Plans the next sweep
+   * @param delay milliseconds from now
    */
-  public close(): void {
-    this.closed = true
-    this.clearTimer()
-    this.parkedEntries.clear()
-  }
-
-  /**
-   * Arms or pulls forward the shared expiry sweeper timer
-   * @param deadline monotonic timestamp in milliseconds
-   */
-  private armTimer(deadline: number): void {
-    if (this.timer !== null && deadline >= this.nextExpiry) return
-
+  private arm(delay: number): void {
     if (this.timer !== null) clearTimeout(this.timer)
 
-    this.nextExpiry = deadline
-    const delay = Math.min(
-      ResumeExpiry.maxTimeoutMs,
-      Math.max(0, Math.ceil(deadline - performance.now())),
+    this.timer = setTimeout(
+      (): void => {
+        this.sweep()
+      },
+      Math.max(1, Math.ceil(delay)),
     )
-    const timer = setTimeout(this.sweepCallback, delay)
-    timer.unref()
-    this.timer = timer
-  }
-
-  /**
-   * Cancels the shared expiry sweeper timer
-   */
-  private clearTimer(): void {
-    if (this.timer !== null) {
-      clearTimeout(this.timer)
-      this.timer = null
-    }
-
-    this.nextExpiry = Number.POSITIVE_INFINITY
+    this.timer.unref()
   }
 }

@@ -1,5 +1,9 @@
 import { expect, test } from 'bun:test'
-import { EmbeddedChannel } from '@netifyjs/netify'
+import {
+  EmbeddedChannel,
+  ReliableBootstrap,
+  type DatagramChannel,
+} from '@netifyjs/netify'
 
 import {
   BinaryProtocol,
@@ -12,9 +16,11 @@ import {
   when,
   type HandshakeOptions,
   type Protocol,
+  type ReliableCodec,
   type Session,
 } from '../../../src/index.ts'
 import { Chat } from '../../fixtures/packets/index.ts'
+import { TestProxy } from '../../fixtures/proxy/index.ts'
 
 /**
  * Notes what each end of a connection sees
@@ -266,4 +272,109 @@ test('keeps the top opcodes for the handshake and checks the terms', (): void =>
       features: ['Big One'],
     })
   }).toThrow('Feature is invalid')
+})
+
+/**
+ * Talks to each player straight away
+ * @class
+ */
+class Host {
+  /**
+   * @param session who joined
+   */
+  @when<Opened>(Opened)
+  public opened(session: Session): void {
+    for (let index = 0; index < 100; index++) {
+      session.send(Chat.of({ room: index, text: 'hi' }))
+    }
+  }
+}
+
+/**
+ * Notes how a client's connection goes
+ * @class
+ */
+class Guest {
+  /**
+   * Whether the welcome came before every packet
+   */
+  public ordered = true
+
+  /**
+   * Packets heard
+   */
+  public heard = 0
+
+  /**
+   * Whether the connection opened
+   */
+  public ready = false
+
+  /**
+   * The server said welcome
+   */
+  @when<Opened>(Opened)
+  public opened(): void {
+    this.ready = true
+  }
+
+  /**
+   * A line from the server
+   */
+  @on<Chat>(Chat)
+  public chat(): void {
+    this.heard += 1
+    if (!this.ready) this.ordered = false
+  }
+}
+
+test('packets that overtake the welcome wait for it', async () => {
+  const build = (role: 'client' | 'server'): BinaryProtocol =>
+    BinaryProtocol.of({ role, length: 2, opcode: 1 })
+      .add<Chat>(1, Chat)
+      .versioned({ version: 1 })
+  const open = (
+    protocol: BinaryProtocol,
+    dispatcher: PacketDispatcher,
+  ): ReliableBootstrap =>
+    new ReliableBootstrap().handler((channel: DatagramChannel): void => {
+      channel.pipeline
+        .addLast<ReliableCodec>(
+          'codec',
+          protocol.reliable({ lanes: new Map([[Chat, 1]]) }),
+        )
+        .addLast<PacketDispatcher>('dispatcher', dispatcher)
+    })
+
+  const server = await open(
+    build('server'),
+    PacketDispatcher.of().add<Host>(new Host()),
+  ).bind({ hostname: '127.0.0.1', port: 0 })
+  const proxy = await TestProxy.udp(server.channel.localAddress.port, {
+    loss: 0,
+    jitter: 15,
+  })
+
+  const guests = await Promise.all(
+    Array.from({ length: 20 }, async (): Promise<[Guest, DatagramChannel]> => {
+      const guest = new Guest()
+      const { channel } = await open(
+        build('client'),
+        PacketDispatcher.of().add<Guest>(guest),
+      ).connect({ hostname: '127.0.0.1', port: proxy.port })
+      return [guest, channel]
+    }),
+  )
+  await Bun.sleep(700)
+
+  for (const [guest, channel] of guests) {
+    expect(channel.isActive).toBe(true)
+    expect(guest.ready).toBe(true)
+    expect(guest.ordered).toBe(true)
+    expect(guest.heard).toBe(100)
+    await channel.close()
+  }
+
+  proxy.close()
+  await server.channel.close()
 })
