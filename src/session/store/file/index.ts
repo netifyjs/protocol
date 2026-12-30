@@ -30,7 +30,7 @@ export type FileSessionStoreOptions = {
  */
 export class FileSessionStore implements SessionStore {
   /**
-   * Files written at once
+   * Files handled at once
    */
   private static readonly batch: number = 64
 
@@ -128,6 +128,9 @@ export class FileSessionStore implements SessionStore {
   public async take(key: string): Promise<Uint8Array | null> {
     if (!FileSessionStore.name.test(key)) return null
 
+    this.swept ??= Date.now()
+    await this.sweep()
+
     const claimed = join(this.folder, randomUUID())
     try {
       await rename(this.path(key), claimed)
@@ -173,22 +176,50 @@ export class FileSessionStore implements SessionStore {
    * Deletes files that went stale
    */
   private async sweep(): Promise<void> {
-    const { ending, loose, rest } = FileSessionStore
+    const { batch, rest } = FileSessionStore
     const now = Date.now()
     if (this.swept !== null && Math.abs(now - this.swept) < rest) return
 
     this.swept = now
-    for (const file of await readdir(this.folder)) {
-      const isLoose = loose.test(file)
-      if (!isLoose && !file.endsWith(ending)) continue
+    const files = await this.list()
+    for (let start = 0; start < files.length; start += batch) {
+      await Promise.all(
+        files
+          .slice(start, start + batch)
+          .map((file: string): Promise<void> => this.discard(file, now)),
+      )
+    }
+  }
 
-      const end = isLoose ? now - rest : now
-      const path = join(this.folder, file)
-      try {
-        if ((await stat(path)).mtimeMs <= end) await rm(path, { force: true })
-      } catch (error) {
-        if (!FileSessionStore.isMissing(error)) throw error
-      }
+  /**
+   * Names of everything in the folder
+   */
+  private async list(): Promise<string[]> {
+    try {
+      return await readdir(this.folder)
+    } catch (error) {
+      if (FileSessionStore.isMissing(error)) return []
+
+      throw error
+    }
+  }
+
+  /**
+   * Deletes a file if it went stale
+   * @param file its name
+   * @param now the current time in ms
+   */
+  private async discard(file: string, now: number): Promise<void> {
+    const { ending, loose, rest } = FileSessionStore
+    const isLoose = loose.test(file)
+    if (!isLoose && !file.endsWith(ending)) return
+
+    const end = isLoose ? now - rest : now
+    const path = join(this.folder, file)
+    try {
+      if ((await stat(path)).mtimeMs <= end) await rm(path, { force: true })
+    } catch (error) {
+      if (!FileSessionStore.isMissing(error)) throw error
     }
   }
 

@@ -97,6 +97,18 @@ export class SyncRoute {
   }
 
   /**
+   * Whether a frame can go out without a copy
+   */
+  public get isDirect(): boolean {
+    const { peer, internals } = this.session
+    return (
+      this.protocol.watchers === null &&
+      internals.carrier === null &&
+      (peer !== null || internals.directOutbound !== null)
+    )
+  }
+
+  /**
    * How long a frame may take to be confirmed in ms
    */
   public get patience(): number {

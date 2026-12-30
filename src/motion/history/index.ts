@@ -2,6 +2,7 @@ import type { AnyEntity } from '../../sync/any/index.ts'
 import type { EntityType } from '../../sync/entity/index.ts'
 import type { SyncWorld } from '../../sync/world/service/index.ts'
 import type { NumericField } from '../numeric/index.ts'
+import { MotionSampler } from '../sampler/index.ts'
 import { MotionTrack, type TrackOptions } from '../track/index.ts'
 
 /**
@@ -55,6 +56,11 @@ export class WorldHistory<E extends AnyEntity, K extends string> {
   private readonly fields: readonly K[]
 
   /**
+   * Reads those off an entity
+   */
+  private readonly sampler: MotionSampler
+
+  /**
    * How to move between two samples
    */
   private readonly options: TrackOptions
@@ -104,6 +110,7 @@ export class WorldHistory<E extends AnyEntity, K extends string> {
     this.world = world
     this.type = type
     this.fields = fields
+    this.sampler = new MotionSampler(type, fields)
     this.options = {
       circles: fields.map((field: K): number => circles?.[field] ?? 0),
       jump: options.jump ?? Infinity,
@@ -151,7 +158,7 @@ export class WorldHistory<E extends AnyEntity, K extends string> {
   public at(entity: E, time: number): Readonly<Record<K, number>> {
     const place: Record<string, number> = {}
     const track = this.tracks.get(entity)
-    this.read(entity)
+    this.sampler.read(entity, this.sample)
     track?.read(Math.max(time, this.world.time - this.keep), this.sample)
     for (const [index, field] of this.fields.entries()) {
       place[field] = this.sample[index] ?? 0
@@ -183,7 +190,7 @@ export class WorldHistory<E extends AnyEntity, K extends string> {
         tracks.set(entity, track)
       }
 
-      this.read(entity)
+      this.sampler.read(entity, this.sample)
       track.add(time, before, sample, time - this.keep)
     }
 
@@ -193,17 +200,6 @@ export class WorldHistory<E extends AnyEntity, K extends string> {
 
     for (const entity of tracks.keys()) {
       if (!world.has(entity)) tracks.delete(entity)
-    }
-  }
-
-  /**
-   * Reads an entity's fields into the sample
-   * @param entity the entity
-   */
-  private read(entity: AnyEntity): void {
-    const values = entity as unknown as Readonly<Record<string, number>>
-    for (let index = 0; index < this.fields.length; index++) {
-      this.sample[index] = values[this.fields[index] ?? ''] ?? 0
     }
   }
 }

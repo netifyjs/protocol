@@ -1,4 +1,5 @@
 import { DecoderError } from '@netifyjs/netify/errors'
+import { ByteCopy } from '../../../../format/bytes/copy/index.ts'
 
 /**
  * Reads MessagePack bytes into plain JavaScript values using standard Web APIs
@@ -331,7 +332,7 @@ export class BrowserMessagePackReader {
     if (end > this.limit) throw new DecoderError('Packet is invalid')
 
     this.at = end
-    return this.bytes.slice(at, end)
+    return ByteCopy.of(this.bytes, at, end)
   }
 
   /**

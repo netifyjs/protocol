@@ -50,7 +50,13 @@ export class SyncGrid {
     this.fringe = []
     this.cell = cell
     this.squares = new Map<number, SyncSquare>()
-    this.nowhere = new SyncSquare(-1)
+    this.nowhere = new SyncSquare({
+      key: -1,
+      left: 0,
+      top: 0,
+      right: 0,
+      bottom: 0,
+    })
   }
 
   /**
@@ -65,19 +71,28 @@ export class SyncGrid {
     }
 
     const { x, y } = point
-    if (!Number.isFinite(x) || !Number.isFinite(y)) {
-      throw new Error('Position is invalid')
-    }
-
-    const key = this.key(this.column(x), this.column(y))
-    if (entry.square?.key === key) {
-      entry.square.put(entry, x, y)
+    const { square: before } = entry
+    if (before?.holds(x, y) === true) {
+      before.put(entry, x, y)
       return
     }
 
+    SyncGrid.check(point)
+
+    const column = this.column(x)
+    const row = this.column(y)
+    const key = this.key(column, row)
+
     let square = this.squares.get(key)
     if (square === undefined) {
-      square = new SyncSquare(key)
+      square = new SyncSquare({
+        key,
+        left: this.edge(column),
+        top: this.edge(row),
+        right: this.edge(column + 1),
+        bottom: this.edge(row + 1),
+      })
+
       this.squares.set(key, square)
     }
 
@@ -103,6 +118,7 @@ export class SyncGrid {
    * @param reach how far to look
    */
   public scan(point: SyncPoint, range: number, reach: number): void {
+    SyncGrid.check(point)
     this.near.length = 0
     this.fringe.length = 0
     for (const entry of this.nowhere.entries) this.near.push(entry)
@@ -123,8 +139,20 @@ export class SyncGrid {
     for (let column = left; column <= right; column++) {
       for (let row = top; row <= bottom; row++) {
         const square = this.squares.get(this.key(column, row))
-        if (square !== undefined) this.sift(square, point, range, reach)
+        if (square?.touches(point.x, point.y, reach) === true) {
+          this.sift(square, point, range, reach)
+        }
       }
+    }
+  }
+
+  /**
+   * Throws for a position that isn't on the map
+   * @param point the position
+   */
+  private static check(point: SyncPoint): void {
+    if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) {
+      throw new Error('Position is invalid')
     }
   }
 
@@ -167,6 +195,18 @@ export class SyncGrid {
   private column(position: number): number {
     const { half } = SyncGrid
     return Math.max(-half, Math.min(half - 1, Math.floor(position / this.cell)))
+  }
+
+  /**
+   * Where a column or row starts
+   * @param column which one
+   */
+  private edge(column: number): number {
+    const { half } = SyncGrid
+    if (column <= -half) return -Number.MAX_VALUE
+    if (column >= half) return Number.MAX_VALUE
+
+    return column * this.cell
   }
 
   /**

@@ -137,6 +137,36 @@ export class CodecOutbound {
   }
 
   /**
+   * Writes the front of a batch in one piece and says how many went in
+   * @param writer direct writer for the protocol, or null
+   * @param channel connection to write onto
+   * @param packets packets in order
+   */
+  public static stageMany(
+    writer: DirectWriter | null,
+    channel: Channel,
+    packets: readonly object[],
+  ): number {
+    const batch = writer?.measureMany?.(packets)
+    if (batch === undefined || batch.count < 2) return 0
+
+    const { count, room } = batch
+    const offset = channel.reserve(room)
+    if (offset < 0) return 0
+
+    try {
+      const { stagingBuffer } = channel
+      const taken =
+        writer?.writeMany?.(packets, count, stagingBuffer, offset) ?? -1
+      channel.commit(taken < 0 ? room : room - taken)
+      return taken < 0 ? 0 : count
+    } catch {
+      channel.commit(room)
+      return 0
+    }
+  }
+
+  /**
    * Writes a packet straight into the channel's staging slab
    * @param writer direct writer for the protocol, or null
    * @param channel connection to write onto

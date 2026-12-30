@@ -1,4 +1,5 @@
 import { DecoderError, Runtime, type RuntimeBytes } from '@netifyjs/netify'
+import { ByteCopy } from '../../bytes/copy/index.ts'
 
 /**
  * Reads one MessagePack value into plain values, refusing extensions
@@ -400,7 +401,7 @@ export class MessagePackReader {
     if (end > this.limit) throw new DecoderError('Packet is invalid')
 
     this.at = end
-    return this.bytes.slice(at, end)
+    return ByteCopy.of(this.bytes, at, end)
   }
 
   /**

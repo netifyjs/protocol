@@ -3,6 +3,7 @@ import type { AnyEntity } from '../../sync/any/index.ts'
 import type { EntityType } from '../../sync/entity/index.ts'
 import { PlaybackClock } from '../clock/index.ts'
 import type { NumericField } from '../numeric/index.ts'
+import { MotionSampler } from '../sampler/index.ts'
 import { MotionTrack, type TrackOptions } from '../track/index.ts'
 
 /**
@@ -61,6 +62,11 @@ export class EntitySmoother<E extends AnyEntity, K extends string> {
   private readonly fields: readonly K[]
 
   /**
+   * Reads those off an entity
+   */
+  private readonly sampler: MotionSampler
+
+  /**
    * How to move between two samples
    */
   private readonly options: TrackOptions
@@ -104,6 +110,7 @@ export class EntitySmoother<E extends AnyEntity, K extends string> {
 
     this.entities = entities
     this.fields = fields
+    this.sampler = new MotionSampler(type, fields)
     this.options = {
       circles: fields.map((field: K): number => circles?.[field] ?? 0),
       jump: options.jump ?? Infinity,
@@ -197,7 +204,7 @@ export class EntitySmoother<E extends AnyEntity, K extends string> {
   private enter(entity: AnyEntity): void {
     const track = new MotionTrack(this.options)
     const { time } = this.entities
-    this.read(entity)
+    this.sampler.read(entity, this.sample)
     track.add(time, time, this.sample, 0)
 
     const shown: Record<string, number> = {}
@@ -221,19 +228,8 @@ export class EntitySmoother<E extends AnyEntity, K extends string> {
 
     clock.arrive(tick, entities.time, performance.now())
     for (const [entity, { track }] of this.moving) {
-      this.read(entity)
+      this.sampler.read(entity, this.sample)
       track.add(entities.time, clock.before, sample, clock.oldest)
-    }
-  }
-
-  /**
-   * Reads an entity's fields into the sample
-   * @param entity the entity
-   */
-  private read(entity: AnyEntity): void {
-    const values = entity as unknown as Readonly<Record<string, number>>
-    for (let index = 0; index < this.fields.length; index++) {
-      this.sample[index] = values[this.fields[index] ?? ''] ?? 0
     }
   }
 

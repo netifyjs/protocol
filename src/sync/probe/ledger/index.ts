@@ -187,7 +187,7 @@ export class FrameLedger {
     if (kind === null) return false
 
     const cost = this.costOf(kind)
-    this.readFields(kind, enters ? -1 : kind.check(head.mask), cost)
+    this.readFields(kind, enters ? kind.whole : kind.check(head.mask), cost)
 
     const bytes = start - reader.remaining
     if (enters) cost.enter(bytes)
@@ -209,9 +209,8 @@ export class FrameLedger {
    */
   private readFields(kind: EntityKind, mask: number, cost: KindCost): void {
     const { reader } = this
-    for (let index = 0; index < kind.names.length; index++) {
-      if ((mask & (1 << index)) === 0) continue
-
+    for (let rest = mask; rest !== 0; rest &= rest - 1) {
+      const index = 31 - Math.clz32(rest & -rest)
       const before = reader.remaining
       kind.readOne(index, reader)
       cost.field(index, before - reader.remaining)

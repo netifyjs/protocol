@@ -163,9 +163,11 @@ export class FrameStamp {
     const turns = (start & 4) === 0 ? 0 : reader.varUint()
     const tick = base.tick + steps
     const time = base.timeAt(tick) + drift
+    const turn = base.turn + turns
     if (
       !Number.isSafeInteger(tick) ||
       !Number.isSafeInteger(time) ||
+      !Number.isSafeInteger(turn) ||
       time < 0
     ) {
       throw new DecoderError('Frame stamp is invalid')
@@ -175,7 +177,7 @@ export class FrameStamp {
       epoch: base.epoch,
       tick,
       time,
-      turn: base.turn + turns,
+      turn,
       frame,
       behind,
     })

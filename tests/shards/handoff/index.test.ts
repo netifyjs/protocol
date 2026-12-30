@@ -20,6 +20,7 @@ import {
   Closed,
   Field,
   JsonProtocol,
+  MemoryLimitStore,
   Move,
   Moved,
   Opened,
@@ -30,6 +31,7 @@ import {
   when,
   type PlayerMove,
 } from '../../../src/index.ts'
+import { ArrivalStrikes } from '../../../src/shards/handoff/strikes/index.ts'
 import { Chat } from '../../fixtures/packets/index.ts'
 import { Notes } from '../../fixtures/tally/index.ts'
 import { TestPorts } from '../../fixtures/ports/index.ts'
@@ -800,4 +802,15 @@ test('validates Move role, port, host and same-host redirect policy on clients',
   await v6Client.start()
   await v6Traveller.answered.promise
   expect<string[]>(v6Traveller.seen).toEqual(['opened', 'moved', '1 ada: hi'])
+})
+
+test('counts no failures for players without an address', async () => {
+  const strikes = new ArrivalStrikes(new MemoryLimitStore())
+  for (let count = 0; count < 30; count++) {
+    await strikes.add('')
+    await strikes.add('10.0.0.1')
+  }
+
+  expect(strikes.isBlocked('')).toBe(false)
+  expect(strikes.isBlocked('10.0.0.1')).toBe(true)
 })

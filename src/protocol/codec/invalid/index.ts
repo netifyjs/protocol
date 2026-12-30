@@ -3,6 +3,7 @@ import { DecoderError, type HandlerContext } from '@netifyjs/netify'
 import { Invalid } from '../../../session/event/index.ts'
 import type { Protocol } from '../../base/index.ts'
 import type { InvalidRecorder } from '../recorder/index.ts'
+import { ByteCopy } from '../../../format/bytes/copy/index.ts'
 
 /**
  * Tracks invalid inbound packet counts and applies protocol invalid policies
@@ -66,7 +67,7 @@ export class CodecInvalid {
 
     const count = this.recordHit()
     if (policy.action === 'emit') {
-      emit(Invalid.of(error, bytes.slice(from, to), count))
+      emit(Invalid.of(error, ByteCopy.of(bytes, from, to), count))
     } else if (protocol.resume !== null) {
       emit(Invalid.dropped(error, count))
     }
@@ -108,7 +109,9 @@ export class CodecInvalid {
 
     const count = this.recordHit()
     if (policy.action === 'emit') {
-      context.fireChannelRead(Invalid.of(error, bytes.slice(from, to), count))
+      context.fireChannelRead(
+        Invalid.of(error, ByteCopy.of(bytes, from, to), count),
+      )
     } else if (protocol.resume !== null) {
       context.fireChannelRead(Invalid.dropped(error, count))
     }

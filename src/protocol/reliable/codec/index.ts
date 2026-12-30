@@ -26,6 +26,7 @@ import { LaneError } from '../../../session/resume/error/index.ts'
 import { LaneModes } from '../../../session/resume/lanes/index.ts'
 import type { Protocol } from '../../index.ts'
 import type { PacketLanes } from '../lanes/index.ts'
+import { ByteCopy } from '../../../format/bytes/copy/index.ts'
 
 /**
  * One packet per reliable UDP message, each packet class on its own lane
@@ -286,7 +287,7 @@ export class ReliableCodec
       context.fireChannelRead(
         Arrival.of(
           session,
-          Invalid.of(error, raw.slice(), count),
+          Invalid.of(error, ByteCopy.of(raw), count),
           message.lane,
         ),
       )

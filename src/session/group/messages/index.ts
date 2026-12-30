@@ -54,8 +54,8 @@ export class MessageSender<U = unknown> {
     codec: PacketCodec,
     except: Session<U> | null,
   ): number {
-    const list = this.members.messageSessions()
-    const codecs = this.members.messageCodecList()
+    const list = this.members.listedMessages
+    const codecs = this.members.listedCodecs
     if (list.length === 1 && list[0] === except) return 0
 
     const raw = codec.encodeRaw(packet)
@@ -95,7 +95,7 @@ export class MessageSender<U = unknown> {
     predicate: ((session: Session<U>) => boolean) | null,
   ): number {
     const list = this.members.messageSessions()
-    const codecs = this.members.messageCodecList()
+    const codecs = this.members.listedCodecs
     const guarded = this.members.slow !== null
     const uniform = this.members.uniform
     let raw: Uint8Array | string | null = null

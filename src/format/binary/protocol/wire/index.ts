@@ -20,6 +20,7 @@ import {
 import type { InvalidOptions } from '../../../../protocol/invalid/index.ts'
 import {
   Protocol,
+  type DirectBatch,
   type DirectWriter,
   type Role,
 } from '../../../../protocol/index.ts'
@@ -564,6 +565,51 @@ export class BinaryProtocol extends Protocol implements DirectWriter {
 
     this.measured = null
     return fast(packet as object, target, offset)
+  }
+
+  /**
+   * Finds the packets at the front with a fixed size
+   * @param packets instances being sent
+   */
+  public measureMany(packets: readonly object[]): DirectBatch {
+    let count = 0
+    let room = 0
+    for (const packet of packets) {
+      const size = this.entryOf(packet)?.fixedRoom ?? -1
+      if (size < 0) break
+
+      count += 1
+      room += size
+    }
+
+    return { count, room }
+  }
+
+  /**
+   * Writes measured packets one after another, or -1
+   * @param packets instances being sent
+   * @param count how many to write
+   * @param target where they go
+   * @param offset where the first one starts
+   */
+  public writeMany(
+    packets: readonly object[],
+    count: number,
+    target: Uint8Array,
+    offset: number,
+  ): number {
+    let at = offset
+    for (let index = 0; index < count; index++) {
+      const packet = packets[index]
+      if (packet === undefined) return -1
+
+      const taken = this.entryOf(packet)?.fastWrite?.(packet, target, at) ?? -1
+      if (taken < 0) return -1
+
+      at += taken
+    }
+
+    return at - offset
   }
 
   /**

@@ -36,6 +36,11 @@ export class PacketTally {
   private count: number
 
   /**
+   * Packets looked at since the last report
+   */
+  private sampled: number
+
+  /**
    * Packets measured since the last report
    */
   private measured: number
@@ -94,6 +99,7 @@ export class PacketTally {
     this.isBuiltIn = isBuiltIn
     this.direction = direction
     this.count = 0
+    this.sampled = 0
     this.measured = 0
     this.length = 0
     this.handled = 0
@@ -109,7 +115,7 @@ export class PacketTally {
    * Whether it still wants to see a packet up close
    */
   public get isCurious(): boolean {
-    return this.measured < PacketTally.budget
+    return this.sampled < PacketTally.budget
   }
 
   /**
@@ -125,6 +131,7 @@ export class PacketTally {
    * @param message the packet up close
    */
   public keep(message: ProbedMessage): void {
+    this.sampled += 1
     this.recent.push(message)
     if (this.recent.length > PacketTally.kept) this.recent.shift()
     if (message.bytes === null) return
@@ -181,6 +188,7 @@ export class PacketTally {
     }
 
     this.count = 0
+    this.sampled = 0
     this.measured = 0
     this.handled = 0
     this.time = 0

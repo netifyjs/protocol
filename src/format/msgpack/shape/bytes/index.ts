@@ -6,6 +6,7 @@ import type {
   DiscriminatedVariants,
 } from '../../../../field/discriminated/index.ts'
 import { MessagePackWriter } from '../../writer/index.ts'
+import { ByteCopy } from '../../../bytes/copy/index.ts'
 
 /**
  * Shared byte buffers and low-level MessagePack wire helpers
@@ -356,7 +357,7 @@ export class ShapeBytes {
     size: number,
   ): Uint8Array {
     if (size > ShapeBytes.smallCopy) {
-      return bytes.slice(start, start + size)
+      return ByteCopy.of(bytes, start, start + size)
     }
 
     const copy = new Uint8Array(size)

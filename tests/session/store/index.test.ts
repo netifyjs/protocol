@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, spyOn, test } from 'bun:test'
 import { randomUUID } from 'node:crypto'
 import {
   mkdir,
@@ -66,11 +66,24 @@ test('cleans up files that were left behind', async () => {
   await store.put([], 60_000)
   expect((await readdir(folder)).sort()).toEqual(loose.slice(1).sort())
 
+  await store.put([{ key: 'bob', bytes: Uint8Array.of(1) }], 1)
+  await store.take('ada')
+  expect(await readdir(folder)).toContain('bob.session')
+
+  const later = Date.now() + 61_000
+  const clock = spyOn(Date, 'now').mockReturnValue(later)
+  cleanups.push((): void => {
+    clock.mockRestore()
+  })
+  await store.take('ada')
+  clock.mockRestore()
+  expect(await readdir(folder)).not.toContain('bob.session')
+
   await mkdir(join(folder, 'ada.session', 'deep'), { recursive: true })
   await expect(
     store.put([{ key: 'ada', bytes: Uint8Array.of(1) }], 60_000),
   ).rejects.toThrow()
-  expect((await readdir(folder)).length).toBe(3)
+  expect((await readdir(folder)).length).toBe(2)
 })
 
 test('keeps sessions in Redis under a prefix with an expiry', async () => {

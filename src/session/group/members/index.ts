@@ -339,14 +339,16 @@ export class GroupMembers<U = unknown> implements Iterable<Session<U>> {
   }
 
   /**
-   * Cached codecs aligned with the framed message snapshot
+   * WebSocket sessions as they were last looked up
    */
-  public messageCodecList(): readonly (PacketCodec | null)[] {
-    if (this.messageCodecs === null || this.messagesStale()) {
-      this.syncMessages()
-      this.settled = false
-    }
+  public get listedMessages(): readonly Session<U>[] {
+    return this.messageList ?? []
+  }
 
+  /**
+   * Codec of each listed WebSocket session
+   */
+  public get listedCodecs(): readonly (PacketCodec | null)[] {
     return this.messageCodecs ?? []
   }
 

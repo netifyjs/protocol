@@ -173,6 +173,17 @@ export abstract class PacketCodec<O = unknown>
   }
 
   /**
+   * Stages the front of a batch in one piece and says how many went in
+   * @param channel connection to write onto
+   * @param packets packets in order
+   */
+  public stageMany(channel: Channel, packets: readonly object[]): number {
+    if (this.framed()) return 0
+
+    return CodecOutbound.stageMany(this.direct, channel, packets)
+  }
+
+  /**
    * Versions and features the protocol agrees on first, or null
    */
   public get handshake(): Handshake | null {

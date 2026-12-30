@@ -13,6 +13,7 @@ import type {
   ProbedStats,
 } from '../report/index.ts'
 import { PlayerTally } from '../tally/index.ts'
+import { TickTimes } from '../times/index.ts'
 import { ValueText } from '../value/index.ts'
 
 /**
@@ -63,7 +64,7 @@ export class WorldProbe implements WorldObserver {
   /**
    * How long each tick took in ms
    */
-  private ticks: number[]
+  private readonly times: TickTimes
 
   /**
    * One in how many frames gets read
@@ -110,7 +111,7 @@ export class WorldProbe implements WorldObserver {
     this.ledger = new FrameLedger(world)
     this.close = new FrameLedger(world)
     this.tallies = new Map<Sightline, PlayerTally>()
-    this.ticks = []
+    this.times = new TickTimes()
     this.stride = WorldProbe.strideOf(world.watching)
     this.frames = 0
     this.bytes = 0
@@ -151,7 +152,7 @@ export class WorldProbe implements WorldObserver {
    * @param duration how long it took in ms
    */
   public ticked(duration: number): void {
-    this.ticks.push(duration)
+    this.times.add(duration)
     this.stride = WorldProbe.strideOf(this.frames)
     this.turn += 1
     this.frames = 0
@@ -208,16 +209,16 @@ export class WorldProbe implements WorldObserver {
   public stats(): ProbedStats {
     const now = performance.now()
     const scale = 1000 / Math.max(1, now - this.since)
-    const { ticks, bytes, ledger } = this
+    const { ticks, count } = this.times.take()
+    const { bytes, ledger } = this
     const ratio = ledger.counted === 0 ? 1 : bytes / ledger.counted
-    this.ticks = []
     this.bytes = 0
     this.since = now
     this.tidy()
 
     return {
       ticks,
-      rate: ticks.length * scale,
+      rate: count * scale,
       players: [...this.tallies.values()].map(
         (tally: PlayerTally): ProbedPlayer => tally.take(scale),
       ),
@@ -232,7 +233,8 @@ export class WorldProbe implements WorldObserver {
    * @param entity id of the picked entity, or null
    */
   public live(entity: number | null): ProbedWorld {
-    const sightline = this.picked?.sightline ?? null
+    const picked = this.picked?.sightline ?? null
+    const sightline = picked?.isActive === true ? picked : null
     const spot = sightline?.spot ?? null
     const visible: number[] = []
     for (const entry of sightline?.entries() ?? []) visible.push(entry.id)

@@ -48,6 +48,7 @@ import {
   type Session,
   type TextFrameCodec,
 } from '../../src/index.ts'
+import { Resumed } from '../../src/control/index.ts'
 import { Notes } from '../fixtures/tally/index.ts'
 import { TestPorts } from '../fixtures/ports/index.ts'
 
@@ -1513,6 +1514,30 @@ test('handles handshake decode errors, re-entrant listeners and reconnect failur
     corruptClient.close(5)
   }).toThrow('Close code is invalid')
   expect<number | undefined>(sockets[0]?.closes.length).toBe(2)
+
+  const leaving = ProtocolClient.connect('ws://127.0.0.1:4000', {
+    protocol: BrowserProtocol.json().add<Chat>('chat', Chat),
+    webSocket: factory,
+  })
+  leaving.close(1001, 'bye')
+  expect(sockets.at(-1)?.closes).toEqual([{ code: 4001, reason: 'bye' }])
+
+  const nameless = ProtocolClient.connect('ws://127.0.0.1:4000', {
+    protocol: BrowserProtocol.json().add<Chat>('chat', Chat).resumable(),
+    reconnect: false,
+    webSocket: factory,
+  })
+  const problems: string[] = []
+  nameless.onError((error: Error): void => {
+    problems.push(error.message)
+  })
+  const reply = JsonProtocol.of({ role: 'server' })
+    .resumable()
+    .encode(Resumed.of({ token: '', known: false, marks: [] }))
+  sockets.at(-1)?.triggerOpen()
+  sockets.at(-1)?.triggerMessage(new TextDecoder().decode(reply ?? undefined))
+  expect(problems).toEqual(['Session is lost'])
+  nameless.close()
 
   sockets.length = 0
   let handshakesFired = 0

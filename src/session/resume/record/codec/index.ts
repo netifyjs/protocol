@@ -28,10 +28,16 @@ export class RecordCodec {
   private readonly shape: BrowserBinaryShape<SessionRecord>
 
   /**
+   * Buffer each session is packed in
+   */
+  private readonly writer: BrowserBinaryWriter
+
+  /**
    * Compiles the fields once
    */
   public constructor() {
     this.shape = BrowserBinaryShape.of<SessionRecord>(SessionRecord)
+    this.writer = new BrowserBinaryWriter(RecordCodec.most, 'big')
   }
 
   /**
@@ -47,7 +53,7 @@ export class RecordCodec {
    * @param record the session
    */
   public encode(record: SessionRecord): Uint8Array {
-    const writer = new BrowserBinaryWriter(RecordCodec.most, 'big')
+    const { writer } = this
     writer.start(0)
     writer.uint8(RecordCodec.layout)
     this.shape.write(record, writer)

@@ -9,6 +9,7 @@ import {
 import type { PrefixSize } from '../../../field/text/index.ts'
 import { UuidField } from '../../../field/uuid/index.ts'
 import { DirectBits } from '../shape/direct/bits/index.ts'
+import { ByteCopy } from '../../bytes/copy/index.ts'
 
 /**
  * Reads the fields of one packet straight off its bytes, never past its end
@@ -533,7 +534,9 @@ export class PacketReader {
    */
   public bytes(size: number): Uint8Array {
     const at = this.take(size)
-    if (size > PacketReader.smallCopy) return this.source.slice(at, at + size)
+    if (size > PacketReader.smallCopy) {
+      return ByteCopy.of(this.source, at, at + size)
+    }
 
     const copy = new Uint8Array(size)
 

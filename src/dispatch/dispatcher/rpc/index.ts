@@ -11,6 +11,7 @@ import type { Session } from '../../../session/client/session/index.ts'
 import { EventDispatch } from '../events/index.ts'
 import type { MiddlewareChain } from '../middleware/index.ts'
 import type { RouteTable } from '../routes/index.ts'
+import { ByteCopy } from '../../../format/bytes/copy/index.ts'
 
 /**
  * Decodes inbound RPC requests, invokes matched routes and encodes replies
@@ -280,7 +281,11 @@ export class RpcDispatch {
 
     const count = session.internals.recordInvalid()
     if (policy.action === 'emit') {
-      this.events.emit(context, session, Invalid.of(error, raw.slice(), count))
+      this.events.emit(
+        context,
+        session,
+        Invalid.of(error, ByteCopy.of(raw), count),
+      )
     }
 
     const limit = policy.maxPerSession

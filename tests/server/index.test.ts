@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from 'bun:test'
+import { afterEach, expect, spyOn, test } from 'bun:test'
 import { once } from 'node:events'
 import { connect } from 'node:net'
 import { ReliableBootstrap, ShutdownEvent } from '@netifyjs/netify'
@@ -235,8 +235,28 @@ test('hangs up on clients that never finish the handshake', async () => {
   expect(slow.destroyed).toBe(false)
   expect(lookups.length).toBe(1)
 
+  const stuck = connect(tcp.port, '127.0.0.1')
+  cleanups.push((): void => {
+    stuck.destroy()
+  })
+  stuck.write(client.encode(hello) ?? '')
+  stuck.write(
+    client.encode(Resume.of({ token: 'b'.repeat(22), marks: [] })) ?? '',
+  )
+  await until((): boolean => lookups.length === 2)
+
   lookups[0]?.resolve(null)
   await until((): boolean => server.protocol.resume?.size === 2)
+
+  const later = performance.now() + 31_000
+  const clock = spyOn(performance, 'now').mockReturnValue(later)
+  cleanups.push((): void => {
+    clock.mockRestore()
+  })
+  await once(stuck.resume(), 'close')
+  clock.mockRestore()
+  expect(player.connected).toBe(true)
+
   await expect(
     ProtocolServer.listen({
       protocol: make('server'),

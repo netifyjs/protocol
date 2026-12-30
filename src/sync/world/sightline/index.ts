@@ -161,6 +161,11 @@ export class Sightline {
   private gone: SyncLeave[]
 
   /**
+   * Entities in view that changed this tick
+   */
+  private readonly found: Sight[]
+
+  /**
    * @param world world they look at
    * @param session whose view it is
    * @param protocol protocol that packs the frames
@@ -208,6 +213,7 @@ export class Sightline {
     this.packed = []
     this.before = []
     this.gone = []
+    this.found = []
   }
 
   /**
@@ -350,10 +356,10 @@ export class Sightline {
     session.internals.view(null)
     if (!session.active) return
 
-    const { frame } = this.world
+    const frame = new SyncFrame()
     frame.open()
 
-    const body = frame.seal(FrameStamp.end(this.epoch + 1), null)
+    const body = frame.seal(FrameStamp.end(this.epoch + 1), null).slice()
     this.route.send(State.of({ body }), false)
   }
 
@@ -615,14 +621,41 @@ export class Sightline {
    * Finds the ones in view
    * @param entries entities to look for
    */
-  private pick(entries: readonly WorldEntry[]): Sight[] {
-    const found: Sight[] = []
+  private pick(entries: readonly WorldEntry[]): readonly Sight[] {
+    const { found, list } = this
+    found.length = 0
     for (const entry of entries) {
+      const guess = list[entry.place]
+      if (guess?.entry === entry) {
+        found.push(guess)
+        continue
+      }
+
       const sight = this.sights.get(entry)
-      if (sight !== undefined) found.push(sight)
+      if (sight === undefined) continue
+
+      entry.place = this.placeOf(entry.id)
+      found.push(sight)
     }
 
     return found
+  }
+
+  /**
+   * Finds where an entity is on the list
+   * @param id its number
+   */
+  private placeOf(id: number): number {
+    const { list } = this
+    let low = 0
+    let high = list.length - 1
+    while (low < high) {
+      const middle = (low + high) >> 1
+      if ((list[middle]?.entry.id ?? 0) < id) low = middle + 1
+      else high = middle
+    }
+
+    return low
   }
 
   /**
@@ -684,6 +717,33 @@ export class Sightline {
       behind: tick - (flights.oldest ?? tick),
     })
 
+    this.turn = 0
+
+    const isShown = this.world.observers.size > 0
+    const { filled } = frame
+    const sealed = frame.seal(stamp, loose && reliable ? null : this.base)
+    const body = isShown || !route.isDirect ? sealed.slice() : sealed
+    try {
+      route.send(State.of({ body }), whole)
+    } catch (error) {
+      this.base = null
+      throw error
+    }
+
+    frame.open()
+    if (loose) flights.add(this.load(stamp, now, reliable))
+    else this.pass(stamp)
+
+    if (isShown) this.show(body.subarray(body.length - filled))
+  }
+
+  /**
+   * Takes note of what a frame carries
+   * @param stamp when its values are from
+   * @param now current time in ms
+   * @param reliable whether the transport resends it
+   */
+  private load(stamp: FrameStamp, now: number, reliable: boolean): SyncFlight {
     const flight: SyncFlight = {
       stamp,
       at: now,
@@ -696,28 +756,32 @@ export class Sightline {
     this.packed = []
     this.before = []
     this.gone = []
-    this.turn = 0
+    if (!reliable) return flight
 
-    const { observers } = this.world
-    const { filled } = frame
-    const body = frame.seal(stamp, loose && reliable ? null : this.base)
-    try {
-      route.send(State.of({ body }), whole)
-    } catch (error) {
-      this.lose(flight)
-      this.base = null
-      throw error
+    for (const sight of flight.sights) sight.coming = sight.known < 0
+    return flight
+  }
+
+  /**
+   * Settles a frame that can't get lost
+   * @param stamp when its values are from
+   */
+  private pass(stamp: FrameStamp): void {
+    this.base = stamp
+    this.settle(stamp, this.gone)
+    this.gone.length = 0
+  }
+
+  /**
+   * Forgets what the client knows about by now
+   * @param stamp stamp of the frame that told it
+   * @param leaves entities it told the client to forget
+   */
+  private settle(stamp: FrameStamp, leaves: readonly SyncLeave[]): void {
+    this.settled = Math.max(this.settled, stamp.turn)
+    for (const leave of leaves) {
+      if (this.leaves.get(leave.id) === leave) this.leaves.delete(leave.id)
     }
-
-    frame.open()
-    if (loose) flights.add(flight)
-    else this.land(flight)
-
-    if (loose && reliable) {
-      for (const sight of flight.sights) sight.coming = sight.known < 0
-    }
-
-    if (observers.size > 0) this.show(body.subarray(body.length - filled))
   }
 
   /**
@@ -759,10 +823,7 @@ export class Sightline {
       }
     }
 
-    this.settled = Math.max(this.settled, stamp.turn)
-    for (const leave of flight.leaves) {
-      if (this.leaves.get(leave.id) === leave) this.leaves.delete(leave.id)
-    }
+    this.settle(stamp, flight.leaves)
   }
 
   /**

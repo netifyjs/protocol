@@ -1,4 +1,5 @@
 import { Runtime, type RuntimeBytes } from '@netifyjs/netify'
+import { ByteCopy } from '../../../format/bytes/copy/index.ts'
 
 /**
  * Packs and decodes length-prefixed cross-shard room broadcast frames
@@ -149,7 +150,7 @@ export class RoomFrame {
     if (room === this.lastRemoteRoom && this.lastRemoteBytes !== null) return
 
     this.lastRemoteRoom = room
-    this.lastRemoteBytes = payload.slice(4, bodyStart)
+    this.lastRemoteBytes = ByteCopy.of(payload, 4, bodyStart)
   }
 
   /**

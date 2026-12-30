@@ -51,9 +51,9 @@ export class SocketLink implements ClientLink {
   private static readonly openState: number = 1
 
   /**
-   * Lowest close code a page can send besides 1000
+   * How far a code moves to land in the private range
    */
-  private static readonly lowestCode: number = 3000
+  private static readonly shift: number = 3000
 
   /**
    * Turns packets into messages
@@ -156,7 +156,7 @@ export class SocketLink implements ClientLink {
    * @param reason text for the server
    */
   public close(code?: number, reason?: string): void {
-    this.hangUp(SocketLink.allowed(code), reason)
+    this.hangUp(code, reason)
   }
 
   /**
@@ -183,8 +183,9 @@ export class SocketLink implements ClientLink {
    * @param code WebSocket close code
    */
   private static allowed(code?: number): number | undefined {
-    if (code === undefined || code === 1000) return code
-    return code < SocketLink.lowestCode ? code + SocketLink.lowestCode : code
+    if (code === undefined || code <= 1000 || code >= 2000) return code
+
+    return code + SocketLink.shift
   }
 
   /**
@@ -193,9 +194,10 @@ export class SocketLink implements ClientLink {
    * @param reason text for the server
    */
   private hangUp(code?: number, reason?: string): void {
-    if (code === undefined) this.socket.close()
-    else if (reason === undefined) this.socket.close(code)
-    else this.socket.close(code, reason)
+    const allowed = SocketLink.allowed(code)
+    if (allowed === undefined) this.socket.close()
+    else if (reason === undefined) this.socket.close(allowed)
+    else this.socket.close(allowed, reason)
   }
 
   /**

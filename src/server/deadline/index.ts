@@ -16,6 +16,11 @@ export class HandshakeDeadline {
   private static readonly gap: number = 1000
 
   /**
+   * Extra time in ms for looking up a session
+   */
+  private static readonly patience: number = 30_000
+
+  /**
    * Milliseconds a handshake may take
    */
   private readonly timeout: number
@@ -84,7 +89,8 @@ export class HandshakeDeadline {
       const { waiting, internals } = session
       const isOpen = session.active && !internals.refused
       const isDone = !waiting && !internals.settling
-      if (isOpen && !isDone && (until > now || internals.searching)) continue
+      const extra = internals.searching ? HandshakeDeadline.patience : 0
+      if (isOpen && !isDone && until + extra > now) continue
 
       this.waiting.delete(session)
       if (isOpen && !isDone) HandshakeDeadline.hangUp(session)

@@ -84,9 +84,9 @@ export class RedisSessionStore implements SessionStore {
           .map(({ key, bytes }: StoredSession): Promise<unknown> =>
             this.redis.send('SET', [
               this.prefix + key,
-              Buffer.from(
+              RedisSessionStore.text(
                 this.signer?.sign(key, bytes, timeout) ?? bytes,
-              ).toString('base64'),
+              ),
               'PX',
               String(timeout),
             ]),
@@ -105,5 +105,14 @@ export class RedisSessionStore implements SessionStore {
 
     const bytes = Buffer.from(value, 'base64')
     return this.signer === null ? bytes : this.signer.open(key, bytes)
+  }
+
+  /**
+   * Turns bytes into text Redis can keep
+   * @param bytes the packed session
+   */
+  private static text(bytes: Uint8Array): string {
+    const { buffer, byteOffset, byteLength } = bytes
+    return Buffer.from(buffer, byteOffset, byteLength).toString('base64')
   }
 }

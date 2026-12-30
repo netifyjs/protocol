@@ -60,7 +60,7 @@ export class SessionSigner {
    */
   public sign(key: string, bytes: Uint8Array, timeout: number): Uint8Array {
     const { size, head } = SessionSigner
-    const signed = Buffer.alloc(head + bytes.length)
+    const signed = Buffer.allocUnsafeSlow(head + bytes.length)
     signed.writeDoubleBE(Date.now() + timeout, size)
     signed.set(bytes, head)
     signed.set(this.digest(key, signed.subarray(size)))
@@ -84,7 +84,7 @@ export class SessionSigner {
     if (!isGenuine) throw new Error('Session signature does not match')
 
     const until = body.readDoubleBE(size)
-    return Date.now() > until + drift ? null : body.subarray(head)
+    return Date.now() <= until + drift ? body.subarray(head) : null
   }
 
   /**

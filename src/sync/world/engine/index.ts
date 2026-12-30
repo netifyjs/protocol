@@ -319,9 +319,9 @@ export class WorldEngine {
     this.settle(tick)
     if (this.viewers.size > 0) this.sweep(tick)
 
-    for (const [session, viewer] of this.viewers) {
+    for (const viewer of this.viewers.values()) {
       if (!viewer.isActive) {
-        this.viewers.delete(session)
+        this.viewers.delete(viewer.session)
         continue
       }
 
@@ -340,7 +340,7 @@ export class WorldEngine {
       this.watched = 0
     }
 
-    for (const listener of this.listeners) listener(this.elapsed)
+    this.announce()
 
     const [failure] = this.failures.splice(0)
     if (failure !== undefined) {
@@ -364,6 +364,19 @@ export class WorldEngine {
     for (const observer of this.observers) {
       try {
         observer.ticked(duration)
+      } catch (error) {
+        this.fail(error)
+      }
+    }
+  }
+
+  /**
+   * Tells listeners the world time
+   */
+  private announce(): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(this.elapsed)
       } catch (error) {
         this.fail(error)
       }

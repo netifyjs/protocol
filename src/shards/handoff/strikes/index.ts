@@ -55,6 +55,8 @@ export class ArrivalStrikes {
    * @param address where the player connected from
    */
   public async add(address: string): Promise<void> {
+    if (address === '') return
+
     const key = MemoryLimitStore.sourceKey(address)
     const { limit, window } = ArrivalStrikes
     if (await this.store.take(key, limit, window)) return

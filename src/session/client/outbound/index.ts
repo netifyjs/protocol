@@ -90,9 +90,11 @@ export class SessionOutbound {
    */
   public sendMany(packets: readonly object[]): void {
     const codec = this.resolveDirectCodec()
+    const staged = codec?.stageMany(this.channel, packets) ?? 0
     let allDirect = codec !== null
 
-    for (const packet of packets) {
+    for (let index = staged; index < packets.length; index++) {
+      const packet = packets[index]
       if (codec?.stageDirect(this.channel, packet) === true) continue
 
       allDirect = false

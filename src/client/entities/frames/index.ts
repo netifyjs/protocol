@@ -113,7 +113,8 @@ export class SeenFrames implements KnownStamps {
       if (number <= 0) break
 
       const stamp = this.find(number)
-      if (stamp === null || stamp.tick < floor) continue
+      if (stamp === null) continue
+      if (stamp.tick < floor) break
 
       bits[back >> 3] = (bits[back >> 3] ?? 0) | (1 << (back & 7))
       size = (back >> 3) + 1

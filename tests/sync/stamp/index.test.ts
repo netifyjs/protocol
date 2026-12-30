@@ -105,3 +105,14 @@ test('takes a few bytes once the client has a frame', () => {
   expect(next.length).toBe(2)
   expect(unpack(next, frames)).toEqual(at(72_001, 0, 9_000))
 })
+
+test('refuses an input number past the largest whole one', () => {
+  const frames = new SeenFrames()
+  const values = { epoch: 1, tick: 1, time: 50, frame: 0, behind: 0 }
+  frames.follow(FrameStamp.of({ ...values, turn: Number.MAX_SAFE_INTEGER }))
+  const bytes = pack(
+    FrameStamp.of({ ...values, tick: 2, turn: 1 }),
+    FrameStamp.of({ ...values, turn: 0 }),
+  )
+  expect((): unknown => unpack(bytes, frames)).toThrow('stamp is invalid')
+})

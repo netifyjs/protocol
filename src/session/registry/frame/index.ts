@@ -10,6 +10,7 @@ import { PacketCodec } from '../../../protocol/codec/index.ts'
 import type { Session } from '../../client/index.ts'
 import type { Protocol } from '../../../protocol/index.ts'
 import { ReliableCodec } from '../../../protocol/reliable/index.ts'
+import { ByteCopy } from '../../../format/bytes/copy/index.ts'
 
 /**
  * Packs, decodes and delivers length-prefixed cross-shard direct packet frames
@@ -250,7 +251,7 @@ export class RegistryFrame {
     if (id === this.lastRemoteId && this.lastRemoteBytes !== null) return
 
     this.lastRemoteId = id
-    this.lastRemoteBytes = payload.slice(4, bodyStart)
+    this.lastRemoteBytes = ByteCopy.of(payload, 4, bodyStart)
   }
 
   /**

@@ -1,5 +1,6 @@
 import { FieldType } from '../base/index.ts'
 import type { Rule } from '../rule/index.ts'
+import { ByteCopy } from '../../format/bytes/copy/index.ts'
 
 /**
  * A field with a value to fall back on
@@ -61,7 +62,7 @@ export class FallbackField<T> extends FieldType<T> {
    */
   private static copy(value: unknown): unknown {
     if (typeof value !== 'object' || value === null) return value
-    if (value instanceof Uint8Array) return value.slice()
+    if (value instanceof Uint8Array) return ByteCopy.of(value)
     if (value instanceof Date) return new Date(value.getTime())
     if (Array.isArray(value)) {
       return (value as readonly unknown[]).map((item: unknown): unknown =>

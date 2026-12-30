@@ -177,6 +177,15 @@ export class EntityStore {
    * @param reason why the entities went away
    */
   public clear(reason: LeaveReason): void {
+    this.wipe(reason)
+    this.report()
+  }
+
+  /**
+   * Forgets everything and leaves the news for later
+   * @param reason why the entities went away
+   */
+  private wipe(reason: LeaveReason): void {
     for (const entity of this.entities.values()) {
       this.news.push({ entity, fields: null, reason })
     }
@@ -188,7 +197,6 @@ export class EntityStore {
     this.starts += 1
     this.newest = 0
     this.floor = 0
-    this.report()
   }
 
   /**
@@ -229,11 +237,10 @@ export class EntityStore {
     if (stamp.epoch < this.epoch) return false
 
     if (stamp.epoch > this.epoch) {
-      this.clear('hidden')
       this.epoch = stamp.epoch
+      this.wipe('hidden')
     }
 
-    if (stamp.frame === 0) this.frames.follow(stamp)
     return stamp.tick >= this.floor
   }
 
@@ -243,6 +250,8 @@ export class EntityStore {
    */
   private settle(stamp: FrameStamp): void {
     if (stamp.frame > 0) this.frames.add(stamp)
+    else this.frames.follow(stamp)
+
     if (stamp.tick >= this.newest) this.clock = stamp.time
 
     this.newest = Math.max(this.newest, stamp.tick)
@@ -281,17 +290,17 @@ export class EntityStore {
     const kind = this.kinds.find(this.reader.varUint())
     if (kind === null) throw new DecoderError('Entity is unknown')
 
-    const values = kind.readAll(this.reader)
     const shadow = this.shadows.get(id)
     if (shadow !== undefined) {
       if (shadow.kind !== kind) {
         throw new DecoderError('Entity changed its class')
       }
 
-      this.merge(shadow, values, tick)
+      this.merge(shadow, tick)
       return
     }
 
+    const values = kind.readAll(this.reader)
     if ((this.graves.get(id)?.tick ?? 0) > tick) return
 
     const entity = EntityStore.build(kind, values)
@@ -343,30 +352,28 @@ export class EntityStore {
   /**
    * Brings a known entity up to date from a full copy
    * @param shadow the entity
-   * @param values values in wire order
    * @param tick tick they're from
    */
-  private merge(
-    shadow: EntityShadow,
-    values: readonly unknown[],
-    tick: number,
-  ): void {
+  private merge(shadow: EntityShadow, tick: number): void {
     const { entity, kind, ticks } = shadow
-    const fields = new Set<string>()
+    const fields = this.listeners.hearsChanges(kind.type)
+      ? new Set<string>()
+      : null
+
     for (let index = 0; index < ticks.length; index++) {
+      const value = kind.readOne(index, this.reader)
       if (tick <= (ticks[index] ?? 0)) continue
 
       const slot = entity.sync.layout.slots[index]
-      const value = values[index]
       ticks[index] = tick
       if (slot?.equal(entity.sync.values[index], value) !== false) continue
 
       entity.sync.values[index] = value
-      fields.add(slot.name)
+      fields?.add(slot.name)
     }
 
     shadow.tick = Math.max(shadow.tick, tick)
-    if (fields.size > 0 && this.listeners.hearsChanges(kind.type)) {
+    if (fields !== null && fields.size > 0) {
       this.news.push({ entity, fields, reason: null })
     }
   }

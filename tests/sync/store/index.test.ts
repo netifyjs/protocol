@@ -141,3 +141,27 @@ test('starts over with each new view', () => {
   expect(store.entities.size).toBe(0)
   expect(news).toEqual(['enter', 'hidden'])
 })
+
+test('tells of a new view once its first frame is read', () => {
+  const { store, news } = open()
+  store.apply(frame(9, 0, ...full(1, 1)))
+  const next = FrameStamp.of({
+    epoch: 2,
+    tick: 10,
+    time: 500,
+    turn: 0,
+    frame: 10,
+    behind: 0,
+  })
+  let size = 0
+  store.listeners.onLeave(Crate, (): void => {
+    size = store.entities.size
+    throw new Error('Listener is broken')
+  })
+  expect((): unknown => store.apply(stamped(next, ...full(2, 2)))).toThrow(
+    'Listener is broken',
+  )
+  expect(news).toEqual(['enter', 'hidden'])
+  expect(size).toBe(1)
+  expect(store.entities.get(5)?.toJSON()).toEqual({ id: 5, a: 2, b: 2 })
+})

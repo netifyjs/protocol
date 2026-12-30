@@ -215,6 +215,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
       return isChosen
     })
 
+    if (chosen.size === 0) return
     this.show(payload, chosen.size, (session: Session): boolean =>
       chosen.has(session),
     )
@@ -271,7 +272,7 @@ export class PacketGroup<U = unknown> implements Iterable<Session<U>> {
     if (members.streamCount > 0) count += this.streams.send(payload, except)
     if (members.messageCount > 0) count += this.messages.send(payload, except)
     if (members.peerCount > 0) count += this.peers.send(payload, except)
-    if (this.protocol.watchers !== null) {
+    if (count > 0 && this.protocol.watchers !== null) {
       this.show(
         payload,
         count,

@@ -98,6 +98,9 @@ export class ServerProbe<U = unknown> implements PacketWatcher {
   public end(): void {
     this.protocol.unwatch(this)
     this.dispatcher.unuse(this.middleware)
+    this.pick(null)
+    this.received.clear()
+    this.delivered.clear()
   }
 
   /**

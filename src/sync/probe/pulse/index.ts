@@ -1,5 +1,6 @@
 import type { WorldObserver } from '../../world/observer/index.ts'
 import type { Sightline } from '../../world/sightline/index.ts'
+import { TickTimes } from '../times/index.ts'
 
 /**
  * What a world did in a second
@@ -34,7 +35,7 @@ export class WorldPulse implements WorldObserver {
   /**
    * How long each tick took in ms
    */
-  private ticks: number[]
+  private readonly times: TickTimes
 
   /**
    * Bytes since the last report
@@ -51,7 +52,7 @@ export class WorldPulse implements WorldObserver {
    */
   public constructor(observers: Set<WorldObserver>) {
     this.observers = observers
-    this.ticks = []
+    this.times = new TickTimes()
     this.bytes = 0
     this.since = performance.now()
     observers.add(this)
@@ -69,7 +70,7 @@ export class WorldPulse implements WorldObserver {
    * @param duration how long it took in ms
    */
   public ticked(duration: number): void {
-    this.ticks.push(duration)
+    this.times.add(duration)
   }
 
   /**
@@ -87,11 +88,11 @@ export class WorldPulse implements WorldObserver {
   public take(): ProbedPulse {
     const now = performance.now()
     const scale = 1000 / Math.max(1, now - this.since)
-    const { ticks, bytes } = this
-    this.ticks = []
+    const { ticks, count } = this.times.take()
+    const { bytes } = this
     this.bytes = 0
     this.since = now
 
-    return { ticks, rate: ticks.length * scale, bytes: bytes * scale }
+    return { ticks, rate: count * scale, bytes: bytes * scale }
   }
 }

@@ -1,3 +1,4 @@
+export { ByteCopy } from './copy/index.ts'
 export { BinaryFieldDecoders } from './decoders/index.ts'
 export { BinaryFieldEncoders } from './encoders/index.ts'
 export { BinaryFieldInspector } from './inspect/index.ts'

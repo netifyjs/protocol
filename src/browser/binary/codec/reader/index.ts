@@ -3,6 +3,7 @@ import { DecoderError } from '@netifyjs/netify/errors'
 import type { PrefixSize } from '../../../../field/text/index.ts'
 import { UuidField } from '../../../../field/uuid/index.ts'
 import type { BrowserEndian } from '../../../terms/endian/index.ts'
+import { ByteCopy } from '../../../../format/bytes/copy/index.ts'
 
 /**
  * Reads binary packet fields off a byte array using standard Web APIs
@@ -542,7 +543,7 @@ export class BrowserBinaryReader {
    */
   public bytes(size: number): Uint8Array {
     const at = this.take(size)
-    return this.source.slice(at, at + size)
+    return ByteCopy.of(this.source, at, at + size)
   }
 
   /**

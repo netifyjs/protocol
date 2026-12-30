@@ -111,7 +111,7 @@ export class ResumeLog {
   /**
    * Kept packets, oldest first
    */
-  protected frames: ResumeFrame[]
+  protected frames: (ResumeFrame | undefined)[]
 
   /**
    * Where the oldest kept packet sits
@@ -475,6 +475,7 @@ export class ResumeLog {
     const frame = this.frames[this.head]
     if (frame === undefined) return null
 
+    this.frames[this.head] = undefined
     this.head += 1
     this.bytes -= frame.data.length
     if (this.head === this.frames.length) {

@@ -11,6 +11,16 @@ import type { SessionRecord } from '../record/session/index.ts'
  */
 export class SavedLog extends ResumeLog {
   /**
+   * Packs text packets
+   */
+  private static readonly encoder: TextEncoder = new TextEncoder()
+
+  /**
+   * Reads them back
+   */
+  private static readonly decoder: TextDecoder = new TextDecoder()
+
+  /**
    * How far each lane got
    */
   public laneRecords(): LaneRecord[] {
@@ -30,11 +40,10 @@ export class SavedLog extends ResumeLog {
    * Packets the client may have missed
    */
   public frameRecords(): FrameRecord[] {
-    const encoder = new TextEncoder()
     return this.missing([]).map((frame: ResumeFrame): FrameRecord => {
       const { lane, number, data } = frame
       const text = typeof data === 'string'
-      const body = text ? encoder.encode(data) : data
+      const body = text ? SavedLog.encoder.encode(data) : data
       return FrameRecord.of({ lane, number, text, body })
     })
   }
@@ -58,9 +67,8 @@ export class SavedLog extends ResumeLog {
       })
     }
 
-    const decoder = new TextDecoder()
     for (const { lane, number, text, body } of record.frames) {
-      const data = text ? decoder.decode(body) : body
+      const data = text ? SavedLog.decoder.decode(body) : body
       this.frames.push({ lane, number, data })
       this.bytes += data.length
     }

@@ -15,6 +15,7 @@ import { SavedLog } from '../saved/index.ts'
 import type { ResumeSeat } from '../seat/index.ts'
 import type { SharedPayload } from '../shared/index.ts'
 import type { ResumeTerms } from '../terms/index.ts'
+import { ByteCopy } from '../../../format/bytes/copy/index.ts'
 
 /**
  * Carries a session from one connection to the next
@@ -415,7 +416,7 @@ export class ResumeCarrier implements SessionLink {
    * @param bytes encoded packet
    */
   public static own(bytes: Uint8Array): Uint8Array {
-    return bytes.length === bytes.buffer.byteLength ? bytes : bytes.slice()
+    return bytes.length === bytes.buffer.byteLength ? bytes : ByteCopy.of(bytes)
   }
 
   /**

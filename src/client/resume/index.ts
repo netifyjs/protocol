@@ -80,6 +80,7 @@ export class ClientResume {
    * @param reply the server's answer
    */
   public settle(link: ClientLink, reply: Resumed): ResumeOutcome {
+    if (reply.token === '') return 'broken'
     if (reply.known) return this.pickUp(link, reply)
 
     const lost = this.isOpen

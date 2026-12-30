@@ -783,6 +783,61 @@ test('one bad callback leaves everyone else in step', async () => {
   )
 })
 
+test('a view can end halfway through the tick of another', async () => {
+  const { world, port, lobby } = await stage('tcp', build('binary', 'server'))
+  for (let index = 0; index < 3000; index++) {
+    world.add<Player>(new Player({ name: String(index), x: 0, y: 0 }))
+  }
+
+  const stays = await join('tcp', port, build('binary', 'client'))
+  const leaves = await join('tcp', port, build('binary', 'client'))
+  await until((): boolean => lobby.sessions.length === 2)
+  const errors: Error[] = []
+  stays.onError((error: Error): void => {
+    errors.push(error)
+  })
+
+  const { observers } = world.internals
+  observers.add({
+    ticked: (): void => undefined,
+    sent: (): void => {
+      const [, other] = lobby.sessions
+      if (other !== undefined) world.unwatch(other)
+    },
+  })
+  await until((): boolean => {
+    world.tick()
+    return stays.entities.size === 3000 || errors.length > 0
+  })
+  expect(errors).toEqual([])
+  expect(leaves.entities.size).toBe(0)
+})
+
+test('reports a broken tick once and tells every listener', () => {
+  const world = SyncWorld.of(build('binary', 'server'), {
+    at: (entity: AnyEntity): Player | null =>
+      entity instanceof Player ? entity : null,
+  })
+  const heard: string[] = []
+  const off = world.onTick((): void => {
+    throw new Error('Listener is broken')
+  })
+  world.onTick((): void => {
+    heard.push('tick')
+  })
+  world.internals.fail(new Error('Observer is broken'))
+  expect((): void => {
+    world.tick()
+  }).toThrow('Tick failed')
+
+  off()
+  world.tick()
+  expect(heard).toEqual(['tick', 'tick'])
+  expect((): void => {
+    world.internals.grid?.scan({ x: Number.NaN, y: 0 }, 10, 11)
+  }).toThrow('Position is invalid')
+})
+
 test('leaves the old world as soon as a player looks at another', async () => {
   const protocol = build('binary', 'server')
   const { world, lobby, port } = await stage('tcp', protocol)

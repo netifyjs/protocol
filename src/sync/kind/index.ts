@@ -1,6 +1,10 @@
 import { DecoderError } from '@netifyjs/netify/errors'
 
 import { BrowserBinaryShape } from '../../browser/binary/codec/shape/index.ts'
+import type { FieldKind, FieldType } from '../../field/base/index.ts'
+import { FallbackField } from '../../field/fallback/index.ts'
+import { OptionalField } from '../../field/optional/index.ts'
+import { BinaryFieldEncoders } from '../../format/bytes/encoders/index.ts'
 import { BinaryFieldInspector } from '../../format/bytes/inspect/index.ts'
 import type { Read } from '../../format/bytes/read/index.ts'
 import type { ByteReader } from '../../format/bytes/reader/index.ts'
@@ -9,7 +13,7 @@ import type { BinaryUnit } from '../../format/bytes/unit/index.ts'
 import type { Write } from '../../format/bytes/write/index.ts'
 import type { ByteWriter } from '../../format/bytes/writer/index.ts'
 import { BinaryFieldWriters } from '../../format/bytes/writers/index.ts'
-import type { SchemaType } from '../../schema/index.ts'
+import type { SchemaEntry, SchemaType } from '../../schema/index.ts'
 import type { AnyEntity } from '../any/index.ts'
 import type { EntityType } from '../entity/index.ts'
 import type { EntityRecord } from '../record/index.ts'
@@ -19,6 +23,30 @@ import type { EntityRecord } from '../record/index.ts'
  * @class
  */
 export class EntityKind {
+  /**
+   * Fields whose values can't change once they're set
+   */
+  private static readonly fixed: ReadonlySet<FieldKind> = new Set<FieldKind>([
+    'boolean',
+    'choice',
+    'float32',
+    'float64',
+    'int8',
+    'int16',
+    'int32',
+    'int64',
+    'literal',
+    'quantized',
+    'string',
+    'uint8',
+    'uint16',
+    'uint32',
+    'uint64',
+    'uuid',
+    'varint',
+    'varuint',
+  ])
+
   /**
    * Number on the wire
    */
@@ -63,8 +91,10 @@ export class EntityKind {
     this.reads = entries.map((entry): Read =>
       BinaryFieldReaders.compile(entry.field, resolve),
     )
-    this.writes = entries.map((entry): Write =>
-      BinaryFieldWriters.compile(entry.field, resolve),
+    this.writes = entries.map(({ field }: SchemaEntry): Write =>
+      EntityKind.isFixed(field)
+        ? BinaryFieldEncoders.plain(field, resolve)
+        : BinaryFieldWriters.compile(field, resolve),
     )
   }
 
@@ -158,6 +188,25 @@ export class EntityKind {
     }
 
     return this.type.from(input)
+  }
+
+  /**
+   * Whether a field's value stays as it was checked
+   * @param field the field
+   */
+  private static isFixed(field: FieldType<unknown>): boolean {
+    if (field instanceof OptionalField || FallbackField.is(field)) {
+      return EntityKind.isFixed(field.inner as FieldType<unknown>)
+    }
+
+    return EntityKind.fixed.has(field.kind)
+  }
+
+  /**
+   * Mask with every field in it
+   */
+  public get whole(): number {
+    return (2 ** this.reads.length - 1) | 0
   }
 
   /**

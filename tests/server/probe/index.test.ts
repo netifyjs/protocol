@@ -9,6 +9,7 @@ import {
   PacketDispatcher,
   ProtocolClient,
   ProtocolServer,
+  ProtocolTest,
   on,
   when,
   type PacketGroup,
@@ -17,6 +18,7 @@ import {
   type Role,
   type Session,
 } from '../../../src/index.ts'
+import { ServerProbe } from '../../../src/server/probe/index.ts'
 
 const cleanups: (() => Promise<void> | void)[] = []
 
@@ -90,6 +92,20 @@ class Chat {
       (one: Session): boolean => one === session,
     )
     session.send(Heard.of({ text: 'ok' }))
+  }
+}
+
+/**
+ * Hears players out
+ * @class
+ */
+class Listener {
+  /**
+   * Hears one thing
+   */
+  @on(Say)
+  public say(): void {
+    return
   }
 }
 
@@ -192,6 +208,27 @@ test('counts what goes in and out and keeps the latest', async () => {
 
   probe.end()
   expect(protocol.watchers).toBeNull()
+})
+
+test('looks closely at a few packets it can only read', () => {
+  const add = (role: Role): Protocol =>
+    BinaryProtocol.of({ role, length: 2, opcode: 1 }).add<Say>(1, Say, 'client')
+  const protocol = add('server')
+  const dispatcher = PacketDispatcher.of().add<Listener>(new Listener())
+  const client = ProtocolTest.open({
+    protocol,
+    dispatcher,
+    client: add('client'),
+  })
+  const probe = new ServerProbe(protocol, dispatcher, (): null => null)
+  for (let count = 0; count < 30; count++) client.send(Say.of({ text: 'hi' }))
+
+  expect(find(probe.packets('Say'), 'Say')?.recent).toHaveLength(20)
+  client.send(Say.of({ text: 'hi' }))
+  expect(find(probe.packets('Say'), 'Say')?.recent).toHaveLength(21)
+
+  probe.end()
+  expect(probe.packets()).toEqual([])
 })
 
 test('knows the session behind each connection and what to call it', async () => {

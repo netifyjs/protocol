@@ -54,7 +54,7 @@ export class SyncFrame extends SyncArena {
   }
 
   /**
-   * Puts a stamp in front and copies it all out
+   * Puts a stamp in front
    * @param stamp when the changes are from
    * @param base stamp the client can measure it from, or null
    */
@@ -64,7 +64,7 @@ export class SyncFrame extends SyncArena {
 
     const start = FrameStamp.most - (this.length - end)
     this.buffer.copyWithin(start, end, this.length)
-    return this.buffer.slice(start, end)
+    return this.buffer.subarray(start, end)
   }
 
   /**

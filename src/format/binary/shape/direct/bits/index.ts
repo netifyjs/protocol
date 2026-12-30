@@ -4,6 +4,7 @@ import type {
   NumberField,
   NumberKind,
 } from '../../../../../field/number/index.ts'
+import { ByteCopy } from '../../../../bytes/copy/index.ts'
 
 /**
  * Low-level byte emission and runtime scratch helpers for compiled shapes
@@ -96,7 +97,9 @@ export class DirectBits {
     start: number,
     size: number,
   ): Uint8Array {
-    if (size > DirectBits.smallCopy) return bytes.slice(start, start + size)
+    if (size > DirectBits.smallCopy) {
+      return ByteCopy.of(bytes, start, start + size)
+    }
 
     const copy = new Uint8Array(size)
     ByteBuf.copyBytes(bytes, start, copy, 0, size)

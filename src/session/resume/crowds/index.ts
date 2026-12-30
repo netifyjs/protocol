@@ -60,12 +60,16 @@ export class ResumeCrowds {
    * @param address where another one drops
    */
   public least(address: string): ResumeCarrier | null {
-    const crowd = [...(this.crowds.get(address) ?? [])]
-    if (crowd.length < this.limit) return null
+    const crowd = this.crowds.get(address)
+    if (crowd === undefined || crowd.size < this.limit) return null
 
-    const guest = crowd.find(
-      (carrier: ResumeCarrier): boolean => carrier.session.user === null,
-    )
-    return guest ?? crowd[0] ?? null
+    let oldest: ResumeCarrier | null = null
+    for (const carrier of crowd) {
+      if (carrier.session.user === null) return carrier
+
+      oldest ??= carrier
+    }
+
+    return oldest
   }
 }
