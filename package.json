@@ -1,7 +1,7 @@
 {
   "name": "@netifyjs/protocol",
   "description": "Packets, codecs and dispatch for writing your own game protocol on Netify",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "type": "module",
   "exports": {
     ".": {
