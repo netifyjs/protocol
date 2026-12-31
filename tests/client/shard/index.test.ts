@@ -16,14 +16,14 @@ const target = (
 
 test('keeps a login for the same host and drops it for another', () => {
   const plain = target(['wss:'])
-  expect(plain.resolve('ws://ada:pw@a.test:1/?room=1#x', '', 2)).toBe(
-    'ws://ada:pw@a.test:2/?room=1',
+  expect(plain.resolve('ws://ben:pw@a.test:1/?room=1#x', '', 2)).toBe(
+    'ws://ben:pw@a.test:2/?room=1',
   )
-  expect(plain.resolve('ws://ada:pw@a.test:1/?room=1', 'b.test', 2)).toBe(
+  expect(plain.resolve('ws://ben:pw@a.test:1/?room=1', 'b.test', 2)).toBe(
     'ws://b.test:2/?room=1',
   )
 
-  const custom = target(['wss:'], () => 'ws://eve:pw@b.test:2/')
+  const custom = target(['wss:'], () => 'ws://pat:pw@b.test:2/')
   expect(() => custom.resolve('ws://a.test:1', '', 2)).toThrow(
     'Shard URL is invalid',
   )

@@ -173,13 +173,13 @@ const line = (text: string): Uint8Array => wire(Chat.of({ room: 1, text }))
 test('lets each session send a set number of packets in each window', async (): Promise<void> => {
   const room = new Room()
   const dispatcher = PacketDispatcher.of().add<Room>(room)
-  const ada = EmbeddedChannel.of(protocol.codec(), dispatcher)
+  const ben = EmbeddedChannel.of(protocol.codec(), dispatcher)
   const bo = EmbeddedChannel.of(protocol.codec(), dispatcher)
 
-  ada.writeInbound(line('a1'), line('a2'), line('a3'))
+  ben.writeInbound(line('a1'), line('a2'), line('a3'))
   bo.writeInbound(line('b1'))
   await Bun.sleep(120)
-  ada.writeInbound(line('a4'), line('a5'))
+  ben.writeInbound(line('a4'), line('a5'))
 
   expect<string[]>(room.heard).toEqual(['a1', 'a2', 'b1', 'a4'])
   expect<string[]>(room.refused).toEqual([
@@ -197,26 +197,26 @@ test('runs your own checks and keyed limits from any store in order', async (): 
 
   channel.writeInbound(
     line('early'),
-    wire(Login.of({ name: 'ada' })),
+    wire(Login.of({ name: 'ben' })),
     line('x'),
     line('y'),
     line('z'),
   )
   while (lounge.heard.length + lounge.refused.length < 4) await channel.settle()
 
-  expect<string[]>(lounge.heard).toEqual(['ada x', 'ada y'])
+  expect<string[]>(lounge.heard).toEqual(['ben x', 'ben y'])
   expect<string[]>(lounge.refused).toEqual([
     'early Login is needed',
     'z Rate is limited',
   ])
   expect<string[]>(store.keys).toEqual([
-    'Lounge.chat:ada',
-    'Lounge.chat:ada',
-    'Lounge.chat:ada',
+    'Lounge.chat:ben',
+    'Lounge.chat:ben',
+    'Lounge.chat:ben',
   ])
 
   const memory = new MemoryLimitStore()
-  const takes = [1, 2, 3].map((): boolean => memory.take('ada', 2, 1000))
+  const takes = [1, 2, 3].map((): boolean => memory.take('ben', 2, 1000))
   expect<boolean[]>(takes).toEqual([true, true, false])
   expect<boolean>(memory.take('bo', 2, 1000)).toBe(true)
 
@@ -263,10 +263,10 @@ test('counts across nodes with RedisLimitStore and falls back on errors', async 
     redis: fakeRedis,
     prefix: 'app:limit',
   })
-  expect<boolean>(await distributed.take('ada', 5, 1000)).toBe(true)
+  expect<boolean>(await distributed.take('ben', 5, 1000)).toBe(true)
   reply = 0
-  expect<boolean>(await distributed.take('ada', 5, 1000)).toBe(false)
-  expect<string | undefined>(calls[0]?.[2]).toBe('app:limit:ada')
+  expect<boolean>(await distributed.take('ben', 5, 1000)).toBe(false)
+  expect<string | undefined>(calls[0]?.[2]).toBe('app:limit:ben')
   expect<string | undefined>(calls[0]?.[3]).toBe('5')
   expect<string | undefined>(calls[0]?.[4]).toBe('1000')
 
@@ -638,7 +638,7 @@ test('applies class-level guards and shared limits in inheritance order on packe
   expect<string[]>(controller.refused).toEqual(['Login is needed'])
   expect<string[]>(trace).toEqual(['base'])
 
-  Session.of<string>(channel).user = 'ada'
+  Session.of<string>(channel).user = 'ben'
   trace.length = 0
 
   channel.writeInbound(
@@ -1117,7 +1117,7 @@ test('Guards.for scopes guard and limit decorators to one user type', (): void =
   expect<string[]>(social.heard).toEqual([])
   expect<string[]>(social.refused).toEqual(['Login is needed'])
 
-  Session.of<Player>(channel).user = { name: 'ada' }
+  Session.of<Player>(channel).user = { name: 'ben' }
 
   send(Chat.of({ room: 1, text: '!loud' }))
   send(Chat.of({ room: 1, text: 'hello' }))
@@ -1125,7 +1125,7 @@ test('Guards.for scopes guard and limit decorators to one user type', (): void =
   send(Login.of({ name: 'a' }))
   send(Login.of({ name: 'b' }))
 
-  expect<string[]>(social.heard).toEqual(['ada:hello'])
+  expect<string[]>(social.heard).toEqual(['ben:hello'])
   expect<string[]>(social.refused).toEqual([
     'Login is needed',
     'No shouting',
@@ -1204,7 +1204,7 @@ test('keeps limits apart for two dispatchers on one connection', (): void => {
     PacketDispatcher.of().add<Hall>(new Hall()),
   )
   const line = Chat.of({ room: 1, text: 'hi' })
-  const login = Login.of({ name: 'ada' })
+  const login = Login.of({ name: 'ben' })
   channel.writeInbound(line, login, line, login)
 
   expect<string[]>(heard).toEqual(['chat', 'login', 'chat'])

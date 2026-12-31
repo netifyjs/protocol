@@ -32,7 +32,7 @@ type EntityWeight = {
  */
 export class FrameLedger {
   /**
-   * Entities worth listing
+   * Entities to list
    */
   private static readonly most: number = 10
 

@@ -272,8 +272,8 @@ test('knows the session behind each connection and what to call it', async () =>
   }
 
   first.user = 7
-  second.user = { name: 'ada' }
+  second.user = { name: 'ben' }
   expect(server.nameOf(first)).toBe('number 7')
-  expect(server.nameOf(second)).toBe('ada')
+  expect(server.nameOf(second)).toBe('ben')
   expect(server.nameOf(third)).toBe(null)
 })

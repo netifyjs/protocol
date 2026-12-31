@@ -174,7 +174,7 @@ class Traveller {
   @when<Opened>(Opened)
   public opened(session: Session): void {
     this.seen.push('opened')
-    session.send(Login.of({ name: 'ada' }))
+    session.send(Login.of({ name: 'ben' }))
     session.send(Travel.of({ shard: 1 }))
   }
 
@@ -285,8 +285,8 @@ test('moves a player to another shard with their state and the client follows', 
   await client.start()
   await traveller.answered.promise
 
-  expect<string[]>(traveller.seen).toEqual(['opened', 'moved', '1 ada: hi'])
-  expect<string[]>(seen.toSorted()).toEqual(['0 closed true', '1 moved ada 7'])
+  expect<string[]>(traveller.seen).toEqual(['opened', 'moved', '1 ben: hi'])
+  expect<string[]>(seen.toSorted()).toEqual(['0 closed true', '1 moved ben 7'])
   expect<string[]>(notes.warnings).toEqual([])
   expect<number>(first.stats.handoffs).toBe(1)
 
@@ -367,7 +367,7 @@ test('rate limits failed arrivals per address and refuses repeated moves', async
   )
   const moving = EmbeddedChannel.of(home.codec(), dispatcher)
   moving.writeInbound(
-    client.encode(Login.of({ name: 'ada' })),
+    client.encode(Login.of({ name: 'ben' })),
     client.encode(Travel.of({ shard: 1 })),
     client.encode(Chat.of({ room: 0, text: 'late' })),
   )
@@ -487,7 +487,7 @@ test('lets a crowd behind one address move at once', async (): Promise<void> => 
 
   const channels: EmbeddedChannel[] = []
   for (let index = 0; index < 60; index++) {
-    const token = first.handoffs.start(second.id, { name: 'ada', health: 7 })
+    const token = first.handoffs.start(second.id, { name: 'ben', health: 7 })
     const channel = EmbeddedChannel.of(protocol.codec(), dispatcher)
     channel.writeInbound(client.encode(Arrive.of({ token })))
     channels.push(channel)
@@ -497,7 +497,7 @@ test('lets a crowd behind one address move at once', async (): Promise<void> => 
     await Bun.sleep(10)
   }
 
-  expect<string[]>(seen).toEqual(new Array<string>(60).fill('1 moved ada 7'))
+  expect<string[]>(seen).toEqual(new Array<string>(60).fill('1 moved ben 7'))
   expect<boolean>(
     channels.every((channel: EmbeddedChannel): boolean => channel.isActive),
   ).toBe(true)
@@ -545,12 +545,12 @@ test('emits Closed once on disconnect during in-flight shard handoff', async ():
 
   landingDeferred.resolve({
     arrived: true,
-    state: { name: 'ada', health: 9 },
+    state: { name: 'ben', health: 9 },
     move: null,
     cause: null,
   })
   await arrivedChannel.settle()
-  expect<readonly (string | null)[]>(firstClosed).toEqual(['ada'])
+  expect<readonly (string | null)[]>(firstClosed).toEqual(['ben'])
 
   const failedClosed: (string | null)[] = []
   /**
@@ -747,9 +747,9 @@ test('validates Move role, port, host and same-host redirect policy on clients',
   expect<string[]>(crossTraveller.seen).toEqual([
     'opened',
     'moved',
-    '1 ada: hi',
+    '1 ben: hi',
   ])
-  expect<string[]>(secondSeen).toEqual(['1 moved ada 7'])
+  expect<string[]>(secondSeen).toEqual(['1 moved ben 7'])
 
   const [v6First, v6Second, v6Map] = await shards()
   const v6Seen: string[] = []
@@ -801,7 +801,7 @@ test('validates Move role, port, host and same-host redirect policy on clients',
 
   await v6Client.start()
   await v6Traveller.answered.promise
-  expect<string[]>(v6Traveller.seen).toEqual(['opened', 'moved', '1 ada: hi'])
+  expect<string[]>(v6Traveller.seen).toEqual(['opened', 'moved', '1 ben: hi'])
 })
 
 test('counts no failures for players without an address', async () => {

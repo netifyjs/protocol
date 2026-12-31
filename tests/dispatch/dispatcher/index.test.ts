@@ -211,7 +211,7 @@ class Wave {
   /**
    * Who waved
    */
-  public readonly from: string = 'ada'
+  public readonly from: string = 'ben'
 }
 
 /**

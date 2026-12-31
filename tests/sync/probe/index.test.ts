@@ -246,7 +246,7 @@ test('makes up for frames it leaves out', () => {
   }
 
   const walker = world.add<Walker>(
-    new Walker({ name: 'ana', x: 0, y: 0, gold: 1n }),
+    new Walker({ name: 'dan', x: 0, y: 0, gold: 1n }),
   )
   const probe = world.probe()
   for (let tick = 0; tick < 5; tick++) {

@@ -311,7 +311,7 @@ export abstract class Protocol {
   }
 
   /**
-   * Enables correlated request and reply RPC on every connection
+   * Lets every connection send requests and wait for replies
    * @param options default timeout and concurrency limits
    */
   public rpc(options: RpcOptions = {}): this {

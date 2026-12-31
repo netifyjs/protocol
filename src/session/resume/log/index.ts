@@ -84,7 +84,7 @@ export class ResumeLog {
   public static readonly defaultMaxBytes: number = 1024 * 1024
 
   /**
-   * Fewest packets worth keeping
+   * Fewest packets to keep
    */
   private static readonly leastPackets: number = 64
 

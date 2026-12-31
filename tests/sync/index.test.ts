@@ -224,7 +224,7 @@ for (const transport of ['tcp', 'ws', 'udp']) {
   for (const format of ['binary', 'json', 'msgpack', 'xml']) {
     test(`shares entities over ${transport} with ${format}`, async () => {
       const { world, port } = await stage(transport, build(format, 'server'))
-      const ana = world.add<Player>(new Player({ name: 'ana', x: 1, y: 2 }))
+      const dan = world.add<Player>(new Player({ name: 'dan', x: 1, y: 2 }))
       const chest = world.add<Chest>(new Chest({ open: false, label: null }))
       const client = await join(transport, port, build(format, 'client'))
       const news: string[] = []
@@ -246,20 +246,20 @@ for (const transport of ['tcp', 'ws', 'udp']) {
 
       world.tick()
       await until((): boolean => client.entities.size === 2)
-      const copy = client.entities.get(ana.id)
+      const copy = client.entities.get(dan.id)
       expect(copy).toBeInstanceOf(Player)
-      expect(snapshot([ana, chest])).toEqual(
+      expect(snapshot([dan, chest])).toEqual(
         snapshot([
           ...client.entities.all<Player>(Player),
           ...client.entities.all<Chest>(Chest),
         ]),
       )
 
-      ana.walk(20)
-      ana.items = ['sword', 'key']
+      dan.walk(20)
+      dan.items = ['sword', 'key']
       world.tick()
       await until((): boolean => news.length === 2)
-      expect(client.entities.get(ana.id)).toBe(copy)
+      expect(client.entities.get(dan.id)).toBe(copy)
       expect((copy as Player).x).toBeCloseTo(21, 1)
 
       chest.label = 'x'.repeat(2000)
@@ -270,13 +270,13 @@ for (const transport of ['tcp', 'ws', 'udp']) {
         ),
       )
 
-      world.delete(ana)
+      world.delete(dan)
       world.tick()
       await until((): boolean => client.entities.size === 1)
       expect(news).toEqual([
-        'enter ana 100',
+        'enter dan 100',
         'change x,items sword,key',
-        'leave ana removed',
+        'leave dan removed',
       ])
     })
   }
@@ -380,12 +380,12 @@ test('shows what is near and leaves the rest out', async () => {
     sees: (entity: AnyEntity): boolean =>
       !(entity instanceof Player) || entity.name !== 'ghost',
   })
-  for (const [index, name] of ['ana', 'bob', 'ghost'].entries()) {
+  for (const [index, name] of ['dan', 'tom', 'ghost'].entries()) {
     players.push(world.add<Player>(new Player({ name, x: index * 60, y: 0 })))
   }
 
-  const [ana, bob, ghost] = players
-  if (ana === undefined || bob === undefined || ghost === undefined) {
+  const [dan, tom, ghost] = players
+  if (dan === undefined || tom === undefined || ghost === undefined) {
     throw new Error('Player is missing')
   }
 
@@ -407,29 +407,29 @@ test('shows what is near and leaves the rest out', async () => {
       .join()
 
   world.tick()
-  await until((): boolean => names() === 'ana,bob')
+  await until((): boolean => names() === 'dan,tom')
 
-  const viewer = world.watch(session, { near: ana, range: 100, margin: 20 })
+  const viewer = world.watch(session, { near: dan, range: 100, margin: 20 })
   world.tick()
-  await until((): boolean => names() === 'ana,bob' && reasons.length === 2)
+  await until((): boolean => names() === 'dan,tom' && reasons.length === 2)
   expect(viewer.size).toBe(2)
 
-  bob.x = 115
+  tom.x = 115
   world.tick()
-  expect(viewer.has(bob)).toBe(true)
+  expect(viewer.has(tom)).toBe(true)
 
-  bob.x = 125
+  tom.x = 125
   world.tick()
-  await until((): boolean => names() === 'ana')
+  await until((): boolean => names() === 'dan')
 
-  bob.x = 115
+  tom.x = 115
   world.tick()
-  expect(viewer.has(bob)).toBe(false)
+  expect(viewer.has(tom)).toBe(false)
 
   ghost.x = 5
   world.tick()
-  await until((): boolean => names() === 'ana,ghost')
-  expect(reasons).toEqual(['ana hidden', 'bob hidden', 'bob hidden'])
+  await until((): boolean => names() === 'dan,ghost')
+  expect(reasons).toEqual(['dan hidden', 'tom hidden', 'tom hidden'])
 
   world.unwatch(session)
   await until((): boolean => client.entities.size === 0)
@@ -438,7 +438,7 @@ test('shows what is near and leaves the rest out', async () => {
 
 test('skips a slow client to the newest values', async () => {
   const { world, port, lobby } = await stage('tcp', build('binary', 'server'))
-  const ana = world.add<Player>(new Player({ name: 'ana', x: 0, y: 0 }))
+  const dan = world.add<Player>(new Player({ name: 'dan', x: 0, y: 0 }))
   const client = await join('tcp', port, build('binary', 'client'))
   let changes = 0
   client.entities.onChange<Player>(Player, (): void => {
@@ -455,7 +455,7 @@ test('skips a slow client to the newest values', async () => {
     configurable: true,
   })
   for (let health = 0; health < 50; health++) {
-    ana.health = health
+    dan.health = health
     world.tick()
   }
 
@@ -535,8 +535,8 @@ for (const transport of ['tcp', 'udp']) {
     cleanups.push((): void => {
       proxy.close()
     })
-    const ana = world.add<Player>(new Player({ name: 'ana', x: 0, y: 0 }))
-    const bob = world.add<Player>(new Player({ name: 'bob', x: 0, y: 0 }))
+    const dan = world.add<Player>(new Player({ name: 'dan', x: 0, y: 0 }))
+    const tom = world.add<Player>(new Player({ name: 'tom', x: 0, y: 0 }))
     const client = ProtocolClient.connect(
       `${transport}://127.0.0.1:${String(proxy.port)}`,
       {
@@ -560,15 +560,15 @@ for (const transport of ['tcp', 'udp']) {
     world.tick()
     await until((): boolean => client.entities.size === 2)
 
-    const copy = client.entities.get(ana.id)
+    const copy = client.entities.get(dan.id)
     proxy.cut()
     for (let health = 0; health < 20; health++) {
-      ana.health = health
+      dan.health = health
       world.tick()
       await pause(2)
     }
 
-    world.delete(bob)
+    world.delete(tom)
     await until((): boolean => {
       world.tick()
       return returned && client.entities.size === 1
@@ -577,14 +577,14 @@ for (const transport of ['tcp', 'udp']) {
       world.tick()
       return (copy as Player).health === 19
     })
-    expect(client.entities.get(ana.id)).toBe(copy)
+    expect(client.entities.get(dan.id)).toBe(copy)
     expect(leaves).toBe(1)
   })
 }
 
 test('clears entities once the session ends', async () => {
   const { world, port, server } = await stage('tcp', build('binary', 'server'))
-  world.add<Player>(new Player({ name: 'ana', x: 0, y: 0 }))
+  world.add<Player>(new Player({ name: 'dan', x: 0, y: 0 }))
   const client = await join('tcp', port, build('binary', 'client'))
   const reasons: string[] = []
   client.entities.onLeave<Player>(
@@ -614,7 +614,7 @@ test('reaches browser clients and leaves out ones without entities', async () =>
     expect(session.has('_sync')).toBe(false)
     if (world.supports(session)) world.watch(session)
   }
-  world.add<Player>(new Player({ name: 'ana', x: 0, y: 0 }))
+  world.add<Player>(new Player({ name: 'dan', x: 0, y: 0 }))
 
   const url = `ws://127.0.0.1:${String(port)}`
   const browser = BrowserClient.connect(url, {
@@ -629,7 +629,7 @@ test('reaches browser clients and leaves out ones without entities', async () =>
   await browser.ready
   world.tick()
   await until((): boolean => browser.entities.size === 1)
-  expect([...browser.entities.all<Player>(Player)][0]?.name).toBe('ana')
+  expect([...browser.entities.all<Player>(Player)][0]?.name).toBe('dan')
 
   const plain = await join('ws', port, versioned('client'))
   expect(plain.connected).toBe(true)
@@ -643,15 +643,15 @@ test('reaches browser clients and leaves out ones without entities', async () =>
 
 test('checks values where they are set', () => {
   const world = SyncWorld.of(build('binary', 'server'))
-  const ana = world.add<Player>(new Player({ name: 'ana', x: 0, y: 0 }))
+  const dan = world.add<Player>(new Player({ name: 'dan', x: 0, y: 0 }))
   expect((): void => {
-    ana.x = Number.NaN
+    dan.x = Number.NaN
   }).toThrow()
-  expect(ana.x).toBe(0)
+  expect(dan.x).toBe(0)
   expect(
     (): unknown => new Player({ name: 'a'.repeat(17), x: 0, y: 0 }),
   ).toThrow()
-  expect((): unknown => world.add<Player>(ana)).toThrow(
+  expect((): unknown => world.add<Player>(dan)).toThrow(
     'Entity is already in a world',
   )
   expect((): unknown => Entity.of({ id: Field.uint8() })).toThrow(
@@ -667,16 +667,16 @@ test('checks values where they are set', () => {
     build('binary', 'server').entity<Player>(3, Player),
   ).toThrow('Entity is already registered')
 
-  const before = ana.sync.latest
+  const before = dan.sync.latest
   world.tick()
-  ana.x += 0.0001
-  expect(ana.sync.latest).toBe(before)
+  dan.x += 0.0001
+  expect(dan.sync.latest).toBe(before)
 
-  ana.x += 1
-  expect(ana.sync.latest).toBe(world.now)
-  expect(world.delete(ana)).toBe(true)
-  expect(world.delete(ana)).toBe(false)
-  expect(world.add<Player>(ana).id).toBe(2)
+  dan.x += 1
+  expect(dan.sync.latest).toBe(world.now)
+  expect(world.delete(dan)).toBe(true)
+  expect(world.delete(dan)).toBe(false)
+  expect(world.add<Player>(dan).id).toBe(2)
 })
 
 for (const transport of ['stream', 'websocket'] as const) {
@@ -694,7 +694,7 @@ for (const transport of ['stream', 'websocket'] as const) {
       "Test needs the client's protocol",
     )
 
-    const player = world.add<Player>(new Player({ name: 'ana', x: 0, y: 0 }))
+    const player = world.add<Player>(new Player({ name: 'dan', x: 0, y: 0 }))
     const harness = ProtocolTest.open({
       protocol,
       dispatcher,
@@ -744,8 +744,8 @@ test('one bad callback leaves everyone else in step', async () => {
   const fine = await join('tcp', port, build('binary', 'client'))
   const add = (name: string): Player =>
     world.add<Player>(new Player({ name, x: 0, y: 0 }))
-  add('ana')
-  const bob = add('bob')
+  add('dan')
+  const tom = add('tom')
   world.tick()
 
   const { observers } = world.internals
@@ -762,10 +762,10 @@ test('one bad callback leaves everyone else in step', async () => {
   }).toThrow('Tick failed')
   observers.delete(broken)
 
-  curse = 'eve'
+  curse = 'pat'
   add('dan')
-  add('eve')
-  world.delete(bob)
+  add('pat')
+  world.delete(tom)
   expect(() => {
     world.tick()
   }).toThrow('Tick failed')
@@ -846,7 +846,7 @@ test('leaves the old world as soon as a player looks at another', async () => {
   const [session] = lobby.sessions
   if (session === undefined) throw new Error('Session is missing')
 
-  world.add<Player>(new Player({ name: 'ana', x: 0, y: 0 }))
+  world.add<Player>(new Player({ name: 'dan', x: 0, y: 0 }))
   world.tick()
   await until((): boolean => client.entities.size === 1)
 

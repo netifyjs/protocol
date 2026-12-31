@@ -177,7 +177,7 @@ test('carries unions, tuples, maps, literals and free JSON on every format', ():
       action: Move.of({ kind: 'move', x: 3, y: -2 }),
       at: [1.5, -0.25],
       scores: new Map<string, number>([
-        ['ada', 3],
+        ['ben', 3],
         ['bo b', 0],
       ]),
       extra: {
@@ -193,7 +193,7 @@ test('carries unions, tuples, maps, literals and free JSON on every format', ():
       cmds: ['solo'],
       action: Say.of({ kind: 'say', text: '' }),
       at: [2, 3],
-      scores: new Map<string, number>([['ada', 1]]),
+      scores: new Map<string, number>([['ben', 1]]),
       extra: [[]],
       version: 2,
     }),
@@ -215,12 +215,12 @@ test('carries unions, tuples, maps, literals and free JSON on every format', ():
 })
 
 test('runs rules from functions, Standard Schema validators and whole packets', (): void => {
-  const fine = Signup.of({ low: 2, high: 4, email: 'ada@example.com' })
+  const fine = Signup.of({ low: 2, high: 4, email: 'ben@example.com' })
   const broken = [
-    [Signup.of({ low: 3, high: 4, email: 'ada@example.com' }), 'Number is odd'],
-    [Signup.of({ low: 2, high: 4, email: 'ada' }), 'Email is invalid'],
+    [Signup.of({ low: 3, high: 4, email: 'ben@example.com' }), 'Number is odd'],
+    [Signup.of({ low: 2, high: 4, email: 'ben' }), 'Email is invalid'],
     [
-      Signup.of({ low: 4, high: 2, email: 'ada@example.com' }),
+      Signup.of({ low: 4, high: 2, email: 'ben@example.com' }),
       'Range is backwards',
     ],
   ] as const
@@ -260,7 +260,7 @@ test('refuses values that fit no member, tuple, map or JSON limit', (): void => 
     [{ cmds: [true] }, 'Value matches no member'],
     [{ action: { kind: 'fly', text: 'hi' } }, 'Value matches no member'],
     [{ at: [1] }, 'Tuple is invalid'],
-    [{ scores: { ada: -1 } }, 'Number is out of range'],
+    [{ scores: { ben: -1 } }, 'Number is out of range'],
     [{ extra: [[[[1]]]] }, 'Value is too deep'],
     [{ version: 3 }, 'Value is unexpected'],
   ]
@@ -362,7 +362,7 @@ class Profile extends Packet.of({
 }) {}
 
 test('turns transformed fields both ways and fills in defaults', (): void => {
-  const fresh = Profile.of({ name: 'ada', seen: new Date(86_400_000) })
+  const fresh = Profile.of({ name: 'ben', seen: new Date(86_400_000) })
   const full = Profile.of({
     name: 'bo',
     seen: new Date(0),
@@ -832,7 +832,7 @@ test('preserves rules on flattened unions and encodes variable transforms once o
     1,
     Named,
   )
-  const holder = { name: 'ada' }
+  const holder = { name: 'ben' }
   const packet = Named.of({ label: holder })
   const room = direct.measure(packet)
   const target = new Uint8Array(room)
@@ -843,11 +843,11 @@ test('preserves rules on flattened unions and encodes variable transforms once o
   ).toEqual(packet)
 
   direct.measure(packet)
-  holder.name = 'grace'
+  holder.name = 'megan'
   const fresh = direct.encode(packet)
   expect<unknown>(
     direct.decode(ByteBuf.wrap(fresh ?? new Uint8Array())),
-  ).toEqual(Named.of({ label: { name: 'grace' } }))
+  ).toEqual(Named.of({ label: { name: 'megan' } }))
 })
 
 test('round-trips uuid, flags, set, date, fixed bytes, linear text guards, discriminated unions and fluent modifiers across all formats', (): void => {
@@ -930,7 +930,7 @@ test('round-trips uuid, flags, set, date, fixed bytes, linear text guards, discr
     created: new Date('1969-07-20T20:17:40.000Z'),
     digest: Uint8Array.of(0xde, 0xad, 0xbe, 0xef),
     tail: 9001,
-    email: 'ada.lovelace@example.com',
+    email: 'ben.holloway@example.com',
     site: 'https://netifyjs.dev/docs',
     addr: '2001:db8::1',
     hex: 'deadBEEF01',

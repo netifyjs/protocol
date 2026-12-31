@@ -143,7 +143,7 @@ class Game {
   public opened(session: Session<string>): void {
     this.log.push('opened')
     this.session = session
-    session.user = 'ada'
+    session.user = 'ben'
   }
 
   /**
@@ -169,7 +169,7 @@ class Game {
   public restored(session: Session<string>, event: Restored): void {
     this.log.push(`restored ${JSON.stringify(event.data)}`)
     this.session = session
-    session.user = 'ada'
+    session.user = 'ben'
   }
 
   /**
@@ -342,7 +342,7 @@ for (const scheme of ['tcp', 'ws', 'udp']) {
         })
         await until((): boolean => game.got.length > 30)
         expect(game.log).toEqual([
-          index === 0 ? 'opened' : 'restored {"name":"ada"}',
+          index === 0 ? 'opened' : 'restored {"name":"ben"}',
         ])
         if (index === games.length - 1) break
 
@@ -500,7 +500,7 @@ test('tries again while the store is down', async () => {
   await serve('tcp', build('binary', 'server'), store, second, port)
   await until((): boolean => log.length === 2)
   expect(log).toEqual(['open', 'return'])
-  expect(second.log).toEqual(['restored {"name":"ada"}'])
+  expect(second.log).toEqual(['restored {"name":"ben"}'])
 })
 
 test('puts a session back if its player drops in the meantime', async () => {
@@ -538,7 +538,7 @@ test('puts a session back if its player drops in the meantime', async () => {
   await serve('tcp', build('binary', 'server'), store, third, port)
   await until((): boolean => log.length === 2)
   expect(log).toEqual(['open', 'return'])
-  expect(third.log).toEqual(['restored {"name":"ada"}'])
+  expect(third.log).toEqual(['restored {"name":"ben"}'])
 })
 
 test('starts over on another protocol version and counts requests on', async () => {
@@ -615,7 +615,7 @@ test('shows a restored player the new world and keeps their inputs', async () =>
      * @param gold what they own
      */
     private enter(session: Session<Player>, gold: number): void {
-      const player = this.world.add<Player>(new Player({ name: 'ada', gold }))
+      const player = this.world.add<Player>(new Player({ name: 'ben', gold }))
       session.user = player
       this.world.watch(session, { own: player })
     }
@@ -748,7 +748,7 @@ test('moves a player to whichever shard they land on', async () => {
   balancer.aim(base + 3)
   await first.server.suspend()
   await until((): boolean => log.length === 2)
-  expect(second.game.log).toEqual(['restored {"name":"ada"}'])
+  expect(second.game.log).toEqual(['restored {"name":"ben"}'])
 
   balancer.cut()
   client.send(Tick.of({ value: 1 }))

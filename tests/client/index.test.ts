@@ -418,7 +418,7 @@ class Border {
    */
   @on<Travel>(Travel)
   public travel(session: Session<string>, packet: Travel): Promise<void> {
-    session.user = 'ada'
+    session.user = 'ben'
     return session.move(packet.shard)
   }
 
@@ -468,7 +468,7 @@ test('follows a player to another shard over TCP and reliable UDP', async (): Pr
     const inbox = client.inbox()
     await client.ready
     client.send(Travel.of({ shard: 1 }))
-    expect<string>((await inbox.next<Chat>(Chat)).text).toBe('ada@1')
+    expect<string>((await inbox.next<Chat>(Chat)).text).toBe('ben@1')
   }
 })
 

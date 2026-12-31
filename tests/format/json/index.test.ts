@@ -339,18 +339,18 @@ test('strips unknown JSON fields under strip mode and rejects duplicate and prot
     unknownFields: 'strip',
   }).add<Envelope>('env', Envelope)
 
-  const known = Envelope.of({ name: 'ada', detail: Detail.of({ count: 3 }) })
+  const known = Envelope.of({ name: 'ben', detail: Detail.of({ count: 3 }) })
   const canonical = stripping.encode(known) ?? new Uint8Array()
   expect<unknown>(stripping.decode(ByteBuf.wrap(canonical))).toEqual(known)
 
   const forward = new TextEncoder().encode(
-    '{"type":"env","name":"ada","future":123,"detail":{"count":3,"extra":"ignored"}}\n',
+    '{"type":"env","name":"ben","future":123,"detail":{"count":3,"extra":"ignored"}}\n',
   )
   expect<unknown>(stripping.decode(ByteBuf.wrap(forward))).toEqual(known)
 
   expect<() => unknown>((): unknown =>
     stripping.message(
-      '{"type":"env","name":"ada","name":"bo","detail":{"count":1}}',
+      '{"type":"env","name":"ben","name":"bo","detail":{"count":1}}',
     ),
   ).toThrow('Field is duplicated')
 
@@ -365,12 +365,12 @@ test('strips unknown JSON fields under strip mode and rejects duplicate and prot
     ).toThrow('Key is invalid')
     expect<() => unknown>((): unknown =>
       stripping.message(
-        `{"type":"env","name":"ada","${dangerous}":{},"detail":{"count":1}}`,
+        `{"type":"env","name":"ben","${dangerous}":{},"detail":{"count":1}}`,
       ),
     ).toThrow('Key is invalid')
     expect<() => unknown>((): unknown =>
       stripping.message(
-        `{"type":"env","name":"ada","detail":{"count":1,"${dangerous}":1}}`,
+        `{"type":"env","name":"ben","detail":{"count":1,"${dangerous}":1}}`,
       ),
     ).toThrow('Key is invalid')
   }

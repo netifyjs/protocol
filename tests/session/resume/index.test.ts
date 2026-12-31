@@ -389,13 +389,13 @@ for (const [scheme, listen] of transports) {
         (packet: Loot): void => void loot.push(packet.value),
       )
       await client.ready
-      client.send(Login.of({ name: 'ada' }))
+      client.send(Login.of({ name: 'ben' }))
 
       const registry = SessionRegistry.of<string>()
-      await until((): boolean => game.session?.user === 'ada', 'login')
+      await until((): boolean => game.session?.user === 'ben', 'login')
       const session = game.session
       if (session === null) throw new Error('No session')
-      registry.register('ada', session)
+      registry.register('ben', session)
 
       let sent = 0
       const both = (count: number): void => {
@@ -405,7 +405,7 @@ for (const [scheme, listen] of transports) {
           client.send(Loot.of({ value: sent }))
           if (sent % 3 === 0) session.send(packet)
           else if (sent % 3 === 1) game.group?.send(packet)
-          else registry.sendTo('ada', packet)
+          else registry.sendTo('ben', packet)
 
           game.group?.send(Loot.of({ value: sent }))
           sent += 1
@@ -447,11 +447,11 @@ for (const [scheme, listen] of transports) {
       ])
       expect(game.log).toEqual([
         'opened',
-        ...numbers(3).flatMap(() => ['dropped ada', 'returned ada']),
+        ...numbers(3).flatMap(() => ['dropped ben', 'returned ben']),
       ])
 
       client.close()
-      await until((): boolean => game.log.at(-1) === 'closed ada', 'close')
+      await until((): boolean => game.log.at(-1) === 'closed ben', 'close')
       expect(game.group.size).toBe(0)
       expect(protocol.resume?.size).toBe(0)
     }, 20_000)
@@ -843,14 +843,14 @@ test('a player who lands on another shard is sent back', async () => {
   })
   const log = watch(client)
   await client.ready
-  client.send(Login.of({ name: 'ada' }))
-  await until((): boolean => games[0].session?.user === 'ada', 'login')
+  client.send(Login.of({ name: 'ben' }))
+  await until((): boolean => games[0].session?.user === 'ben', 'login')
 
   balancer.aim(base + 3)
   balancer.cut()
   client.send(Tick.of({ value: 1 }))
   await until((): boolean => games[0].got.length === 1, 'tick')
-  expect(games[0].log).toEqual(['opened', 'dropped ada', 'returned ada'])
+  expect(games[0].log).toEqual(['opened', 'dropped ben', 'returned ben'])
   expect(games[1].log).toEqual([])
   expect(log).toEqual(['open', 'drop', 'return'])
 
@@ -879,8 +879,8 @@ test('browser clients come back too', async () => {
   const ticks: number[] = []
   client.on<Tick>(Tick, (packet: Tick): void => void ticks.push(packet.value))
   await client.ready
-  client.send(Login.of({ name: 'ada' }))
-  await until((): boolean => game.session?.user === 'ada', 'login')
+  client.send(Login.of({ name: 'ben' }))
+  await until((): boolean => game.session?.user === 'ben', 'login')
   proxy.stall()
   for (const value of numbers(40)) {
     client.send(Tick.of({ value }))
@@ -987,7 +987,7 @@ test('strangers make room before players do', async () => {
   const protocol = binary('server', { resume: { maxDropped: 3 } })
   const server = await serve(protocol, game, { tcp: { port: 0 } })
   const url = `tcp://127.0.0.1:${String(server.tcp?.port ?? 0)}`
-  for (const name of ['ada', '', '', '']) {
+  for (const name of ['ben', '', '', '']) {
     const client = join(url, {
       protocol: binary('client'),
       reconnect: { initialDelay: 5000 },
@@ -1016,7 +1016,7 @@ test('one address only holds so many dropped sessions', async () => {
     const server = await serve(protocol, game, listen)
     const port =
       server.tcp?.port ?? server.websocket?.port ?? server.udp?.port ?? 0
-    for (const name of ['ada', '', 'bob']) {
+    for (const name of ['ben', '', 'tom']) {
       const proxy =
         scheme === 'udp' ? await TestProxy.udp(port) : await TestProxy.tcp(port)
       cleanups.push(proxy.close)

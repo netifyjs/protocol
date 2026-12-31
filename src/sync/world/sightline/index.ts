@@ -36,7 +36,7 @@ export class Sightline {
   private static readonly few: number = 8
 
   /**
-   * Entities in view for each change that's worth looking up
+   * Fewest entities in view per change before looking them up
    */
   private static readonly sparse: number = 4
 

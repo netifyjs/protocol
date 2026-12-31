@@ -146,19 +146,19 @@ test('tracks local sessions, cleans up on disconnect and evicts or rejects dupli
 
     expect<boolean>(registry.register('', session1)).toBe(false)
     expect<boolean>(registry.register('x'.repeat(17), session1)).toBe(false)
-    expect<boolean>(registry.register('alice', session1)).toBe(true)
-    expect<boolean>(registry.register('bob', session2)).toBe(true)
-    expect<boolean>(registry.register('charlie', session3)).toBe(false)
+    expect<boolean>(registry.register('ellie', session1)).toBe(true)
+    expect<boolean>(registry.register('tom', session2)).toBe(true)
+    expect<boolean>(registry.register('natalie', session3)).toBe(false)
 
     expect<number>(registry.size).toBe(2)
     expect<number>(registry.totalOnline).toBe(2)
-    expect<Session<string> | null>(registry.get('alice')).toBe(session1)
-    expect<string | null>(registry.idOf(session1)).toBe('alice')
-    expect<boolean>(registry.isOnline('alice')).toBe(true)
-    expect<number | null>(registry.ownerOf('alice')).toBe(0)
+    expect<Session<string> | null>(registry.get('ellie')).toBe(session1)
+    expect<string | null>(registry.idOf(session1)).toBe('ellie')
+    expect<boolean>(registry.isOnline('ellie')).toBe(true)
+    expect<number | null>(registry.ownerOf('ellie')).toBe(0)
     expect<number | null>(registry.ownerOf('nobody')).toBeNull()
 
-    expect<boolean>(registry.sendTo('alice', Whisper.of({ text: 'hi' }))).toBe(
+    expect<boolean>(registry.sendTo('ellie', Whisper.of({ text: 'hi' }))).toBe(
       true,
     )
     expect<boolean>(
@@ -168,17 +168,17 @@ test('tracks local sessions, cleans up on disconnect and evicts or rejects dupli
       new TextDecoder().decode(channel1.readOutbound() ?? new Uint8Array()),
     ).toBe('{"type":"whisper","text":"hi"}\n')
 
-    expect<boolean>(registry.register('alice', session4)).toBe(true)
-    expect<Session<string> | null>(registry.get('alice')).toBe(session4)
-    expect<string[]>(evicted).toEqual(['alice'])
+    expect<boolean>(registry.register('ellie', session4)).toBe(true)
+    expect<Session<string> | null>(registry.get('ellie')).toBe(session4)
+    expect<string[]>(evicted).toEqual(['ellie'])
     expect<boolean>(session1.active).toBe(false)
 
     await session2.close()
-    expect<boolean>(registry.isOnline('bob')).toBe(false)
+    expect<boolean>(registry.isOnline('tom')).toBe(false)
     expect<number>(registry.size).toBe(1)
 
-    expect<boolean>(registry.unregister('alice', session1)).toBe(false)
-    expect<boolean>(registry.unregister('alice', session4)).toBe(true)
+    expect<boolean>(registry.unregister('ellie', session1)).toBe(false)
+    expect<boolean>(registry.unregister('ellie', session4)).toBe(true)
     expect<number>(registry.size).toBe(0)
 
     const strict = SessionRegistry.of<string>({
@@ -296,43 +296,43 @@ test('syncs presence, relays direct sends, evicts cross-shard duplicates and kic
   })
 
   try {
-    const aliceChannel0 = EmbeddedChannel.of(protocol.codec())
+    const ellieChannel0 = EmbeddedChannel.of(protocol.codec())
     const wsCapture = new FrameCapture()
-    const bobChannel1 = EmbeddedChannel.of(wsCapture, protocol.websocket())
-    const carolChannel1 = EmbeddedChannel.of(protocol.codec())
+    const tomChannel1 = EmbeddedChannel.of(wsCapture, protocol.websocket())
+    const hollyChannel1 = EmbeddedChannel.of(protocol.codec())
 
-    const alice0 = Session.of<string>(aliceChannel0)
-    const bob1 = Session.of<string>(bobChannel1)
-    const carol1 = Session.of<string>(carolChannel1)
+    const ellie0 = Session.of<string>(ellieChannel0)
+    const tom1 = Session.of<string>(tomChannel1)
+    const holly1 = Session.of<string>(hollyChannel1)
 
-    expect<boolean>(registry0.register('alice', alice0)).toBe(true)
-    expect<boolean>(registry1.register('bob', bob1)).toBe(true)
-    expect<boolean>(registry1.register('carol', carol1)).toBe(true)
+    expect<boolean>(registry0.register('ellie', ellie0)).toBe(true)
+    expect<boolean>(registry1.register('tom', tom1)).toBe(true)
+    expect<boolean>(registry1.register('holly', holly1)).toBe(true)
 
     await waitFor(
       (): boolean =>
-        registry0.isOnline('bob') &&
-        registry0.isOnline('carol') &&
-        registry1.isOnline('alice'),
+        registry0.isOnline('tom') &&
+        registry0.isOnline('holly') &&
+        registry1.isOnline('ellie'),
     )
 
-    expect<number | null>(registry0.ownerOf('alice')).toBe(0)
-    expect<number | null>(registry0.ownerOf('bob')).toBe(1)
-    expect<number | null>(registry1.ownerOf('alice')).toBe(0)
+    expect<number | null>(registry0.ownerOf('ellie')).toBe(0)
+    expect<number | null>(registry0.ownerOf('tom')).toBe(1)
+    expect<number | null>(registry1.ownerOf('ellie')).toBe(0)
     expect<number>(registry0.size).toBe(1)
     expect<number>(registry0.totalOnline).toBe(3)
     expect<number>(registry1.totalOnline).toBe(3)
 
     expect<boolean>(
-      registry0.sendTo('carol', Whisper.of({ text: 'from-shard-0' })),
+      registry0.sendTo('holly', Whisper.of({ text: 'from-shard-0' })),
     ).toBe(true)
-    const carolBytes = await readNext(carolChannel1)
-    expect<string>(new TextDecoder().decode(carolBytes)).toBe(
+    const hollyBytes = await readNext(hollyChannel1)
+    expect<string>(new TextDecoder().decode(hollyBytes)).toBe(
       '{"type":"whisper","text":"from-shard-0"}\n',
     )
 
     expect<boolean>(
-      registry0.sendTo('bob', Whisper.of({ text: 'to-ws' })),
+      registry0.sendTo('tom', Whisper.of({ text: 'to-ws' })),
     ).toBe(true)
     await waitFor((): boolean => wsCapture.frames.length > 0)
     const frame = wsCapture.frames[0]
@@ -343,24 +343,24 @@ test('syncs presence, relays direct sends, evicts cross-shard duplicates and kic
       )
     }
 
-    const aliceChannel1 = EmbeddedChannel.of(protocol.codec())
-    const alice1 = Session.of<string>(aliceChannel1)
-    expect<boolean>(registry1.register('alice', alice1)).toBe(true)
+    const ellieChannel1 = EmbeddedChannel.of(protocol.codec())
+    const ellie1 = Session.of<string>(ellieChannel1)
+    expect<boolean>(registry1.register('ellie', ellie1)).toBe(true)
 
     await waitFor(
-      (): boolean => !alice0.active && registry0.ownerOf('alice') === 1,
+      (): boolean => !ellie0.active && registry0.ownerOf('ellie') === 1,
     )
-    expect<string[]>(evicted0).toEqual(['alice'])
-    expect<Session<string> | null>(registry0.get('alice')).toBeNull()
-    expect<Session<string> | null>(registry1.get('alice')).toBe(alice1)
+    expect<string[]>(evicted0).toEqual(['ellie'])
+    expect<Session<string> | null>(registry0.get('ellie')).toBeNull()
+    expect<Session<string> | null>(registry1.get('ellie')).toBe(ellie1)
 
-    expect<boolean>(registry0.kick('carol', 'moderation')).toBe(true)
-    await waitFor((): boolean => !carol1.active && !registry0.isOnline('carol'))
-    expect<string[]>(evicted1).toEqual(['carol'])
+    expect<boolean>(registry0.kick('holly', 'moderation')).toBe(true)
+    await waitFor((): boolean => !holly1.active && !registry0.isOnline('holly'))
+    expect<string[]>(evicted1).toEqual(['holly'])
     expect<number>(registry0.totalOnline).toBe(2)
 
     await registry1.close()
-    await waitFor((): boolean => !registry0.isOnline('bob'))
+    await waitFor((): boolean => !registry0.isOnline('tom'))
     expect<number>(registry0.totalOnline).toBe(0)
   } finally {
     await registry0.close()
@@ -494,12 +494,12 @@ test('breaks simultaneous duplicate ties deterministically, preserves pipeline h
 
     const capture = new FrameCapture()
     const streamChannel = EmbeddedChannel.of(capture, protocol.codec())
-    const dave = Session.of<string>(streamChannel)
-    expect<boolean>(registry1.register('dave', dave)).toBe(true)
-    await waitFor((): boolean => registry0.ownerOf('dave') === 1)
+    const josh = Session.of<string>(streamChannel)
+    expect<boolean>(registry1.register('josh', josh)).toBe(true)
+    await waitFor((): boolean => registry0.ownerOf('josh') === 1)
 
     expect<boolean>(
-      registry0.sendTo('dave', Whisper.of({ text: 'through-pipeline' })),
+      registry0.sendTo('josh', Whisper.of({ text: 'through-pipeline' })),
     ).toBe(true)
     await waitFor((): boolean => capture.frames.length > 0)
     const delivered = capture.frames[0]
@@ -513,8 +513,8 @@ test('breaks simultaneous duplicate ties deterministically, preserves pipeline h
     expect<boolean>(registry0.kick('race', 'local-timeout')).toBe(true)
     expect<string | undefined>(evictions0.at(-1)?.reason).toBe('local-timeout')
 
-    expect<boolean>(registry0.kick('dave', 'remote-ban')).toBe(true)
-    await waitFor((): boolean => !dave.active)
+    expect<boolean>(registry0.kick('josh', 'remote-ban')).toBe(true)
+    await waitFor((): boolean => !josh.active)
     expect<string | undefined>(evictions1.at(-1)?.reason).toBe('remote-ban')
   } finally {
     await registry0.close()
@@ -532,7 +532,7 @@ test('evicts every displaced session on a snapshot over the limit even if onEvic
     64,
     (_session: Session<string>, id: string): void => {
       evicted.push(id)
-      if (id === 'alice') throw new Error('Evict callback failed')
+      if (id === 'ellie') throw new Error('Evict callback failed')
     },
     (): boolean => true,
   )
@@ -563,22 +563,22 @@ test('evicts every displaced session on a snapshot over the limit even if onEvic
     (): void => undefined,
   )
 
-  const alice = Session.of<string>(EmbeddedChannel.of(protocol.codec()))
-  const bob = Session.of<string>(EmbeddedChannel.of(protocol.codec()))
-  local.bind('alice', alice)
-  local.bind('bob', bob)
+  const ellie = Session.of<string>(EmbeddedChannel.of(protocol.codec()))
+  const tom = Session.of<string>(EmbeddedChannel.of(protocol.codec()))
+  local.bind('ellie', ellie)
+  local.bind('tom', tom)
 
   expect<() => void>((): void => {
     sync.applySnapshot(2, [
-      ['alice', 10],
-      ['bob', 10],
+      ['ellie', 10],
+      ['tom', 10],
     ])
   }).toThrow('Evict callback failed')
 
-  expect<string[]>(evicted).toEqual(['alice', 'bob'])
+  expect<string[]>(evicted).toEqual(['ellie', 'tom'])
   expect<number[]>([...shards.unsynced]).toEqual([2])
-  expect<boolean>(alice.active).toBe(false)
-  expect<boolean>(bob.active).toBe(false)
+  expect<boolean>(ellie.active).toBe(false)
+  expect<boolean>(tom.active).toBe(false)
   expect<number>(local.size).toBe(0)
 
   const registry = SessionRegistry.of<string>()
@@ -646,7 +646,7 @@ test('evicts every displaced session on a snapshot over the limit even if onEvic
   const encoded = protocol.encode(new Whisper({ text: 'full' }))
   if (encoded === null) throw new Error('Encode failed')
 
-  frame.deliverBytes<string>(reliableSession, encoded, protocol, 'alice')
+  frame.deliverBytes<string>(reliableSession, encoded, protocol, 'ellie')
 
   expect<boolean>(peerClosed).toBe(true)
   expect<number>(notes.warnings.length).toBe(1)

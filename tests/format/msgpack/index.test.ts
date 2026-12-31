@@ -300,7 +300,7 @@ test('strips unknown MessagePack fields under strip mode and rejects duplicate a
     unknownFields: 'strip',
   }).add<Envelope>('env', Envelope)
 
-  const known = Envelope.of({ name: 'ada', detail: Detail.of({ count: 5 }) })
+  const known = Envelope.of({ name: 'ben', detail: Detail.of({ count: 5 }) })
   const canonical = stripping.encode(known) ?? new Uint8Array()
   expect<unknown>(stripping.decode(ByteBuf.wrap(canonical))).toEqual(known)
 
@@ -312,7 +312,7 @@ test('strips unknown MessagePack fields under strip mode and rejects duplicate a
     /**
      * Known string field
      */
-    name: 'ada',
+    name: 'ben',
     /**
      * Unknown top-level field
      */

@@ -293,22 +293,22 @@ test('gives each peer a session, sends each packet class on its lane and hangs u
   channels.push(server.channel)
 
   const port = server.channel.localAddress.port
-  const ada = await Player.join(port)
-  const bob = await Player.join(port)
+  const ben = await Player.join(port)
+  const tom = await Player.join(port)
   while (room.group.size < 2) await Bun.sleep(5)
 
-  ada.server.send(Chat.of({ room: 1, text: 'hi' }))
-  ada.server.send(Move.of({ x: 3, y: -4 }))
-  while (ada.inbox.packets.length < 2 || bob.inbox.packets.length < 1) {
+  ben.server.send(Chat.of({ room: 1, text: 'hi' }))
+  ben.server.send(Move.of({ x: 3, y: -4 }))
+  while (ben.inbox.packets.length < 2 || tom.inbox.packets.length < 1) {
     await Bun.sleep(5)
   }
 
-  expect<string[]>(ada.inbox.packets.toSorted()).toEqual(['3,-4', 'HI'])
-  expect<string[]>(ada.lanes.seen.toSorted()).toEqual(['1@0', '2@1'])
-  expect<string[]>(bob.inbox.packets).toEqual(['HI'])
+  expect<string[]>(ben.inbox.packets.toSorted()).toEqual(['3,-4', 'HI'])
+  expect<string[]>(ben.lanes.seen.toSorted()).toEqual(['1@0', '2@1'])
+  expect<string[]>(tom.inbox.packets).toEqual(['HI'])
 
-  bob.client.peer.send(0, new Uint8Array([0, 1, 9]))
-  while (!bob.lanes.dropped || room.group.size > 1) await Bun.sleep(5)
+  tom.client.peer.send(0, new Uint8Array([0, 1, 9]))
+  while (!tom.lanes.dropped || room.group.size > 1) await Bun.sleep(5)
 
   expect<number>(codec.refused).toBe(1)
   expect<string[]>(room.events).toEqual(['opened', 'opened', 'closed'])
